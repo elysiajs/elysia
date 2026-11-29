@@ -1042,8 +1042,7 @@ type MergeFlattenMacroResponse<A, B> = {
 type UnionMacroContext<A> = UnionToIntersect<{
 	[K in Exclude<keyof A, 'return'>]: A[K]
 }> & {
-	// @ts-ignore Allow recursive Macro.return without collapse into
-	return: { _: A['return'] }
+	return: { _: A extends { return: infer R } ? R : never }
 }
 
 export type MacroToContext<
