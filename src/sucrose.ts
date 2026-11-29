@@ -551,10 +551,10 @@ export const isContextPassToFunction = (
 	// ! Function is passed to another function, assume as all is accessed
 	try {
 		const captureFunction = new RegExp(
-			`\\w\\((?:.*?)?${context}(?:.*?)?\\)`,
+			`\\w\\((?:.*?)?(?<![a-zA-Z0-9_$])${context}(?![a-zA-Z0-9_$])(?:.*?)?\\)`,
 			'gs'
 		)
-		const exactParameter = new RegExp(`${context}(,|\\))`, 'gs')
+		const exactParameter = new RegExp(`(?<![a-zA-Z0-9_$])${context}(?=[,)])`, 'gs')
 
 		const length = body.length
 		let fn
