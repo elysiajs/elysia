@@ -580,6 +580,10 @@ const readValidationDataProperty = (value: unknown, key: PropertyKey) => {
 		const descriptor = Object.getOwnPropertyDescriptor(value, key)
 		if (descriptor && 'value' in descriptor) return descriptor.value
 	} catch {}
+
+	try {
+		return (value as Record<PropertyKey, unknown>)[key]
+	} catch {}
 }
 
 const formatStandardValidationPath = (value: unknown) => {
