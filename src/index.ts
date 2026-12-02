@@ -881,28 +881,35 @@ export default class Elysia<
 
 		const adapter = this['~adapter'].handler
 
+		// I have nothing but my burger and I want nothing more
+		// The static handler is needed once per path variant (exact, loose and
+		// encoded), but a Response body can only be cloned a limited number of
+		// times. Build the handler once and reuse its factory so each variant
+		// gets a fresh clone without touching the original body again.
+		let nativeStaticHandlerFactory:
+			| (() => MaybePromise<Response | undefined>)
+			| undefined = undefined
+
+		const getNativeStaticHandlerFactory = () => {
+			if (nativeStaticHandlerFactory) return nativeStaticHandlerFactory
+
+			// `onRequest` is deliberately not run here. A request hook invoked
+			// at registration time only ever sees a synthetic request, so its
+			// result cannot stand in for the real one - a route with request
+			// hooks is denied native promotion instead.
+			const fn = adapter.createNativeStaticHandler?.(handle, hooks, {
+				headers: Object.assign({}, this.setHeaders)
+			} as Context['set'])
+
+			return (nativeStaticHandlerFactory =
+				fn instanceof Promise
+					? () => fn
+					: (fn ?? (() => undefined)))
+		}
+
 		const nativeStaticHandler =
 			typeof handle !== 'function'
-				? () => {
-						// `onRequest` is deliberately not run here. A request
-						// hook invoked at registration time only ever sees a
-						// synthetic request, so its result cannot stand in for
-						// the real one - a route with request hooks is denied
-						// native promotion instead.
-						const fn = adapter.createNativeStaticHandler?.(
-							handle,
-							hooks,
-							{
-								headers: Object.assign({}, this.setHeaders)
-							} as Context['set']
-						)
-
-						return fn instanceof Promise
-							? fn.then((fn) => {
-									if (fn) return fn
-								})
-							: fn?.()
-					}
+				? () => getNativeStaticHandlerFactory()()
 				: undefined
 
 		const useNativeStaticResponse =
