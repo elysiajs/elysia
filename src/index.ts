@@ -901,10 +901,12 @@ export default class Elysia<
 				headers: Object.assign({}, this.setHeaders)
 			} as Context['set'])
 
-			return (nativeStaticHandlerFactory =
+			nativeStaticHandlerFactory =
 				fn instanceof Promise
 					? () => fn
-					: (fn ?? (() => undefined)))
+					: (fn ?? (() => undefined))
+
+			return nativeStaticHandlerFactory
 		}
 
 		const nativeStaticHandler =
