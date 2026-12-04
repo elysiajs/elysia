@@ -5,6 +5,7 @@ import { defaultAdapter } from '../../adapter/constants'
 import { frozenRootOf } from '../../generation'
 import { returnedErrorClasses } from '../../handler/utils'
 import { originalFunction } from '../../type/shared'
+import { declaredInference } from '../../declared-inference'
 import { isAsyncFunction, mayReturnPromise } from '../utils'
 import { deriveModes } from './utils'
 import { isResponseMap } from './frozen-validator'
@@ -132,12 +133,20 @@ export function routeShape(
 			case 'undefined':
 				return feed('U')
 
-			case 'function':
+			case 'function': {
 				// compile replaces refine checks in place
 				v = originalFunction(v)
 				if (ids.has(v)) return feed('#' + ids.get(v))
+
 				ids.set(v, ids.size)
-				return feed(isAsyncFunction(v) ? 'fa' : 'fs')
+				feed(isAsyncFunction(v) ? 'fa' : 'fs')
+
+				// a replay skips inference, so what a function declares is part of the route
+				const declared = declaredInference(v)
+				if (declared) feed('i' + JSON.stringify(declared))
+
+				return
+			}
 
 			case 'symbol':
 				unsupported = true

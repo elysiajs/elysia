@@ -13,6 +13,7 @@ Feature:
 - programmatic `defer` API
 - export `isPlainObject` from `elysia/utils`
 - on Bun, signed-cookie verification uses the native constant-time `crypto.timingSafeEqual` instead of loading `node:crypto`
+- a hook function's own `~inference` property (`{ route: true }`, missing fields false) replaces reading its source, so a plugin's global hook that keeps the context whole no longer makes every route parse headers, query, cookies and body
 - `.wrap()` passes the app that serves as a second argument, so a wrap a plugin registered knows which app it runs on
 
 Breaking Change:
@@ -21,6 +22,7 @@ Breaking Change:
 - swap route hook and handler parameter position
 - remove soft-deprecated APIs
 - websocket/trace/autohead is now opt-in
+- WebSocket: route context is read from `ws` itself (`ws.query`, `ws.params`, `ws.headers`, derived and decorated values), 1.x `ws.data.query` is `undefined` ([#2017](https://github.com/elysiajs/elysia/issues/2017))
 - change several internal exports
 - `getSchemaValidator` renamed to `Validator.create`
 - `NotFoundError` renamed to `NotFound`
@@ -77,6 +79,8 @@ Breaking Change:
 
 Behavior Change:
 
+- a guard's `detail` merges down to what it covers instead of being replaced: an inner guard and the route keep what the outer guard declares, the closer one wins a key both set (a list included: a route's `security: []` clears a guard's), and `tags` add up (`['Admin']` on a guard and `['Report']` on a route give `['Admin', 'Report']`). A named plugin's `detail` applies once however many layers use it
+- a hook that keeps the context in an outer variable (`kept = ctx`) or on an object (`frame.ctx = ctx`) builds every context field, as one that passes it to a function does (an outer variable read as using none of it); a property named like the context parameter (`frame.ctx`) no longer counts as using the context
 - a macro applied by a `.guard()` reaches each route: its `handler` wraps a route that has its own hook, flat guards stack, and its `introspect` runs per route on the merged hooks instead of once on the guard's hooks (twice on a WebSocket route). A named plugin used at two layers still installs each once
 - a generator's chunks are cleaned by the route's `response` schema for the status they are sent with: fields the schema leaves out no longer reach the client, `status()` around a generator no longer fails with a 500, and `sse()` keeps its framing. A chunk is not validated: a string, bytes, a Blob, a Date or a Map goes out as it came, and Clean throwing errors the stream instead of sending the chunk. A `ReadableStream` and a generator inside a `Response` are unchanged
 - a generator chunk that `JSON.stringify` cannot serialize (an object with a cycle, a `BigInt` inside it or a throwing `toJSON`) errors the stream, like a returned object fails with a 500, instead of sending `[object Object]` or its `toString()`
@@ -266,9 +270,15 @@ Bug fix:
 - [#2024](https://github.com/elysiajs/elysia/issues/2024) an AOT wired build crashed at startup with `The superclass is not a constructor` (e.g. a response schema with a `t.Union` of literals)
 - `sanitize` was silently dropped from a binary compiled with `--disallow-code-generation-from-strings=strict`: the AOT build refused to freeze a sanitized mirror, and the live one fell back to TypeBox Clean, which can't sanitize. Sanitized mirrors are now frozen and take the functions from the app's config, and a slot that still can't get a mirror fails the route instead of serving unsanitized input
 - the AOT build renamed a schema key or string that looked like a check name (`check_0`, `check_ab`), so a valid request got a 422 or lost the key
-- update `exact-mirror` to `1.2.7`: `sanitize` reaches the items of an array of strings, and an object with absent optional keys stays out of V8 dictionary mode
+- update `exact-mirror` to `1.2.8` (peer range `>= 1.2.8`): `sanitize` reaches the items of an array of strings, an object with absent optional keys stays out of V8 dictionary mode, and a value is checked to be an array before one is created for it
 - [#2051](https://github.com/elysiajs/elysia/issues/2051) `normalize` rejected an unknown property of an object with `additionalProperties: false` (422 on body / query / headers / cookie, 500 on response) instead of stripping it as 1.x did: a rejected value is now stripped and checked once more, a valid one is untouched, and `normalize: false` still rejects. Needs `exact-mirror` newer than `1.2.7`, which no longer sizes an array copy from the `length` of a non-array
 - [#2031](https://github.com/elysiajs/elysia/issues/2031) [Type] a generic macro's returned schema was typed at its constraint; a `$type` lambda's `body` / `query` / `params` / `headers` / `cookie` / `response` members now type it per call site
+- [#2037](https://github.com/elysiajs/elysia/issues/2037) an error returned from `onRequest` (an `HTTPError`, an `Error`, an instance of a class the app registered with `.onError(Class, fn)`) was sent as a `500` body; it is now handled as a thrown one, as in `derive`, `beforeHandle`, `afterHandle` and the handler: its own status and headers answer, `onError` runs and a trace's `request` phase reports it
+- [#1972](https://github.com/elysiajs/elysia/issues/1972) a guard's `detail` (OpenAPI tags, security, `hide`) was dropped from a route with a hook of its own
+- [#2061](https://github.com/elysiajs/elysia/issues/2061) [Type] the statuses a macro can answer with (`problem()` / `status()` from its hooks) were lost from the route's response type when the route also selected a macro that returns nothing
+- [#2054](https://github.com/elysiajs/elysia/issues/2054) [Type] `ws.raw` is typed in WebSocket handlers (`ws.raw.getBufferedAmount()`)
+- [#1973](https://github.com/elysiajs/elysia/issues/1973) a CommonJS bundle made by Bun (`bun build --format=cjs`, `bun build --compile --bytecode`) failed to load with `Cannot use 'import.meta' outside a module`
+- [#1994](https://github.com/elysiajs/elysia/issues/1994) AOT: an entry reading a bundler `define` constant as a bare identifier (`BUILD_VERSION`) failed the build with a `ReferenceError`, the entry being evaluated before the bundler replaces anything. The Bun plugin now reads `Bun.build`'s `define`, and the new `define` option gives the same constants to the other bundlers' plugins. A constant with a JSON value is a global while the entry is captured
 - error hooks get `cookie` after a parse, transform, validation or cookie-signature failure (reading it crashed into a `500`); those cookies are not validated, signed ones are verified on read
 - setting a cookie whose schema field is a codec (e.g. `t.Date`) sends, and signs, the encoded value, so the next request reads it back instead of failing with `422`
 - a codec (`t.Date`, `t.Codec(...)`) or refinement inside a `.model()` or `t.Ref` schema was never decoded or enforced
@@ -314,7 +324,7 @@ Chore:
 Known issue:
 
 - `t.ObjectString` with an optional or coercing inner field drops those fields on the default `normalize`, use `normalize: 'typebox'` until the next `exact-mirror` release
-- a returned `new Response(stream)` is not observed like a bare `ReadableStream`, so `derive` dispose / `defer()` / `afterResponse` still run before its body is read; return the stream itself
+- [#2065](https://github.com/elysiajs/elysia/issues/2065) a returned `new Response(stream)` is not observed like a bare `ReadableStream` or a generator, so `derive` dispose / `defer()` / `afterResponse` still run before its body is read: a resource the stream reads from is released under it. Return the stream itself and set headers and status through `set`. Observing a `Response` means reading its body, which on Bun takes every `Response` off the native send path (sent chunked, without a content-length)
 - a stream or generator that reaches 64 chunks or 4 MiB and that a later hook replaces, or that a throwing `afterHandle` / `mapResponse` leaves behind, is never drained, so `afterResponse` / dispose for that request do not run; the hook can `return()` / `cancel()` the `responseValue` it drops
 - routes served by Bun native static promotion (static-literal `GET` handlers with no hooks other than `error`) answer `HEAD` natively (200) and honour `If-None-Match` against Bun's own `etag` (304), while non-promoted routes answer `HEAD` only when `autoHead` is enabled (404 otherwise) and never send an `etag`. Accepted for 2.0; both divergences are pinned in `test/adapter/bun/native-head-policy.test.ts`
 - a static-value route (`.get(path, value)`) keeps the `.headers()` app defaults over a hook: a `request`, `transform`, `derive`, `beforeHandle`, `afterHandle`, `mapResponse` or `trace` hook that overrides or deletes such a header in `set.headers` (e.g. `cache-control: no-store` on a per-user response) is ignored on that route, because the defaults are prepared into its response at startup and a prepared response's own headers outrank `set`. A hook `content-type` likewise loses to the MIME generated for a static string, number, object or array, with or without `.headers()`. Headers that `.headers()` does not declare, and every header on a function route, apply normally. Use a function handler (`.get(path, () => value)`) when a hook must change these headers

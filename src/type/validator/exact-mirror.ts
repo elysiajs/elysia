@@ -14,7 +14,7 @@ export const getExactMirror = () => {
 	try {
 		const module =
 			requireExactMirror() ??
-			syncRequire(import.meta, import.meta.url)?.('exact-mirror')
+			syncRequire(import.meta.url)?.('exact-mirror')
 		const mirror = module?.default ?? module
 
 		if (typeof mirror === 'function') exactMirror = mirror

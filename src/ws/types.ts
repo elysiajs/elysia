@@ -1,5 +1,6 @@
 import type { AnyElysia } from '../base'
 import type { Context } from '../context'
+import type { WSConnectionData } from './context'
 import type {
 	BaseMacro,
 	DocumentDecoration,
@@ -139,6 +140,7 @@ export interface ElysiaWSLike<
 	readonly remoteAddress: string
 	readonly readyState: WebSocketReadyState
 	readonly id: string
+	readonly raw: ServerWebSocket<WSConnectionData>
 	body: Route['body']
 }
 

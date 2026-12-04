@@ -143,6 +143,61 @@ export interface ElysiaAotOptions {
 	 * @default undefined
 	 */
 	verbose?: boolean
+
+	/**
+	 * Build-time constants the entry reads as bare identifiers, as given to
+	 * the bundler's `define` (each value is JSON source). The entry is
+	 * evaluated at build to capture its routes, before the bundler replaces
+	 * anything, so they are globals for that evaluation only: a read through
+	 * `globalThis` sees them there and not in the bundle, code the entry
+	 * leaves running (a timer) no longer does, and so does an entry without
+	 * `define` captured at the same time
+	 *
+	 * The Bun plugin reads `Bun.build`'s own `define` when this is unset
+	 */
+	define?: Record<string, string>
+}
+
+const bareIdentifier = /^[\p{ID_Start}$_][\p{ID_Continue}$]*$/u
+
+type HeldDefine = [key: string, previous: PropertyDescriptor | undefined][]
+
+// held before a `define` can name them
+const root = globalThis as Record<string, unknown>
+const { defineProperty, getOwnPropertyDescriptor } = Object
+const { parse } = JSON
+
+// one capture holds the constants at a time: two would restore each other's
+let defineTurn: Promise<void> = Promise.resolve()
+
+// A dotted key (`process.env.X`) reads as undefined instead of throwing, and
+// a value that is not JSON has no build-time value to give. A global of the
+// same name gives way, as it does in the bundle
+function installDefine(define: Record<string, string> | undefined) {
+	const held: HeldDefine = []
+	if (!define) return held
+
+	for (const key of Object.keys(define)) {
+		if (!bareIdentifier.test(key)) continue
+
+		try {
+			const value = parse(define[key])
+			const previous = getOwnPropertyDescriptor(root, key)
+
+			root[key] = value
+			held.push([key, previous])
+		} catch {}
+	}
+
+	return held
+}
+
+function restoreDefine(held: HeldDefine) {
+	for (const [key, previous] of held)
+		try {
+			if (previous) defineProperty(root, key, previous)
+			else delete root[key]
+		} catch {}
 }
 
 function findPackageRoot(from: string = process.cwd()) {
@@ -1327,6 +1382,13 @@ export async function generateCompiledArtifacts(
 			`[elysia-aot] entry uses the ${moduleCondition === 'cjs' ? 'CommonJS "require"' : 'ESM "import"'} package condition, but the AOT build plugin was loaded through ${loadedModuleCondition === 'cjs' ? 'CommonJS "require"' : 'ESM "import"'}; entry: ${JSON.stringify(resolveEntry(file))}. Load the plugin through ${moduleCondition === 'cjs' ? 'require()' : 'import'} so capture and generated registration share one Elysia module instance.`
 		)
 
+	const turn = defineTurn
+	let endTurn: (() => void) | undefined
+	if (options?.define) {
+		defineTurn = new Promise((resolve) => (endTurn = resolve))
+		await turn
+	}
+
 	const previousAotBuild = process.env.ELYSIA_AOT_BUILD
 	process.env.ELYSIA_AOT_BUILD = '1'
 
@@ -1334,6 +1396,8 @@ export async function generateCompiledArtifacts(
 	if (options?.verbose) process.env.ELYSIA_AOT_VERBOSE = '1'
 	// unset option: leave ELYSIA_AOT_VERBOSE as the user set it
 	else if (options?.verbose === false) delete process.env.ELYSIA_AOT_VERBOSE
+
+	const defined = installDefine(options?.define)
 
 	try {
 		const entry = resolveEntry(file)
@@ -1708,12 +1772,20 @@ export async function generateCompiledArtifacts(
 			virtualType
 		}
 	} finally {
-		if (previousAotBuild === undefined) delete process.env.ELYSIA_AOT_BUILD
-		else process.env.ELYSIA_AOT_BUILD = previousAotBuild
+		try {
+			// first: `process` may be one of them
+			restoreDefine(defined)
 
-		if (previousAotVerbose === undefined)
-			delete process.env.ELYSIA_AOT_VERBOSE
-		else process.env.ELYSIA_AOT_VERBOSE = previousAotVerbose
+			if (previousAotBuild === undefined)
+				delete process.env.ELYSIA_AOT_BUILD
+			else process.env.ELYSIA_AOT_BUILD = previousAotBuild
+
+			if (previousAotVerbose === undefined)
+				delete process.env.ELYSIA_AOT_VERBOSE
+			else process.env.ELYSIA_AOT_VERBOSE = previousAotVerbose
+		} finally {
+			endTurn?.()
+		}
 	}
 }
 

@@ -1,6 +1,7 @@
 /* eslint-disable @typescript-eslint/no-unused-vars */
 import {
 	Elysia,
+	HTTPError,
 	InternalServerError,
 	InvalidCookie,
 	NotFound,
@@ -9,6 +10,7 @@ import {
 	t,
 	validationDetail
 } from '../../src'
+import { trace } from '../../src/plugin/trace'
 import { describe, expect, it, spyOn } from 'bun:test'
 import { post, json } from '../utils'
 import * as z from 'zod'
@@ -402,6 +404,129 @@ describe('Error lifecycle', () => {
 
 		expect(body).toEqual({
 			somePretty: 'json'
+		})
+	})
+
+	// #2037: a hook that returns an error means the same as one that throws it,
+	// on every lane the dispatcher has for onRequest
+	describe('error returned from onRequest', () => {
+		class Limited extends HTTPError.id('LIMITED', 429) {
+			readonly headers = { 'retry-after': '5' }
+		}
+
+		class Banned {
+			reason = 'spam'
+		}
+
+		const lanes = {
+			sync: (app: any, value: () => unknown) =>
+				app.onRequest(() => value() as any),
+			async: (app: any, value: () => unknown) =>
+				app.onRequest(async () => value() as any),
+			traced: (app: any, value: () => unknown) =>
+				app
+					.use(trace())
+					.trace(({ onRequest }) => onRequest(() => {}))
+					.onRequest(() => value() as any),
+			plugin: (app: any, value: () => unknown) =>
+				app.use(new Elysia().onRequest(() => value() as any))
+		}
+
+		for (const [lane, register] of Object.entries(lanes)) {
+			it(`answers with the error's own response (${lane})`, async () => {
+				const seen: unknown[] = []
+				const app = register(
+					new Elysia().onError(({ error }) => {
+						seen.push(error)
+					}),
+					() => new Limited()
+				).get('/', () => 'ok')
+
+				for (const path of ['/', '/missing']) {
+					const response = await app.handle(path)
+
+					expect(response.status).toBe(429)
+					expect(response.headers.get('retry-after')).toBe('5')
+				}
+
+				expect(seen).toHaveLength(2)
+				expect(seen[0]).toBeInstanceOf(Limited)
+			})
+
+			it(`reaches the handler of a registered class (${lane})`, async () => {
+				const app = register(
+					new Elysia().onError(Banned, ({ set }) => {
+						set.status = 403
+						return 'banned'
+					}),
+					() => new Banned()
+				).get('/', () => 'ok')
+
+				const response = await app.handle('/')
+
+				expect(response.status).toBe(403)
+				expect(await response.text()).toBe('banned')
+			})
+		}
+
+		it('fails the request phase of a trace, as a thrown one does', async () => {
+			const reported: Record<string, unknown> = {}
+
+			for (const mode of ['returned', 'thrown']) {
+				const app = new Elysia()
+					.use(trace())
+					.trace(({ onRequest }) =>
+						onRequest(({ onStop }) =>
+							onStop(({ error }) => {
+								reported[mode] = error
+							})
+						)
+					)
+					.onRequest(() => {
+						const error = new Limited()
+						if (mode === 'thrown') throw error
+
+						return error as any
+					})
+					.get('/', () => 'ok')
+
+				await app.handle('/')
+			}
+
+			expect(reported.thrown).toBeInstanceOf(Limited)
+			expect(reported.returned).toBeInstanceOf(Limited)
+		})
+
+		it('answers an aborted request the same with and without a trace', async () => {
+			const answer = async (traced: boolean) => {
+				let handled = 0
+				const controller = new AbortController()
+
+				const app = new Elysia().onError(() => {
+					handled++
+				})
+				if (traced)
+					app.use(trace()).trace(({ onRequest }) =>
+						onRequest(() => {})
+					)
+
+				app.onRequest(async () => {
+					controller.abort()
+					await Bun.sleep(1)
+
+					return new Limited() as any
+				}).get('/', () => 'ok')
+
+				const response = await app.handle(
+					new Request('http://localhost/', {
+						signal: controller.signal
+					})
+				)
+
+				return { status: response.status, handled }
+			}
+
+			expect(await answer(true)).toEqual(await answer(false))
 		})
 	})
 

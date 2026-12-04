@@ -576,6 +576,8 @@ interface TraceRequestKit {
 		set: Context['set'],
 		context: Context
 	): unknown
+	// absent on a core older than this provider
+	forward?<T>(value: T): T
 	afterResponse(context: Context): void
 	fail(context: Context, error: Error): MaybePromise<Response>
 	failRoute(context: Context, error: Error): MaybePromise<Response>
@@ -595,6 +597,7 @@ export function requestLane(kit: TraceRequestKit) {
 		armedAbort,
 		extractPath,
 		mapResponse,
+		forward,
 		afterResponse,
 		fail,
 		failRoute,
@@ -652,6 +655,10 @@ export function requestLane(kit: TraceRequestKit) {
 					if (abortSignal) (context as any)['~sig'] ??= request.signal
 					result = await result
 				}
+
+				// before the hook's report ends: it is this hook's error. An
+				// aborted request answers nothing, as without a trace
+				if (!armedAbort(context)) forward?.(result)
 
 				for (let j = 0; j < traceLength; j++) endReports[j]?.()
 

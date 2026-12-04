@@ -1,8 +1,11 @@
 import { fnv1a, evictOldestHalf } from './utils'
 import { getCompilerSession } from './compile/aot'
 import { scanTokens, type ScanToken } from './compile/lexer'
+import { declaredInference } from './declared-inference'
 
 import type { Handler, AppHook } from './types'
+
+export { declaredInference }
 
 export namespace Sucrose {
 	export interface Inference {
@@ -77,6 +80,9 @@ const defaultSucrose = (): Sucrose.Inference => ({
 })
 
 const emptyInference = Object.freeze(defaultSucrose())
+
+// every line terminator automatic semicolon insertion ends a statement on
+const lineBreak = /[\n\r\u2028\u2029]/
 
 const channel = (value: string): keyof Sucrose.Inference | undefined => {
 	switch (value) {
@@ -314,7 +320,52 @@ export function inferParameterReads<K extends string>(
 			return null
 	}
 
-	type Pattern = [channels: Set<false | K>, rest?: string]
+	// whether the name at `at` is declared by the statement it is in: `const a = c, b = a` declares
+	// `b` too. Only a declarator slot counts; a bracket, `;`, `in` or a line break that could end
+	// the statement stops the walk
+	const declared = (at: number) => {
+		const slot = tokens[at - 1]?.value
+		if (
+			slot !== ',' &&
+			slot !== 'const' &&
+			slot !== 'let' &&
+			slot !== 'var'
+		)
+			return false
+
+		for (let j = at - 1, depth = 0; j >= bodyStart; j--) {
+			const { value } = tokens[j]
+			if (
+				!depth &&
+				(value === ';' ||
+					value === 'in' ||
+					(value !== ',' &&
+						lineBreak.test(
+							source.slice(tokens[j].at, tokens[j + 1].at)
+						)))
+			)
+				return false
+
+			if (value === ')' || value === ']' || value === '}') depth++
+			else if (value === '(' || value === '[' || value === '{') {
+				if (!depth--) return false
+			} else if (
+				!depth &&
+				(value === 'const' || value === 'let' || value === 'var')
+			) {
+				const before = tokens[j - 1]?.value
+				return before !== '.' && before !== '?.'
+			}
+		}
+
+		return false
+	}
+
+	type Pattern = [
+		channels: Set<false | K>,
+		rest: string | undefined,
+		start: number
+	]
 
 	const patterns: Pattern[] = []
 	let closedPattern: Pattern | undefined
@@ -322,7 +373,7 @@ export function inferParameterReads<K extends string>(
 	for (let i = bodyStart; i < tokens.length; i++) {
 		const token = tokens[i]
 		if (token.value === '{') {
-			patterns.push([new Set()])
+			patterns.push([new Set(), undefined, i])
 			closedPattern = undefined
 			continue
 		}
@@ -368,14 +419,28 @@ export function inferParameterReads<K extends string>(
 			) {
 				const left = tokens[i - 1]
 				if (left?.k === 'i') {
-					if (strict) return null
+					// only a new local holds the context: a member or an outer variable lets it escape
+					const member = tokens[i - 2]?.value
+					if (
+						strict ||
+						member === '.' ||
+						member === '?.' ||
+						!declared(i - 1)
+					)
+						return null
+
 					aliases.add(left.value)
 				} else if (left?.value === '}' && closedPattern) {
 					for (const key of closedPattern[0]) {
 						if (key === false) return null
 						keys.add(key)
 					}
-					if (closedPattern[1]) aliases.add(closedPattern[1])
+
+					if (closedPattern[1]) {
+						// `({ ...kept } = ctx)` keeps the rest of the context in an outer variable
+						if (!declared(closedPattern[2])) return null
+						aliases.add(closedPattern[1])
+					}
 				}
 			}
 
@@ -383,6 +448,9 @@ export function inferParameterReads<K extends string>(
 		}
 
 		if (token.k !== 'i') continue
+		// `x.ctx` names a property, not the binding
+		const before = tokens[i - 1]?.value
+		if (before === '.' || before === '?.') continue
 		if (token.value === 'arguments' || token.value === 'eval') return null
 		if (!aliases.has(token.value)) continue
 
@@ -474,7 +542,12 @@ export function sucrose(
 
 		let inferred = functionCaches.get(event as Function)
 		if (!inferred) {
-			if (typeof event === 'function' && Object.hasOwn(event, 'toString'))
+			const declared = declaredInference(event)
+			if (declared) inferred = declared
+			else if (
+				typeof event === 'function' &&
+				Object.hasOwn(event, 'toString')
+			)
 				// An own `toString` is a forged source
 				inferred = allAccessed
 			else {

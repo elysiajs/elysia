@@ -190,3 +190,22 @@ const app = new Elysia().use(websocket())
 		message() {}
 	})
 }
+
+// #2054: `raw` is the runtime's own socket, the way to reach what the wrapper
+// does not forward (backpressure through `getBufferedAmount`)
+{
+	app.ws('/raw', {
+		open(ws) {
+			expectTypeOf(ws.raw.getBufferedAmount()).toEqualTypeOf<number>()
+		},
+		message(ws) {
+			expectTypeOf(ws.raw.getBufferedAmount()).toEqualTypeOf<number>()
+		},
+		drain(ws) {
+			expectTypeOf(ws.raw.getBufferedAmount()).toEqualTypeOf<number>()
+		},
+		close(ws) {
+			expectTypeOf(ws.raw.readyState).toEqualTypeOf<0 | 1 | 2 | 3>()
+		}
+	})
+}

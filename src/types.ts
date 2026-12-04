@@ -2177,12 +2177,11 @@ type MacroLambdaContext<Value, HookValue> =
 
 // Distribute over the selected macros before intersecting. Indexing the union
 // instead collapses a schema-less macro's `unknown` with its sibling's schema
-// into `unknown`
+// into `unknown`, and a macro without `return` with its sibling's statuses
 type UnionMacroContext<A> = UnionToIntersect<
 	A extends unknown ? { [K in Exclude<keyof A, 'return'>]: A[K] } : never
 > & {
-	// @ts-ignore Allow recursive Macro.return without collapse into
-	return: { _: A['return'] }
+	return: { _: A extends { return: infer Return } ? Return : never }
 }
 
 export type MacroToContext<

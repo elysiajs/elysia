@@ -34,7 +34,7 @@
       },
       "peerDependencies": {
         "@types/bun": ">= 1.3.0",
-        "exact-mirror": ">= 1.2.7",
+        "exact-mirror": ">= 1.2.8",
         "openapi-types": ">= 12.0.0",
         "typebox": ">= 1.3.35",
         "typescript": ">= 5.7.0",

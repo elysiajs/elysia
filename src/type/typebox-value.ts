@@ -80,7 +80,7 @@ function resolveNamespaces(): TypeboxNamespaces {
 	const bundled = requireTypebox()
 	if (bundled) return bundled
 
-	const req = syncRequire(import.meta, import.meta.url)
+	const req = syncRequire(import.meta.url)
 
 	if (!req)
 		throw new Error(

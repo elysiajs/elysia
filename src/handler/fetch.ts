@@ -7,7 +7,10 @@ import {
 	emptyResponse,
 	getNotFoundBody,
 	getNotFound,
-	drainDisposables
+	drainDisposables,
+	forwardError,
+	forwardErrorOf,
+	returnedErrorClasses
 } from './utils'
 
 import { createContext, type Context } from '../context'
@@ -648,6 +651,12 @@ export function createFetchHandler(
 	// write one while it is mapped
 	const mapEarly: typeof mapResponse = signedEarly ?? mapResponse
 
+	// an error an onRequest hook returns is a thrown one, as in the route lanes
+	const earlyErrorClasses = returnedErrorClasses({ error: errorHooks })
+	const forwardEarly = earlyErrorClasses
+		? forwardErrorOf(earlyErrorClasses)
+		: forwardError
+
 	if (traceRequestPhase)
 		return traceProvider!.requestLane({
 			Context,
@@ -657,7 +666,10 @@ export function createFetchHandler(
 			armEager,
 			armedAbort,
 			extractPath,
-			mapResponse: mapEarly,
+			// a provider older than this core has no `forward` to call
+			mapResponse: (response, set, context) =>
+				mapEarly(forwardEarly(response), set, context),
+			forward: forwardEarly,
 			afterResponse,
 			fail,
 			failRoute,
@@ -717,7 +729,8 @@ export function createFetchHandler(
 					if (abortSignal && (context as any)['~sig']?.aborted)
 						return emptyResponse.clone() as Response
 
-					if (result !== undefined) return respond(context, result)
+					if (result !== undefined)
+						return respond(context, forwardEarly(result))
 				}
 
 				routed = true
@@ -756,7 +769,7 @@ export function createFetchHandler(
 						return run(context, request, i + 1)
 
 					try {
-						return respond(context, result)
+						return respond(context, forwardEarly(result))
 					} catch (error) {
 						return fail(context, error as Error)
 					}

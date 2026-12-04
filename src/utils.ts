@@ -406,8 +406,10 @@ export function compactBeforeHandlePrefix(start: ChainNode | undefined) {
 
 // A registration (`ChainNode.key`) installs one bit per lifecycle event it
 // holds; the bit is the event's index in `installEvents`. `derive` lowers
-// into `beforeHandle` but is its own lifecycle; schemas never deduplicate
+// into `beforeHandle` but is its own lifecycle; schemas never deduplicate.
+// `detail` is merged, so a registration walked twice would join its lists twice
 const deriveSlot = 15
+const detailSlot = 14
 
 export type Installs = ReadonlyMap<string, number>
 
@@ -439,7 +441,7 @@ function installBits(added: Partial<AppHook> | undefined) {
 
 	for (const key in added) {
 		const v = (added as any)[key]
-		const slot = installEvents.indexOf(key)
+		const slot = key === 'detail' ? detailSlot : installEvents.indexOf(key)
 
 		if (v == null || slot === -1) continue
 
@@ -641,6 +643,16 @@ export function flattenChain(
 
 						held[key] = rank
 						;(result as any)[key] = v
+					} else if (key === 'detail') {
+						if (counted) {
+							if (done & (1 << detailSlot)) continue
+							bits |= 1 << detailSlot
+						}
+
+						;(result as any).detail = mergeDetail(
+							(result as any).detail,
+							v
+						)
 					} else (result as any)[key] = v
 				}
 
@@ -1234,6 +1246,29 @@ const list = (v: any): any[] => (Array.isArray(v) ? v : [v])
 const prepend = (a: any, b: any): any =>
 	!a ? b : !b ? a : list(b).concat(list(a))
 
+function mergeDetail(outer: any, inner: any) {
+	if (!outer) return inner
+
+	const merged = clonePlainDeep(outer)
+	if (!inner) return merged
+
+	guardNonPlainLeaves(merged, inner)
+
+	const rest = nullObject()
+	for (const key of Object.keys(inner)) {
+		const value = inner[key]
+
+		if (!Array.isArray(value)) rest[key] = value
+		else
+			merged[key] =
+				key === 'tags' && Array.isArray(merged.tags)
+					? [...new Set(merged.tags.concat(value))]
+					: clonePlainDeep(value)
+	}
+
+	return mergeDeep(merged, rest)
+}
+
 export function mergeHook(
 	a: Partial<AppHook>,
 	b: Partial<AppHook> | undefined
@@ -1251,6 +1286,9 @@ export function mergeHook(
 			(a as any)[key] = prepend((a as any)[key], (b as any)[key])
 
 	if (a.schemas || b.schemas) a.schemas = prepend(a.schemas, b.schemas)
+
+	const detail = (b as any).detail
+	if (detail) (a as any).detail = mergeDetail(detail, (a as any).detail)
 
 	const aDerive = (a as any)['~deriveEntries']
 	const bDerive = (b as any)['~deriveEntries']
@@ -1279,6 +1317,11 @@ export const createErrorEventHandler = (fn: EventFn<'error'>, error: Error) => {
 		!(prototype instanceof Error)
 	)
 		(handler as any)['~errorClass'] = error
+
+	// the wrapper reads `error`, which every context has
+	const declared = Object.getOwnPropertyDescriptor(fn, '~inference')
+	if (declared && 'value' in declared)
+		(handler as any)['~inference'] = declared.value
 
 	return handler
 }

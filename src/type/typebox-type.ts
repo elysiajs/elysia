@@ -59,7 +59,7 @@ function resolveNamespaces(): TypeboxTypeNamespaces {
 		} catch {}
 
 	/* eslint-enable @typescript-eslint/no-require-imports */
-	const req = syncRequire(import.meta, import.meta.url)
+	const req = syncRequire(import.meta.url)
 
 	if (!req)
 		throw new Error(

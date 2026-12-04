@@ -1,5 +1,8 @@
 import { Elysia, inAotBuild, Manifest, t } from '../src'
 
+const q = new Elysia()
+	.decorate("a", "A")
+
 const app = new Elysia()
 	.guard({
 		derive: () => ({ b: 'b' })
