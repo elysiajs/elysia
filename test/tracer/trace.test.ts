@@ -506,4 +506,33 @@ describe('trace', () => {
 		await response.text()
 		expect(order).toEqual(['HANDLE', 'AFTER'])
 	})
+
+	it('runs once per request with all events when served by listen', async () => {
+		// A trace pairs events inside one callback, e.g. a timer started in
+		// onRequest and stopped in onAfterResponse. If the Bun route handler
+		// calls the trace again for later events, that pairing breaks
+		const calls: string[][] = []
+
+		const app = new Elysia()
+			.trace(
+				({ onRequest, onBeforeHandle, onHandle, onAfterResponse }) => {
+					const events: string[] = []
+					calls.push(events)
+					onRequest(() => events.push('request'))
+					onBeforeHandle(() => events.push('beforeHandle'))
+					onHandle(() => events.push('handle'))
+					onAfterResponse(() => events.push('afterResponse'))
+				}
+			)
+			.get('/', () => 'ok', { beforeHandle() {} })
+			.listen(0)
+
+		await fetch(`http://localhost:${app.server!.port}/`)
+		await delay(50)
+		await app.stop()
+
+		expect(calls).toEqual([
+			['request', 'beforeHandle', 'handle', 'afterResponse']
+		])
+	})
 })
