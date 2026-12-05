@@ -629,6 +629,8 @@ export const createDynamicHandler = (app: AnyElysia) => {
 					}
 				).response = response
 
+				let replaced: unknown
+
 				for (let i = 0; i < hooks.afterHandle.length; i++) {
 					let response: unknown = hooks.afterHandle[i].fn(
 						context as Context & {
@@ -702,9 +704,29 @@ export const createDynamicHandler = (app: AnyElysia) => {
 								responseValidator.Clean(response)
 						} catch {}
 
-					const result = mapEarlyResponse(response, context.set)
-					// @ts-expect-error
-					if (result !== undefined) return (context.response = result)
+					if (response !== undefined && response !== null) {
+						replaced = response
+						break
+					}
+				}
+
+				if (replaced !== undefined) response = context.response = replaced
+			}
+
+			if (hooks.mapResponse?.length) {
+				const mapContext = context as any
+
+				mapContext.response = mapContext.responseValue = response
+
+				for (let i = 0; i < hooks.mapResponse.length; i++) {
+					let mapped = hooks.mapResponse[i].fn(mapContext)
+					if (mapped instanceof Promise) mapped = await mapped
+
+					if (mapped !== undefined) {
+						response = mapContext.response = mapContext.responseValue =
+							mapped
+						break
+					}
 				}
 			}
 

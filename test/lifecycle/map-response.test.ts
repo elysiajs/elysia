@@ -26,6 +26,28 @@ describe('Map Response', () => {
 		expect(res).toBe('A')
 	})
 
+	it('work with aot: false', async () => {
+		const app = new Elysia({
+			aot: false,
+			cookie: { secrets: 'a', sign: true }
+		})
+			.mapResponse(({ cookie, response }) => {
+				cookie.session.value = 'plain'
+				return new Response(`map-${response}`)
+			})
+			.get('/', () => 'Hutao')
+			.get('/after', () => 'Hutao', { afterHandle: () => 'after' })
+
+		const a = await app.handle(req('/'))
+		const b = await app.handle(req('/after'))
+
+		expect([await a.text(), await b.text()]).toEqual([
+			'map-Hutao',
+			'map-after'
+		])
+		expect(a.headers.get('set-cookie')).toMatch(/^session=plain\./)
+	})
+
 	it('set header', async () => {
 		const app = new Elysia().get(
 			'/',
