@@ -629,6 +629,8 @@ export const createDynamicHandler = (app: AnyElysia) => {
 					}
 				).response = response
 
+				let replaced: unknown
+
 				for (let i = 0; i < hooks.afterHandle.length; i++) {
 					let response: unknown = hooks.afterHandle[i].fn(
 						context as Context & {
@@ -702,46 +704,87 @@ export const createDynamicHandler = (app: AnyElysia) => {
 								responseValidator.Clean(response)
 						} catch {}
 
-					const result = mapEarlyResponse(response, context.set)
-					// @ts-expect-error
-					if (result !== undefined) return (context.response = result)
+					if (typeof response === 'function') response = await response()
+					if (response !== undefined && response !== null) {
+						replaced = response
+						break
+					}
+				}
+
+				if (replaced !== undefined) response = context.response = replaced
+			}
+
+			let mapError: { error: unknown } | undefined
+
+			if (hooks.mapResponse?.length) {
+				const mapContext = context as any
+
+				mapContext.response = mapContext.responseValue = response
+
+				for (let i = 0; i < hooks.mapResponse.length; i++) {
+					let mapped
+					try {
+						mapped = hooks.mapResponse[i].fn(mapContext)
+						if (mapped instanceof Promise) mapped = await mapped
+					} catch (error) {
+						mapError = { error }
+						break
+					}
+
+					if (mapped !== undefined) {
+						response = mapContext.response = mapContext.responseValue =
+							mapped
+						break
+					}
 				}
 			}
 
-			if (context.set.cookie && cookieMeta?.sign) {
-				const secret = !cookieMeta.secrets
-					? undefined
-					: typeof cookieMeta.secrets === 'string'
-						? cookieMeta.secrets
-						: cookieMeta.secrets[0]
+			try {
+				if (context.set.cookie && cookieMeta?.sign) {
+					const secret = !cookieMeta.secrets
+						? undefined
+						: typeof cookieMeta.secrets === 'string'
+							? cookieMeta.secrets
+							: cookieMeta.secrets[0]
 
-				if (cookieMeta.sign === true) {
-					if (secret)
-						for (const [key, cookie] of Object.entries(
-							context.set.cookie
-						))
-							context.set.cookie[key].value = await signCookie(
-								cookie.value as any,
-								secret
-							)
-				} else {
-					const properties = getSchemaProperties(
-						validator?.cookie?.schema
-					)
+					if (cookieMeta.sign === true) {
+						if (secret)
+							for (const [key, cookie] of Object.entries(
+								context.set.cookie
+							))
+								context.set.cookie[key].value = await signCookie(
+									cookie.value as any,
+									secret
+								)
+					} else {
+						const properties = getSchemaProperties(
+							validator?.cookie?.schema
+						)
 
-					if (secret)
-						for (const name of cookieMeta.sign) {
-							if (!properties || !(name in properties)) continue
+						if (secret)
+							for (const name of cookieMeta.sign) {
+								if (!properties || !(name in properties)) continue
 
-							if (context.set.cookie[name]?.value) {
-								context.set.cookie[name].value =
-									await signCookie(
-										context.set.cookie[name].value as any,
-										secret
-									)
+								if (context.set.cookie[name]?.value) {
+									context.set.cookie[name].value =
+										await signCookie(
+											context.set.cookie[name].value as any,
+											secret
+										)
+								}
 							}
-						}
+					}
 				}
+			} catch (error) {
+				// let onError run, preferring the mapResponse error that happened first
+				context.response = undefined
+				throw mapError ? mapError.error : error
+			}
+
+			if (mapError) {
+				// sign cookies first, then let handleError run onError instead of the mapper again
+				context.response = undefined
+				throw mapError.error
 			}
 
 			// @ts-expect-error

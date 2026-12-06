@@ -26,6 +26,113 @@ describe('Map Response', () => {
 		expect(res).toBe('A')
 	})
 
+	it('work with aot: false', async () => {
+		const app = new Elysia({
+			aot: false,
+			cookie: { secrets: 'a', sign: true }
+		})
+			.mapResponse(({ cookie, response }) => {
+				cookie.session.value = 'plain'
+				return new Response(`map-${response}`)
+			})
+			.get('/', () => 'Hutao')
+			.get('/after', () => 'Hutao', { afterHandle: () => 'after' })
+
+		const a = await app.handle(req('/'))
+		const b = await app.handle(req('/after'))
+
+		expect([await a.text(), await b.text()]).toEqual([
+			'map-Hutao',
+			'map-after'
+		])
+		expect(a.headers.get('set-cookie')).toMatch(/^session=plain\./)
+	})
+
+	// I have nothing but my burger and I want nothing more
+	it('keep afterHandle and onError semantics with aot: false', async () => {
+		const app = new Elysia({
+			aot: false,
+			cookie: { secrets: 'x', sign: true }
+		})
+			.onError(() => 'fallback')
+			.mapResponse(({ response }) => {
+				if (response === 'raw') throw new Error('boom')
+			})
+			.get('/', ({ cookie }) => {
+				cookie.session.value = 'v'
+				return 'raw'
+			})
+			.get('/fn', () => 'a', { afterHandle: [() => () => {}, () => 'b'] })
+
+		const res = await Promise.all([
+			app.handle(req('/')),
+			app.handle(req('/fn'))
+		])
+		expect(await Promise.all(res.map((x) => x.text()))).toEqual([
+			'fallback',
+			'b'
+		])
+		expect(res[0].headers.get('set-cookie')).toMatch(/^session=v\./)
+	})
+
+	// throws once so only signing fails, not the later cookie serialization
+	const failsToSign = () => {
+		let thrown = false
+
+		return {
+			toJSON() {
+				if (!thrown) {
+					thrown = true
+					throw new Error('sign-boom')
+				}
+
+				return 'v'
+			}
+		}
+	}
+
+	it('run onError when cookie signing fails after mapResponse', async () => {
+		const app = new Elysia({
+			aot: false,
+			cookie: { secrets: 'x', sign: true }
+		})
+			.onError(() => 'signing-marker')
+			.mapResponse(() => {})
+			.get('/', ({ cookie }) => {
+				cookie.session.value = failsToSign()
+				return 'ok'
+			})
+
+		const res = await app.handle(req('/'))
+
+		expect(await res.text()).toBe('signing-marker')
+	})
+
+	it('give onError the mapResponse error when signing also fails', async () => {
+		let received: unknown
+
+		const app = new Elysia({
+			aot: false,
+			cookie: { secrets: 'x', sign: true }
+		})
+			.onError(({ error }) => {
+				received = error
+				return 'mapper-marker'
+			})
+			.mapResponse(() => {
+				throw new Error('mapper-boom')
+			})
+			.get('/', ({ cookie }) => {
+				cookie.session.value = failsToSign()
+				return 'ok'
+			})
+
+		const res = await app.handle(req('/'))
+
+		expect(await res.text()).toBe('mapper-marker')
+		expect((received as Error).message).toBe('mapper-boom')
+	})
+
 	it('set header', async () => {
 		const app = new Elysia().get(
 			'/',
