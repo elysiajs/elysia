@@ -739,40 +739,46 @@ export const createDynamicHandler = (app: AnyElysia) => {
 				}
 			}
 
-			if (context.set.cookie && cookieMeta?.sign) {
-				const secret = !cookieMeta.secrets
-					? undefined
-					: typeof cookieMeta.secrets === 'string'
-						? cookieMeta.secrets
-						: cookieMeta.secrets[0]
+			try {
+				if (context.set.cookie && cookieMeta?.sign) {
+					const secret = !cookieMeta.secrets
+						? undefined
+						: typeof cookieMeta.secrets === 'string'
+							? cookieMeta.secrets
+							: cookieMeta.secrets[0]
 
-				if (cookieMeta.sign === true) {
-					if (secret)
-						for (const [key, cookie] of Object.entries(
-							context.set.cookie
-						))
-							context.set.cookie[key].value = await signCookie(
-								cookie.value as any,
-								secret
-							)
-				} else {
-					const properties = getSchemaProperties(
-						validator?.cookie?.schema
-					)
+					if (cookieMeta.sign === true) {
+						if (secret)
+							for (const [key, cookie] of Object.entries(
+								context.set.cookie
+							))
+								context.set.cookie[key].value = await signCookie(
+									cookie.value as any,
+									secret
+								)
+					} else {
+						const properties = getSchemaProperties(
+							validator?.cookie?.schema
+						)
 
-					if (secret)
-						for (const name of cookieMeta.sign) {
-							if (!properties || !(name in properties)) continue
+						if (secret)
+							for (const name of cookieMeta.sign) {
+								if (!properties || !(name in properties)) continue
 
-							if (context.set.cookie[name]?.value) {
-								context.set.cookie[name].value =
-									await signCookie(
-										context.set.cookie[name].value as any,
-										secret
-									)
+								if (context.set.cookie[name]?.value) {
+									context.set.cookie[name].value =
+										await signCookie(
+											context.set.cookie[name].value as any,
+											secret
+										)
+								}
 							}
-						}
+					}
 				}
+			} catch (error) {
+				// let onError run, preferring the mapResponse error that happened first
+				context.response = undefined
+				throw mapError ? mapError.error : error
 			}
 
 			if (mapError) {
