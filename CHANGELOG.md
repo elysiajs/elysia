@@ -323,7 +323,6 @@ Chore:
 
 Known issue:
 
-- `t.ObjectString` with an optional or coercing inner field drops those fields on the default `normalize`, use `normalize: 'typebox'` until the next `exact-mirror` release
 - [#2065](https://github.com/elysiajs/elysia/issues/2065) a returned `new Response(stream)` is not observed like a bare `ReadableStream` or a generator, so `derive` dispose / `defer()` / `afterResponse` still run before its body is read: a resource the stream reads from is released under it. Return the stream itself and set headers and status through `set`. Observing a `Response` means reading its body, which on Bun takes every `Response` off the native send path (sent chunked, without a content-length)
 - a stream or generator that reaches 64 chunks or 4 MiB and that a later hook replaces, or that a throwing `afterHandle` / `mapResponse` leaves behind, is never drained, so `afterResponse` / dispose for that request do not run; the hook can `return()` / `cancel()` the `responseValue` it drops
 - routes served by Bun native static promotion (static-literal `GET` handlers with no hooks other than `error`) answer `HEAD` natively (200) and honour `If-None-Match` against Bun's own `etag` (304), while non-promoted routes answer `HEAD` only when `autoHead` is enabled (404 otherwise) and never send an `etag`. Accepted for 2.0; both divergences are pinned in `test/adapter/bun/native-head-policy.test.ts`

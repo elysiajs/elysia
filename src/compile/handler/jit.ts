@@ -22,7 +22,7 @@ import {
 	ValidationError,
 	isProduction
 } from '../../error'
-import { isDynamicRegex, StatusMap, traceEventIndex } from '../../constants'
+import { StatusMap, traceEventIndex } from '../../constants'
 import { applyErrorStatus } from '../../handler/error'
 import {
 	drainDisposables,
@@ -727,7 +727,8 @@ export function compileHandlerJit(
 	// paramless handler
 	let inlineUnsafe = false
 
-	if ((hasTrace || inference.route) && isDynamicRegex.test(path as string)) {
+	// a static route too: `/a` also answers `/a/`, so `path` isn't the route
+	if (hasTrace || inference.route) {
 		code += `c.route=${JSON.stringify(path)}\n`
 		inlineUnsafe = true
 	}

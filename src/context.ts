@@ -228,8 +228,8 @@ interface ContextBase<
 	/**
 	 * Path as registered to router
 	 *
-	 * Represent a path registered to a router, not a URL.
-	 * Set only for dynamic routes; for static routes, fall back to `path`.
+	 * Represent a path registered to a router, not a URL:
+	 * `/a/` registered answers `/a`, and its route stays `/a/`.
 	 *
 	 * @example '/id/:id'
 	 */

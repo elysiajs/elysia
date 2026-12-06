@@ -20,5 +20,6 @@ plans
 bench/d1/baseline
 bench/d1/runs
 ARCHITECTURE.md
+ORCHESTRATION.md
 .audit
 .unsound
