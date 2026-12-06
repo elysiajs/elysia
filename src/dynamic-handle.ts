@@ -704,6 +704,7 @@ export const createDynamicHandler = (app: AnyElysia) => {
 								responseValidator.Clean(response)
 						} catch {}
 
+					if (typeof response === 'function') response = await response()
 					if (response !== undefined && response !== null) {
 						replaced = response
 						break
@@ -719,8 +720,15 @@ export const createDynamicHandler = (app: AnyElysia) => {
 				mapContext.response = mapContext.responseValue = response
 
 				for (let i = 0; i < hooks.mapResponse.length; i++) {
-					let mapped = hooks.mapResponse[i].fn(mapContext)
-					if (mapped instanceof Promise) mapped = await mapped
+					let mapped
+					try {
+						mapped = hooks.mapResponse[i].fn(mapContext)
+						if (mapped instanceof Promise) mapped = await mapped
+					} catch (error) {
+						// let handleError run onError instead of the mapper again
+						mapContext.response = undefined
+						throw error
+					}
 
 					if (mapped !== undefined) {
 						response = mapContext.response = mapContext.responseValue =

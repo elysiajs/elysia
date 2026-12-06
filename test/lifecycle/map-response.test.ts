@@ -48,6 +48,26 @@ describe('Map Response', () => {
 		expect(a.headers.get('set-cookie')).toMatch(/^session=plain\./)
 	})
 
+	// I have nothing but my burger and I want nothing more
+	it('keep afterHandle and onError semantics with aot: false', async () => {
+		const app = new Elysia({ aot: false })
+			.onError(() => 'fallback')
+			.mapResponse(({ response }) => {
+				if (response === 'raw') throw new Error('boom')
+			})
+			.get('/', () => 'raw')
+			.get('/fn', () => 'a', { afterHandle: [() => () => {}, () => 'b'] })
+
+		const res = await Promise.all([
+			app.handle(req('/')),
+			app.handle(req('/fn'))
+		])
+		expect(await Promise.all(res.map((x) => x.text()))).toEqual([
+			'fallback',
+			'b'
+		])
+	})
+
 	it('set header', async () => {
 		const app = new Elysia().get(
 			'/',
