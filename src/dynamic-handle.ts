@@ -714,6 +714,8 @@ export const createDynamicHandler = (app: AnyElysia) => {
 				if (replaced !== undefined) response = context.response = replaced
 			}
 
+			let mapError: { error: unknown } | undefined
+
 			if (hooks.mapResponse?.length) {
 				const mapContext = context as any
 
@@ -725,9 +727,8 @@ export const createDynamicHandler = (app: AnyElysia) => {
 						mapped = hooks.mapResponse[i].fn(mapContext)
 						if (mapped instanceof Promise) mapped = await mapped
 					} catch (error) {
-						// let handleError run onError instead of the mapper again
-						mapContext.response = undefined
-						throw error
+						mapError = { error }
+						break
 					}
 
 					if (mapped !== undefined) {
@@ -772,6 +773,12 @@ export const createDynamicHandler = (app: AnyElysia) => {
 							}
 						}
 				}
+			}
+
+			if (mapError) {
+				// sign cookies first, then let handleError run onError instead of the mapper again
+				context.response = undefined
+				throw mapError.error
 			}
 
 			// @ts-expect-error
