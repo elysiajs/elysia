@@ -535,4 +535,30 @@ describe('trace', () => {
 			['request', 'beforeHandle', 'handle', 'afterResponse']
 		])
 	})
+
+	it("gives a plugin's local trace its own route's events", async () => {
+		// Each route reuses the trace listeners the app created for the
+		// request. A plugin's local trace isn't one of them, so it must not
+		// pick up the parent's listener just because it sits at the same index
+		const log: string[] = []
+		const tracer =
+			(name: string) =>
+			({ onHandle }: { onHandle: TraceProcess<'begin'> }) => {
+				onHandle(() => log.push(name))
+			}
+
+		const plugin = new Elysia()
+			.trace(tracer('plugin'))
+			.get('/plugin', () => 'ok')
+
+		const app = new Elysia().use(plugin).trace(tracer('parent')).listen(0)
+
+		await app.handle(req('/plugin'))
+		expect(log).toEqual(['plugin'])
+
+		log.length = 0
+		await fetch(`http://localhost:${app.server!.port}/plugin`)
+		await app.stop()
+		expect(log).toEqual(['plugin'])
+	})
 })

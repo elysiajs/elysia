@@ -93,10 +93,13 @@ const defaultParsers = [
 const createReport = ({
 	context = 'c',
 	trace = [],
+	cached = trace,
 	addFn
 }: {
 	context?: string
 	trace?: (TraceHandler | HookContainer<TraceHandler>)[]
+	// The traces c[ELYSIA_TRACE] was built from, in order
+	cached?: (TraceHandler | HookContainer<TraceHandler>)[]
 	addFn(string: string): void
 }) => {
 	if (!trace.length)
@@ -109,11 +112,22 @@ const createReport = ({
 			}
 		}
 
-	for (let i = 0; i < trace.length; i++)
+	const fnOf = (x: TraceHandler | HookContainer<TraceHandler>) =>
+		typeof x === 'function' ? x : x.fn
+	const cachedFns = cached.map(fnOf)
+
+	for (let i = 0; i < trace.length; i++) {
+		// Reuse the cached listener only if it came from this same trace.
+		// A route can have traces the app doesn't, e.g. a plugin's local one
+		const j = cachedFns.indexOf(fnOf(trace[i]))
+
 		addFn(
 			`let report${i},reportChild${i},reportErr${i},reportErrChild${i};` +
-				`let trace${i}=${context}[ELYSIA_TRACE]?.[${i}]??trace[${i}](${context});\n`
+				`let trace${i}=` +
+				(j === -1 ? '' : `${context}[ELYSIA_TRACE]?.[${j}]??`) +
+				`trace[${i}](${context});\n`
 		)
+	}
 
 	// const aliases: string[] = []
 
@@ -683,6 +697,7 @@ export const composeHandler = ({
 
 	const report = createReport({
 		trace: hooks.trace,
+		cached: app.event.trace,
 		addFn: (word) => {
 			fnLiteral += word
 		}
@@ -864,6 +879,7 @@ export const composeHandler = ({
 
 		const reporter = createReport({
 			trace: hooks.trace,
+			cached: app.event.trace,
 			addFn: (word) => {
 				afterResponse += word
 			}
