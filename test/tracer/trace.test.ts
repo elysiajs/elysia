@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'bun:test'
-import { Elysia, type TraceProcess, type TraceEvent } from '../../src'
+import {
+	Elysia,
+	type TraceProcess,
+	type TraceEvent,
+	type TraceListener
+} from '../../src'
 import { delay, req } from '../utils'
 
 describe('trace', () => {
@@ -543,7 +548,7 @@ describe('trace', () => {
 		const log: string[] = []
 		const tracer =
 			(name: string) =>
-			({ onHandle }: { onHandle: TraceProcess<'begin'> }) => {
+			({ onHandle }: { onHandle: TraceListener }) => {
 				onHandle(() => log.push(name))
 			}
 
@@ -559,5 +564,51 @@ describe('trace', () => {
 
 		// once from app.handle(), once from listen()
 		expect(log).toEqual(['plugin', 'plugin'])
+	})
+
+	// I have nothing but my burger and I want nothing more
+	it("runs a plugin's local trace once per request", async () => {
+		// The app didn't create this trace's listeners, so the route has to
+		// keep them for afterResponse. Otherwise handle and afterResponse
+		// land in two separate calls and can't be paired
+		const calls: string[][] = []
+
+		const plugin = new Elysia()
+			.trace(({ onHandle, onAfterResponse }) => {
+				const events: string[] = []
+				calls.push(events)
+				onHandle(() => events.push('handle'))
+				onAfterResponse(() => events.push('afterResponse'))
+			})
+			.get('/plugin', () => 'ok')
+
+		const app = new Elysia().trace(() => {}).use(plugin)
+
+		await app.handle(req('/plugin'))
+		await delay(50)
+
+		expect(calls).toEqual([['handle', 'afterResponse']])
+	})
+
+	it('gives each copy of a plugin used twice its own trace call', async () => {
+		// An unnamed plugin isn't deduplicated, so its global trace is
+		// registered twice with the same function. Each copy must get its
+		// own listeners, not both write to the first one
+		let calls = 0
+		const log: number[] = []
+
+		const plugin = new Elysia().trace({ as: 'global' }, ({ onHandle }) => {
+			const call = ++calls
+			onHandle(() => log.push(call))
+		})
+
+		const app = new Elysia()
+			.use(plugin)
+			.use(plugin)
+			.get('/', () => 'ok')
+
+		await app.handle(req('/'))
+
+		expect(log).toEqual([1, 2])
 	})
 })

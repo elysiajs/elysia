@@ -115,16 +115,24 @@ const createReport = ({
 	const fnOf = (x: TraceHandler | HookContainer<TraceHandler>) =>
 		typeof x === 'function' ? x : x.fn
 	const cachedFns = cached.map(fnOf)
+	const taken = new Set<number>()
 
 	for (let i = 0; i < trace.length; i++) {
 		// Reuse the cached listener only if it came from this same trace.
-		// A route can have traces the app doesn't, e.g. a plugin's local one
-		const j = cachedFns.indexOf(fnOf(trace[i]))
+		// A plugin used twice repeats its trace, so take each slot once
+		const fn = fnOf(trace[i])
+		let j = cachedFns.indexOf(fn)
+		while (taken.has(j)) j = cachedFns.indexOf(fn, j + 1)
+		if (j !== -1) taken.add(j)
 
 		addFn(
 			`let report${i},reportChild${i},reportErr${i},reportErrChild${i};` +
 				`let trace${i}=` +
-				(j === -1 ? '' : `${context}[ELYSIA_TRACE]?.[${j}]??`) +
+				(j === -1
+					? // A trace the app doesn't have, e.g. a plugin's local one.
+						// Save it after the app's so afterResponse reuses it
+						`(${context}[ELYSIA_TRACE]??=[])[${cached.length + i}]??=`
+					: `${context}[ELYSIA_TRACE]?.[${j}]??`) +
 				`trace[${i}](${context});\n`
 		)
 	}
