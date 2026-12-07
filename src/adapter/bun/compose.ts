@@ -148,6 +148,13 @@ export const createBunRouteHandler = (app: AnyElysia, route: InternalRoute) => {
 	// inference.query require declaring const 'qi'
 	if (hasTrace || needsQuery || app.event.request?.length) {
 		fnLiteral += createContext(app, route, inference)
+
+		if (hasTrace)
+			fnLiteral +=
+				`c[ELYSIA_TRACE]=[` +
+				app.event.trace!.map((_, i) => `trace[${i}](c)`).join(',') +
+				`]\n`
+
 		fnLiteral += createOnRequestHandler(app)
 
 		fnLiteral += 'return handler(c)}'
