@@ -554,11 +554,10 @@ describe('trace', () => {
 		const app = new Elysia().use(plugin).trace(tracer('parent')).listen(0)
 
 		await app.handle(req('/plugin'))
-		expect(log).toEqual(['plugin'])
-
-		log.length = 0
 		await fetch(`http://localhost:${app.server!.port}/plugin`)
 		await app.stop()
-		expect(log).toEqual(['plugin'])
+
+		// once from app.handle(), once from listen()
+		expect(log).toEqual(['plugin', 'plugin'])
 	})
 })
