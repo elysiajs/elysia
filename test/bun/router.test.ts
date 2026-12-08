@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'bun:test'
 import { Elysia, ELYSIA_REQUEST_ID, t } from '../../src'
-import { req } from '../utils'
+import { delay, req } from '../utils'
 
 describe('Bun router', () => {
 	it('treat native static route paths as data', async () => {
@@ -395,5 +395,80 @@ describe('Bun router', () => {
 				(x) => x.text()
 			)
 		).resolves.toBe('/items/types/:id')
+	})
+
+	it('reuses a single trace listener per request', async () => {
+		const run = async (useServer: boolean) => {
+			const spans: Record<number, string[]> = {}
+			let listeners = 0
+
+			const app = new Elysia()
+				.trace(({ onRequest, onHandle, onAfterResponse, onError }) => {
+					const instance = ++listeners
+					const events = (spans[instance] ??= [])
+
+					onRequest(() => {
+						events.push('request')
+					})
+					onHandle(() => {
+						events.push('handle')
+					})
+					onAfterResponse(() => {
+						events.push('afterResponse')
+					})
+					onError(() => {
+						events.push('error')
+					})
+				})
+				.get('/', () => 'ok')
+				.get('/boom', () => {
+					throw new Error('boom')
+				})
+
+			if (useServer) {
+				app.listen(0)
+
+				try {
+					await fetch(`http://localhost:${app.server!.port}/`)
+					await fetch(`http://localhost:${app.server!.port}/boom`)
+				} finally {
+					await app.stop()
+				}
+			} else {
+				await app.handle(req('/'))
+				await app.handle(req('/boom'))
+			}
+
+			// wait for deferred onAfterResponse
+			await delay(10)
+
+			return { listeners, spans }
+		}
+
+		const general = await run(false) // composeGeneralHandler
+		const bunRoute = await run(true) // createBunRouteHandler
+
+		for (const { listeners, spans } of [general, bunRoute]) {
+			// one listener instance per request, not one per lifecycle phase
+			expect(listeners).toBe(2)
+			expect(Object.keys(spans)).toHaveLength(2)
+
+			for (const events of Object.values(spans)) {
+				// every event of a request fires on the same instance
+				expect(events).toContain('request')
+				expect(events).toContain('handle')
+				// and the span is ended (afterResponse or error)
+				expect(
+					events.includes('afterResponse') || events.includes('error')
+				).toBe(true)
+			}
+		}
+
+		// error request reports onError on the same instance
+		expect(
+			Object.values(bunRoute.spans).some((events) =>
+				events.includes('error')
+			)
+		).toBe(true)
 	})
 })
