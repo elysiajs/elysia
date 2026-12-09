@@ -546,11 +546,13 @@ export function buildWSRoute(
 	const inference = sucrose(hook.message as any, {
 		beforeHandle: [
 			...allBeforeHandles,
-			hook.open,
-			hook.close,
-			hook.drain,
-			hook.ping,
-			hook.pong,
+			...concatHooks(
+				hook.open as any,
+				hook.close as any,
+				hook.drain as any,
+				hook.ping as any,
+				hook.pong as any
+			),
 			typeof hook.upgrade === 'function' ? hook.upgrade : undefined
 		].filter(Boolean) as any,
 		parse: parseHooks as any,
@@ -721,16 +723,21 @@ export function buildWSRoute(
 		)
 	}
 
+	// Bun delivers no message to a closed socket, but one awaiting its hooks
+	// can outlive the close: drop it before the handler runs
+	const closing = (ws: ElysiaWS<any>) => ws.readyState > 1
+
 	function runMessageAsync(ws: ElysiaWS<any>, decoded: Promise<unknown>) {
 		return decoded.then(
-			(m) => runMessage(ws, m),
+			(m) => (closing(ws) ? undefined : runMessage(ws, m)),
 			(error) => onMessageValidationError(ws, error)
 		)
 	}
 
 	function dispatchParsedAsync(ws: ElysiaWS<any>, parsed: Promise<unknown>) {
 		return parsed.then(
-			(message) => dispatchParsedSync(ws, message),
+			(message) =>
+				closing(ws) ? undefined : dispatchParsedSync(ws, message),
 			(error) => handleError(ws, error)
 		)
 	}
@@ -829,6 +836,8 @@ export function buildWSRoute(
 				}
 			}
 
+			if (closing(ws)) return
+
 			if (response === undefined) {
 				const result = forward((hook.message as AnyFn)(ws, message))
 				response =
@@ -901,28 +910,40 @@ export function buildWSRoute(
 		? dispatchMessageFull
 		: dispatchMessageSync
 
-	function wrapLifecycle(fn: AnyFn | undefined, kind?: 'body' | 'close') {
-		if (!fn) return
+	// a macro and the route may both set one: each runs, a throw skips no other
+	function wrapLifecycle(
+		fns: AnyFn | AnyFn[] | undefined,
+		kind?: 'body' | 'close'
+	) {
+		const hooks = concatHooks(fns)
+		if (hooks.length === 0) return
 
 		return async (connection: ElysiaWS<any>, a?: unknown, b?: unknown) => {
 			const ws: ElysiaWS<any> = Object.create(connection)
-			try {
-				if (kind === 'body') ws.body = a as any
-				else if (kind === 'close') {
-					;(ws as any).code = a
-					;(ws as any).reason = b
-				}
+			if (kind === 'body') ws.body = a as any
+			else if (kind === 'close') {
+				;(ws as any).code = a
+				;(ws as any).reason = b
+			}
 
-				const result = forward(
-					kind === 'close' ? fn(ws, a, b) : kind ? fn(ws, a) : fn(ws)
-				)
-				const resolved =
-					typeof (result as any)?.then === 'function'
-						? forward(await result)
-						: result
-				await handleWSResponse(ws, resolved, mapResponses)
-			} catch (error) {
-				await handleError(ws, error)
+			for (let i = 0; i < hooks.length; i++) {
+				const fn = hooks[i]
+				try {
+					const result = forward(
+						kind === 'close'
+							? fn(ws, a, b)
+							: kind
+								? fn(ws, a)
+								: fn(ws)
+					)
+					const resolved =
+						typeof (result as any)?.then === 'function'
+							? forward(await result)
+							: result
+					await handleWSResponse(ws, resolved, mapResponses)
+				} catch (error) {
+					await handleError(ws, error)
+				}
 			}
 		}
 	}
