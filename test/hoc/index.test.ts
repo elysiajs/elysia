@@ -682,3 +682,79 @@ describe('wrap context listener', () => {
 			)
 		})
 })
+
+describe('HOC indexed deduplication', () => {
+	it('runs one shared wrap callback once per distinct named plugin origin', async () => {
+		let calls = 0
+		const shared = (fetch: (request: Request) => any) => (req: Request) => {
+			calls++
+			return fetch(req)
+		}
+		const a = new Elysia({ name: 'hoc-a' }).wrap(shared)
+		const b = new Elysia({ name: 'hoc-b' }).wrap(shared)
+		const app = new Elysia()
+			.use(a)
+			.use(b)
+			.use(new Elysia().use(a))
+			.get('/', () => 'ok')
+
+		expect(await (await app.handle(req('/'))).text()).toBe('ok')
+		expect(calls).toBe(2)
+	})
+
+	// When an unnamed registration is absorbed first and later stamped with a
+	// named plugin's origin, a fresh unnamed registration with the same callback
+	// must not be suppressed by stale `undefined` membership in the index.
+	it('refreshes mutated unnamed registration origins instead of suppressing a new unnamed wrap', async () => {
+		let calls = 0
+		const shared = (fetch: (request: Request) => any) => (req: Request) => {
+			calls++
+			return fetch(req)
+		}
+		const firstUnnamed = new Elysia().wrap(shared)
+		const secondUnnamed = new Elysia().wrap(shared)
+		const named = new Elysia({ name: 'hoc-stamper' })
+
+		const app = new Elysia()
+			.use(firstUnnamed)
+			.use(new Elysia({ name: 'hoc-other' }).wrap(shared))
+
+		// Stamp `firstUnnamed`'s registration object with `named`'s hash when
+		// `named` is absorbed into another app (`registration.origin ??= app.hash`)
+		named.use(firstUnnamed)
+		new Elysia().use(named)
+
+		// Now `firstUnnamed` belongs to `named`, not `undefined`: `secondUnnamed`
+		// must install instead of being suppressed as a duplicate `undefined`.
+		app.use(secondUnnamed).get('/', () => 'ok')
+
+		expect(await (await app.handle(req('/'))).text()).toBe('ok')
+		expect(calls).toBe(3)
+	})
+
+	it('indexes wraps registered directly before absorbing plugins', async () => {
+		let calls = 0
+		const shared = (fetch: (request: Request) => any) => (req: Request) => {
+			calls++
+			return fetch(req)
+		}
+		const app = new Elysia()
+			.wrap(shared)
+			.use(new Elysia().wrap(shared))
+			.use(new Elysia({ name: 'hoc-named-after-direct' }).wrap(shared))
+			.get('/', () => 'ok')
+
+		expect(await (await app.handle(req('/'))).text()).toBe('ok')
+		// Direct unnamed + unnamed plugin dedup to 1; named plugin adds 1 -> 2
+		expect(calls).toBe(2)
+	})
+
+	it('handles a shared wrap across an unnamed plugin and many named plugins without dropping origins', () => {
+		const shared = (fetch: (request: Request) => any) => fetch
+		const app = new Elysia().use(new Elysia().wrap(shared))
+		for (let i = 0; i < 500; i++)
+			app.use(new Elysia({ name: `shared-hoc-${i}` }).wrap(shared))
+
+		expect(app['~ext']?.hoc?.length).toBe(501)
+	})
+})

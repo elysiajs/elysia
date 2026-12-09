@@ -408,8 +408,8 @@ export function compactBeforeHandlePrefix(start: ChainNode | undefined) {
 // holds; the bit is the event's index in `installEvents`. `derive` lowers
 // into `beforeHandle` but is its own lifecycle; schemas never deduplicate.
 // `detail` is merged, so a registration walked twice would join its lists twice
-const deriveSlot = 15
-const detailSlot = 14
+const deriveBit = 1 << 15
+const detailBit = 1 << 14
 
 export type Installs = ReadonlyMap<string, number>
 
@@ -441,18 +441,15 @@ function installBits(added: Partial<AppHook> | undefined) {
 
 	for (const key in added) {
 		const v = (added as any)[key]
-		const slot = key === 'detail' ? detailSlot : installEvents.indexOf(key)
+		const bit = key === 'detail' ? detailBit : installEventBit[key]
 
-		if (v == null || slot === -1) continue
+		if (v == null || !bit) continue
 
 		if (key === 'beforeHandle')
 			for (const fn of Array.isArray(v) ? v : [v])
 				bits |=
-					1 <<
-					(derives?.get(fn)?.shift() === undefined
-						? slot
-						: deriveSlot)
-		else if (!Array.isArray(v) || v.length) bits |= 1 << slot
+					derives?.get(fn)?.shift() === undefined ? bit : deriveBit
+		else if (!Array.isArray(v) || v.length) bits |= bit
 	}
 
 	return bits
@@ -588,16 +585,21 @@ export function flattenChain(
 					// `~deriveEntries` is rebuilt per occurrence below
 					if (v == null || key === '~deriveEntries') continue
 
-					const slot = installEvents.indexOf(key)
+					const eventBit = installEventBit[key]
 
 					if (key === 'beforeHandle') {
-						for (const fn of Array.isArray(v) ? v : [v]) {
+						const isArr = Array.isArray(v)
+						for (
+							let i = 0, len = isArr ? v.length : 1;
+							i < len;
+							i++
+						) {
+							const fn = isArr ? v[i] : v
 							const entry = derives?.get(fn)?.shift()
 
 							if (counted) {
 								const bit =
-									1 <<
-									(entry === undefined ? slot : deriveSlot)
+									entry === undefined ? eventBit : deriveBit
 								if (done & bit) continue
 								bits |= bit
 							}
@@ -612,13 +614,13 @@ export function flattenChain(
 						continue
 					}
 
-					if (counted && slot !== -1) {
-						if (done & (1 << slot)) continue
+					if (counted && eventBit) {
+						if (done & eventBit) continue
 						// no hook, no installation
-						if (!Array.isArray(v) || v.length) bits |= 1 << slot
+						if (!Array.isArray(v) || v.length) bits |= eventBit
 					}
 
-					if (slot !== -1 || key === 'schemas') {
+					if (eventBit || key === 'schemas') {
 						const existing = (result as any)[key]
 
 						if (Array.isArray(v)) {
@@ -645,8 +647,8 @@ export function flattenChain(
 						;(result as any)[key] = v
 					} else if (key === 'detail') {
 						if (counted) {
-							if (done & (1 << detailSlot)) continue
-							bits |= 1 << detailSlot
+							if (done & detailBit) continue
+							bits |= detailBit
 						}
 
 						;(result as any).detail = mergeDetail(
@@ -678,17 +680,17 @@ export function flattenChain(
 			}
 		} else {
 			// a chain's tail: its nodes are walked next, nothing in between
-			if (phase === 0)
-				shadow = (node as { dup?: true }).dup
-					? shadowed(node, resolveAdded)
-					: undefined
+			shadow = (node as { dup?: true }).dup
+				? shadowed(node, resolveAdded)
+				: undefined
 
-			// Append self after its parent has been visited/appended.
-			nodes.push(node)
-			phases.push(1)
-			if (node.parent) {
-				nodes.push(node.parent)
-				phases.push(3)
+			for (let cur: ChainNode | undefined = node; cur; cur = cur.parent) {
+				nodes.push(cur)
+				if ('combine' in cur) {
+					phases.push(0)
+					break
+				}
+				phases.push(1)
 			}
 		}
 	}
@@ -1156,7 +1158,9 @@ export const eventProperties = new Set(lifecycleEvents)
 
 // an event's index is its slot in `flattenChain`. A macro's `handler` and
 // `~introspect` lists install like events, though no hook option names them
-const installEvents = [...lifecycleEvents, 'handler', '~introspect']
+const installEventBit: Record<string, number> = nullObject()
+for (let i = 0; i < lifecycleEvents.length; i++)
+	installEventBit[lifecycleEvents[i]!] = 1 << i
 
 export function hookToGuard(
 	a: Partial<AppHook & Macro> & {

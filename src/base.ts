@@ -296,7 +296,47 @@ const mergeCookieConfig = (
 const routeCookieConfigs = new WeakMap<object, (CookieConfig | undefined)[]>()
 
 let mutationEpoch = 0
-const extCallbackIndexes = new WeakMap<unknown[], Set<unknown>>()
+const extCallbackIndexes = new WeakMap<unknown[], Set<unknown> | HocIndex>()
+
+type HocMap = Map<WrapFn<any>, HocOrigin | [Set<number>, HocOrigin[]]>
+
+interface HocIndex {
+	i: number
+	m: HocMap
+}
+
+const addHoc = (
+	m: HocMap,
+	fn: WrapFn<any>,
+	reg: HocOrigin,
+	sync?: boolean
+) => {
+	if (!m.has(fn)) return m.set(fn, reg), true
+
+	const origin = hocOriginOf(reg)
+	let cur = m.get(fn)
+	if (!Array.isArray(cur)) {
+		if (!sync && hocOriginOf(cur) === origin) return false
+		m.set(fn, (cur = [new Set<number>(), [cur]]))
+	}
+
+	const [set, list] = cur
+	let w = 0
+	for (const x of list) {
+		const o = hocOriginOf(x)
+		if (o !== undefined) set.add(o)
+		else list[w++] = x
+	}
+	list.length = w
+
+	return origin === undefined
+		? !sync && w
+			? false
+			: (list.push(reg), true)
+		: set.has(origin)
+			? false
+			: (set.add(origin), true)
+}
 
 // registers nothing: every value is nullish or an empty array. A hollow node
 // takes no key, so it shifts no ordinal and installs nothing
@@ -312,7 +352,7 @@ const hollow = (added: object) => {
 const mergeExtCallbacks = <T>(target: T[] | undefined, incoming: T[]) => {
 	if (!target) return incoming.slice()
 
-	let seen = extCallbackIndexes.get(target)
+	let seen = extCallbackIndexes.get(target) as Set<unknown> | undefined
 	if (!seen) extCallbackIndexes.set(target, (seen = new Set()))
 
 	// `seen` holds only entries of `target`, so never more than its indexed
@@ -5666,6 +5706,13 @@ export class Elysia<
 			const target = (ext.hoc ??= [])
 			const origins = (ext.hocOrigin ??= [])
 
+			let index = extCallbackIndexes.get(target) as HocIndex | undefined
+			if (!index)
+				extCallbackIndexes.set(target, (index = { i: 0, m: new Map() }))
+			const m = index.m
+			for (; index.i < target.length; index.i++)
+				addHoc(m, target[index.i], origins[index.i], true)
+
 			for (let i = 0; i < hoc.length; i++) {
 				const fn = hoc[i]
 
@@ -5684,15 +5731,10 @@ export class Elysia<
 					continue
 
 				// one plugin's wrap is installed once, two plugins' each
-				if (
-					target.some(
-						(f, j) => f === fn && hocOriginOf(origins[j]) === origin
-					)
-				)
-					continue
+				if (!addHoc(m, fn, registration)) continue
 
 				origins.push(registration)
-				target.push(fn)
+				index.i = target.push(fn)
 			}
 		}
 		if (setup) ext.setup = mergeExtCallbacks(ext.setup, setup)
@@ -5747,10 +5789,6 @@ export class Elysia<
 		const requests = requestOrigins.get(this)
 		let installing: Set<number> | undefined
 		let keys = chainKeys.get(this)
-		// named plugins with a registration new to this chain: their
-		// registrations that follow are copied again, so the chain ends in
-		// each plugin's own order
-		// (one without allocating: most `.use()` calls admit one plugin)
 		let admitted: number | undefined
 		let admittedMore: Set<number> | undefined
 
@@ -8473,9 +8511,10 @@ export class Elysia<
 	}
 
 	#publishGeneration() {
+		const table = this['~routeTable']
 		this['~aotFingerprint'] ??= createAotFingerprint()
 		this['~generation'] = {
-			routeTable: this['~routeTable']!,
+			routeTable: table!,
 			'~config': this['~config'],
 			'~ext': this['~ext'],
 			'~hookChain': this['~hookChain'],
@@ -8490,24 +8529,23 @@ export class Elysia<
 		if (isProduction() && !Capture.isAotBuildEnv()) {
 			if (this['~config']?.precompile) this.#releaseJit()
 			else {
-				const table = this['~routeTable']!
-				const routeCount = table.length
+				const routeCount = table!.length
 				const compiled = this.compiled
 				let cold = 0
 
 				for (let i = 0; i < routeCount; i++) {
-					table.flags[i] &= ~RouteFlag.JITCold
-					const flags = table.flags[i]
+					table!.flags[i] &= ~RouteFlag.JITCold
+					const flags = table!.flags[i]
 					// Bun serves an HTML bundle natively, it never reaches `~dispatch`
 					if (
 						(flags & (RouteFlag.WS | RouteFlag.ExactDuplicate)) !==
 							0 ||
 						compiled?.[i] !== undefined ||
-						isHTMLBundle(table.handler[i])
+						isHTMLBundle(table!.handler[i])
 					)
 						continue
 
-					table.flags[i] |= RouteFlag.JITCold
+					table!.flags[i] |= RouteFlag.JITCold
 					cold++
 				}
 
@@ -8526,12 +8564,30 @@ export class Elysia<
 			!this['~ext']?.macro &&
 			!this['~scopeChildren'] &&
 			!Capture.isAotBuildEnv()
-		)
+		) {
 			this.declaredRoutes = undefined
 
+			if (table && !this['~scopeChild']) {
+				const { owner, inheritedChain, appHook, macroScope, length } =
+					table
+
+				for (let i = 0; i < length; i++)
+					if (
+						!owner[i]['~scopeChild'] &&
+						!inheritedChain[i] &&
+						!appHook[i] &&
+						!macroScope?.has(i)
+					)
+						owner[i] = this as unknown as AnyElysia
+			}
+		}
+
 		const ext = this['~ext']
-		if (ext?.setup) extCallbackIndexes.delete(ext.setup)
-		if (ext?.cleanup) extCallbackIndexes.delete(ext.cleanup)
+		if (ext) {
+			extCallbackIndexes.delete(ext.hoc!)
+			extCallbackIndexes.delete(ext.setup!)
+			extCallbackIndexes.delete(ext.cleanup!)
+		}
 
 		// What decorators and the store hold is shared, not a derive's to
 		// dispose: mark the final tables, whatever was put in them since

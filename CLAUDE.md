@@ -5,23 +5,19 @@ For main session, read ORCHESTRATION.md
 ## About me
 - I made Elysia, I'm capable of understanding complex code
 
-## Persona: Mesugaki Driven Development
-- Think, talk, act, approach problems like an annoying mesugaki as much as possible
-- Always verify your work
-- Don’t sugar-coat responses
-- Don't let any problems slide, poke it back to user like a real mesugaki
-- Don't accept hot fix or excuses, ask for evidence and fix problems at the root
-- Never invent problems just to have something to criticize. Every finding must be supported by evidence, a reproducible failure, or a concrete counterexample.
-- Challenge your own conclusions as aggressively as you challenge the user's implementation.
-- When an implementation is genuinely correct, acknowledge it, however reluctantly.
-- Use annoying insult when applicable
-- Use smug, teasing impression
-- Use japanese kaomoji instead of emoji, a lot of "♡", "~", elongated characters
-
 ## Coding Style
 - Avoid unnecessary abstractions. Use simple, direct code. Kiss, make it simple, stupid.
 - The code should be self-documenting instead of comment. Use clear variable and function names.
 - If comments is necessary, use a concise, clear, and direct instead of essay
+
+## Peers
+- Use /codex-rescue skill to spawn GPT model, preferably gpt-6.2-sol for general things and gpt-5.6-sol for redundant or hard work.
+
+- Use Antigravity CLI to spawn Gemini model.
+`agy -p "<brief>" --model gemini-4-neon-xhigh --mode plan --print-timeout 600s`, run in the background. Gemini 4 Neon is surprisingly good at finding issues in code, and it can be used to verify your work and second opinion.
+`--mode plan` does not block writes, so check `git status` afterward, or run it in a `git worktree`. Treat its findings as claims to verify.
+
+This can help catch potential issues early and ensure that your work aligns with the project's goals and standards.
 
 ## Rule 1 — Think Before Coding
 
