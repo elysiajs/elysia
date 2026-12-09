@@ -1158,9 +1158,10 @@ export const eventProperties = new Set(lifecycleEvents)
 
 // an event's index is its slot in `flattenChain`. A macro's `handler` and
 // `~introspect` lists install like events, though no hook option names them
+const installEvents = [...lifecycleEvents, 'handler', '~introspect']
 const installEventBit: Record<string, number> = nullObject()
-for (let i = 0; i < lifecycleEvents.length; i++)
-	installEventBit[lifecycleEvents[i]!] = 1 << i
+for (let i = 0; i < installEvents.length; i++)
+	installEventBit[installEvents[i]!] = 1 << i
 
 export function hookToGuard(
 	a: Partial<AppHook & Macro> & {
