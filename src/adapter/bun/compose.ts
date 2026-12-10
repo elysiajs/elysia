@@ -102,6 +102,9 @@ const createContext = (
 
 export const createBunRouteHandler = (app: AnyElysia, route: InternalRoute) => {
 	const hasTrace = !!app.event.trace?.length
+	const routeTrace = (route.hooks.trace ??
+		app.event.trace ??
+		[]) as NonNullable<AnyElysia['event']['trace']>
 	// @ts-expect-error private property
 	const hasHoc = !!app.extender.higherOrderFunctions.length
 
@@ -148,6 +151,13 @@ export const createBunRouteHandler = (app: AnyElysia, route: InternalRoute) => {
 	// inference.query require declaring const 'qi'
 	if (hasTrace || needsQuery || app.event.request?.length) {
 		fnLiteral += createContext(app, route, inference)
+
+		if (hasTrace)
+			fnLiteral +=
+				`c[ELYSIA_TRACE]=[` +
+				routeTrace.map((_, i) => `trace[${i}](c)`).join(',') +
+				`]\n`
+
 		fnLiteral += createOnRequestHandler(app)
 
 		fnLiteral += 'return handler(c)}'
@@ -173,7 +183,7 @@ export const createBunRouteHandler = (app: AnyElysia, route: InternalRoute) => {
 		randomId: hasTrace ? randomId : undefined,
 		ELYSIA_TRACE: hasTrace ? ELYSIA_TRACE : undefined,
 		ELYSIA_REQUEST_ID: hasTrace ? ELYSIA_REQUEST_ID : undefined,
-		trace: hasTrace ? app.event.trace?.map((x) => x?.fn ?? x) : undefined,
+		trace: hasTrace ? routeTrace.map((x) => x?.fn ?? x) : undefined,
 		mapEarlyResponse: mapEarlyResponse
 	})
 }
