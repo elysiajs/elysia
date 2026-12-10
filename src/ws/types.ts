@@ -271,6 +271,22 @@ export type WSLocalHook<
 
 export type AnyWSLocalHook = WSLocalHook<any, any, any>
 
+// a macro's socket lifecycle runs beside the route's own, with the same socket
+export interface WSLifecycleHooks<
+	Schema extends RouteSchema,
+	Singleton extends SingletonBase
+> {
+	open?(ws: WSContext<Schema, Singleton>): unknown
+	close?(
+		ws: WSContext<Schema, Singleton>,
+		code?: number,
+		reason?: string
+	): unknown
+	drain?(ws: WSContext<Schema, Singleton>): unknown
+	ping?(ws: WSContext<Schema, Singleton>, data: Buffer | string): unknown
+	pong?(ws: WSContext<Schema, Singleton>, data: Buffer | string): unknown
+}
+
 export type WSMessageHandler<
 	Schema extends RouteSchema,
 	Singleton extends SingletonBase

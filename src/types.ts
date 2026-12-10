@@ -31,6 +31,7 @@ import type {
 	PreContext
 } from './context'
 import type { ChainNode } from './utils'
+import type { WSLifecycleHooks } from './ws/types'
 
 export interface ElysiaConfig<
 	in out Prefix extends string | undefined,
@@ -1090,7 +1091,7 @@ export type MacroProperty<
 	 * @param option
 	 */
 	introspect?(option: Prettify<Macro>): unknown
-}
+} & WSLifecycleHooks<TypedRoute, Singleton>
 
 export interface Macro<
 	in out Macro extends BaseMacro = {},
