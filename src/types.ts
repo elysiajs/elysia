@@ -1074,7 +1074,7 @@ export type MacroProperty<
 	 * the route's literal hook value. Reserved key like `seed`/`meta`/
 	 * `introspect` set it with `macroType<Lambda>()`; stripped at runtime
 	 */
-	$type?: MacroTypeLambda
+	$type?: MacroTypeLambda | undefined
 	/**
 	 * Inspect or rewrite the hooks a route compiles with. Runs once per
 	 * route at compile time, after every macro on the route has expanded,
@@ -2111,7 +2111,7 @@ export interface MacroTypeLambda {
 
 type MacroOptionLambda<Fn> = Fn extends (option: any) => infer Def
 	? NonNullable<Def> extends {
-			$type?: infer Lambda extends MacroTypeLambda
+			$type?: (infer Lambda extends MacroTypeLambda) | undefined
 		}
 		? 'option' extends keyof Lambda
 			? Lambda
@@ -2151,7 +2151,7 @@ type ElaborateOption<
 // A lambda's schema and meta members replace the macro's returned ones, so a
 // generic macro can type what TypeScript erases to the constraint
 type MacroLambdaSchema<Def, HookValue> = Def extends {
-	$type?: infer Lambda extends MacroTypeLambda
+	$type?: (infer Lambda extends MacroTypeLambda) | undefined
 }
 	? [Extract<keyof Lambda, InputSchemaKey | 'meta'>] extends [never]
 		? Def
@@ -2164,7 +2164,7 @@ type MacroLambdaSchema<Def, HookValue> = Def extends {
 
 type MacroLambdaContext<Value, HookValue> =
 	NonNullable<Value> extends {
-		$type?: infer Lambda extends MacroTypeLambda
+		$type?: (infer Lambda extends MacroTypeLambda) | undefined
 	}
 		? Lambda & {
 				input: HookValue
