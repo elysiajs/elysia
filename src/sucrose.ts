@@ -1,7 +1,12 @@
 import { fnv1a, evictOldestHalf } from './utils'
+import { routeEvents } from './constants'
 import { getCompilerSession } from './compile/aot'
 import { scanTokens, type ScanToken } from './compile/lexer'
-import { declaredInference } from './declared-inference'
+import {
+	declaredInference,
+	defaultInference,
+	inferenceKeys
+} from './declared-inference'
 
 import type { Handler, AppHook } from './types'
 
@@ -21,24 +26,9 @@ export namespace Sucrose {
 	export type LifeCycle = Partial<AppHook>
 }
 
-const allAccessed = Object.freeze({
-	query: true,
-	headers: true,
-	body: true,
-	cookie: true,
-	set: true,
-	route: true,
-	afterResponse: true
-})
+const allAccessed = Object.freeze(defaultInference(true))
 
-const isAllAccessed = (i: Sucrose.Inference) =>
-	i.query &&
-	i.headers &&
-	i.body &&
-	i.cookie &&
-	i.set &&
-	i.route &&
-	i.afterResponse
+const isAllAccessed = (i: Sucrose.Inference) => inferenceKeys.every((k) => i[k])
 
 const DEFAULT_CACHE_LIMIT = 1024
 
@@ -70,33 +60,19 @@ export const mergeInference = (
 	...(a.afterResponse || b.afterResponse ? { afterResponse: true } : {})
 })
 
-const defaultSucrose = (): Sucrose.Inference => ({
-	query: false,
-	headers: false,
-	body: false,
-	cookie: false,
-	set: false,
-	route: false
-})
-
-const emptyInference = Object.freeze(defaultSucrose())
+const emptyInference = Object.freeze(defaultInference())
 
 // every line terminator automatic semicolon insertion ends a statement on
 const lineBreak = /[\n\r\u2028\u2029]/
 
-const channel = (value: string): keyof Sucrose.Inference | undefined => {
-	switch (value) {
-		case 'query':
-		case 'headers':
-		case 'body':
-		case 'cookie':
-		case 'set':
-		case 'route':
-			return value
-		case 'defer':
-			return 'afterResponse'
-	}
-}
+const directChannels = new Set<string>(inferenceKeys.slice(0, 6))
+
+const channel = (value: string): keyof Sucrose.Inference | undefined =>
+	value === 'defer'
+		? 'afterResponse'
+		: directChannels.has(value)
+			? (value as keyof Sucrose.Inference)
+			: undefined
 
 function computedDestructuringChannel<K extends string>(
 	tokens: ScanToken[],
@@ -149,20 +125,28 @@ export function inferParameterReads<K extends string>(
 
 	if (!tokens?.length) return null
 
+	const toks = tokens
 	// a string keeps its quote, so `"]"` never reads as the delimiter `]`
-	for (const token of tokens)
+	for (const token of toks)
 		if (token.k === 's') token.value = `"${token.value}`
+
+	const tv = (i: number) => toks[i]?.value
+	const isOpen = (v: string) => v === '(' || v === '[' || v === '{'
+	const isClose = (v: string) => v === ')' || v === ']' || v === '}'
+	const isDot = (v: string | undefined) => v === '.' || v === '?.'
+	const isDecl = (v: string | undefined) =>
+		v === 'const' || v === 'let' || v === 'var'
 
 	const keys = new Set<K>()
 	const isCall = (at: number, grouped: boolean) => {
-		while (grouped && tokens[at]?.value === ')') at++
+		while (grouped && tv(at) === ')') at++
 
 		return (
-			tokens[at]?.value === '(' ||
-			(tokens[at]?.value === '?.' && tokens[at + 1]?.value === '(') ||
+			tv(at) === '(' ||
+			(tv(at) === '?.' && tv(at + 1) === '(') ||
 			/^[^\s}`]*\s*`/.test(
 				source
-					.slice(tokens[at - 1].at + 1, tokens[at]?.at)
+					.slice(toks[at - 1].at + 1, toks[at]?.at)
 					.replace(/\\u\{\w*\}|\/\*[\s\S]*?\*\/|\/\/.*/g, '')
 			)
 		)
@@ -170,32 +154,30 @@ export function inferParameterReads<K extends string>(
 
 	// a quoted key, or a number, which the scan drops: `{ 0: a }` is `{ : a }`
 	const isOpaqueKey = (at: number) =>
-		tokens[at].value === ':' &&
-		tokens[at - 1]?.k !== 'i' &&
-		tokens[at - 1]?.value !== ']'
+		tv(at) === ':' && toks[at - 1]?.k !== 'i' && tv(at - 1) !== ']'
+
+	const findMatchingParen = (start: number, step: 1 | -1) => {
+		const open = step === 1 ? '(' : ')'
+		const close = step === 1 ? ')' : '('
+		for (let i = start, d = 1; i >= 0 && i < toks.length; i += step) {
+			const v = toks[i].value
+			if (v === open) d++
+			else if (v === close && --d === 0) return i
+		}
+		return -1
+	}
 
 	let arrow = -1
-	const callableStart = tokens[0].value === 'async' ? 1 : 0
-	if (tokens[callableStart]?.value !== 'function') {
-		let parentheses = 0
-		let brackets = 0
-		let braces = 0
-		for (let i = callableStart; i < tokens.length; i++) {
-			const value = tokens[i].value
-			if (value === '(') parentheses++
-			else if (value === ')') parentheses--
-			else if (value === '[') brackets++
-			else if (value === ']') brackets--
+	const callableStart = tv(0) === 'async' ? 1 : 0
+	if (tv(callableStart) !== 'function') {
+		for (let i = callableStart, depth = 0; i < toks.length; i++) {
+			const value = toks[i].value
+			if (value === '(' || value === '[') depth++
+			else if (isClose(value)) depth--
 			else if (value === '{') {
-				if (parentheses === 0 && brackets === 0 && braces === 0) break
-				braces++
-			} else if (value === '}') braces--
-			else if (
-				value === '=>' &&
-				parentheses === 0 &&
-				brackets === 0 &&
-				braces === 0
-			) {
+				if (depth === 0) break
+				depth++
+			} else if (value === '=>' && depth === 0) {
 				arrow = i
 				break
 			}
@@ -207,15 +189,11 @@ export function inferParameterReads<K extends string>(
 	let bodyStart = -1
 	if (arrow !== -1) {
 		bodyStart = arrow + 1
-		if (tokens[arrow - 1]?.value === ')') {
-			let depth = 1
-			for (let i = arrow - 2; i >= 0; i--) {
-				if (tokens[i].value === ')') depth++
-				else if (tokens[i].value === '(' && --depth === 0) {
-					parameterStart = i + 1
-					parameterEnd = arrow - 1
-					break
-				}
+		if (tv(arrow - 1) === ')') {
+			const p = findMatchingParen(arrow - 2, -1)
+			if (p !== -1) {
+				parameterStart = p + 1
+				parameterEnd = arrow - 1
 			}
 		} else {
 			parameterStart = arrow - 1
@@ -223,21 +201,16 @@ export function inferParameterReads<K extends string>(
 		}
 	} else {
 		// a computed method name `[f(a)](c)` holds a `(` before the parameters
-		let brackets = 0
-		for (let i = 0; i < tokens.length; i++) {
-			const value = tokens[i].value
+		for (let i = 0, brackets = 0; i < toks.length; i++) {
+			const value = toks[i].value
 			if (value === '[') brackets++
 			else if (value === ']') brackets--
 			else if (value === '(' && brackets === 0) {
 				parameterStart = i + 1
-				let depth = 1
-				for (let j = i + 1; j < tokens.length; j++) {
-					if (tokens[j].value === '(') depth++
-					else if (tokens[j].value === ')' && --depth === 0) {
-						parameterEnd = j
-						bodyStart = j + 1
-						break
-					}
+				const p = findMatchingParen(i + 1, 1)
+				if (p !== -1) {
+					parameterEnd = p
+					bodyStart = p + 1
 				}
 				break
 			}
@@ -247,56 +220,64 @@ export function inferParameterReads<K extends string>(
 	if (parameterStart < 0 || parameterEnd < parameterStart || bodyStart < 0)
 		return null
 
+	const scanPatternToken = (
+		i: number,
+		onKey: (key: false | K) => void,
+		onRest: (name: string) => void
+	) => {
+		const token = toks[i]
+		const prev = tv(i - 1)
+		if (token.value === '[' && (prev === '{' || prev === ','))
+			onKey(computedDestructuringChannel(toks, i, channelOf))
+		else if (token.value === '...' && toks[i + 1]?.k === 'i')
+			onRest(toks[i + 1].value)
+		else if (isOpaqueKey(i)) onKey(false)
+		else if (token.k === 'i' && prev !== ':') {
+			const key = channelOf(token.value)
+			if (key) onKey(key)
+		}
+	}
+
 	const aliases = new Set<string>()
-	const first = tokens[parameterStart]
+	const first = toks[parameterStart]
 	if (parameterStart === parameterEnd) {
 		// A zero-parameter handler cannot name the context except through
 		// `arguments`, which is handled conservatively in the body scan
 	} else if (first?.k === 'i') aliases.add(first.value)
 	else if (first?.value === '{') {
 		let depth = 0
+		let opaque = false
 		for (let i = parameterStart; i < parameterEnd; i++) {
-			const token = tokens[i]
+			const token = toks[i]
 			if (token.value === '{') depth++
 			else if (token.value === '}') depth--
 			// later parameters (message body, close code) never carry the context
 			else if (token.value === ',' && depth === 0) break
-			else if (
-				token.value === '[' &&
-				depth === 1 &&
-				(tokens[i - 1]?.value === '{' || tokens[i - 1]?.value === ',')
-			) {
-				const computed = computedDestructuringChannel(
-					tokens,
-					i,
-					channelOf
-				)
-				if (computed === false) return null
-				keys.add(computed)
-			} else if (token.value === '...' && depth === 1) {
-				const rest = tokens[i + 1]
-				if (rest?.k === 'i') aliases.add(rest.value)
-			} else if (depth === 1 && isOpaqueKey(i)) return null
-			else if (token.k === 'i' && depth === 1) {
+			else if (depth === 1) {
 				// `ws` is the WS context's self-reference: `({ ws })` binds
 				// the whole context, so channels read through it must count
 				if (
+					token.k === 'i' &&
 					token.value === 'ws' &&
-					(tokens[i - 1]?.value === '{' ||
-						tokens[i - 1]?.value === ',')
+					(tv(i - 1) === '{' || tv(i - 1) === ',')
 				) {
 					const renamed =
-						tokens[i + 1]?.value === ':' && tokens[i + 2]?.k === 'i'
-							? tokens[i + 2].value
+						tv(i + 1) === ':' && toks[i + 2]?.k === 'i'
+							? toks[i + 2].value
 							: token.value
 					aliases.add(renamed)
 					continue
 				}
 
-				if (tokens[i - 1]?.value === ':') continue
-
-				const key = channelOf(token.value)
-				if (key) keys.add(key)
+				scanPatternToken(
+					i,
+					(key) => {
+						if (key === false) opaque = true
+						else keys.add(key)
+					},
+					(name) => aliases.add(name)
+				)
+				if (opaque) return null
 			}
 		}
 	} else return null
@@ -305,11 +286,11 @@ export function inferParameterReads<K extends string>(
 	let nesting = 0
 	let later = false
 	for (let i = parameterStart; i < parameterEnd; i++) {
-		const { k, value } = tokens[i]
+		const { k, value } = toks[i]
 		if (k === 's') continue
 
-		if (value === '(' || value === '[' || value === '{') nesting++
-		else if (value === ')' || value === ']' || value === '}') nesting--
+		if (isOpen(value)) nesting++
+		else if (isClose(value)) nesting--
 		else if (value === ',' && nesting === 0) later = true
 		else if (
 			k === 'i' &&
@@ -324,38 +305,26 @@ export function inferParameterReads<K extends string>(
 	// `b` too. Only a declarator slot counts; a bracket, `;`, `in` or a line break that could end
 	// the statement stops the walk
 	const declared = (at: number) => {
-		const slot = tokens[at - 1]?.value
-		if (
-			slot !== ',' &&
-			slot !== 'const' &&
-			slot !== 'let' &&
-			slot !== 'var'
-		)
-			return false
+		const slot = tv(at - 1)
+		if (slot !== ',' && !isDecl(slot)) return false
 
 		for (let j = at - 1, depth = 0; j >= bodyStart; j--) {
-			const { value } = tokens[j]
+			const { value } = toks[j]
 			if (
 				!depth &&
 				(value === ';' ||
 					value === 'in' ||
 					(value !== ',' &&
 						lineBreak.test(
-							source.slice(tokens[j].at, tokens[j + 1].at)
+							source.slice(toks[j].at, toks[j + 1].at)
 						)))
 			)
 				return false
 
-			if (value === ')' || value === ']' || value === '}') depth++
-			else if (value === '(' || value === '[' || value === '{') {
+			if (isClose(value)) depth++
+			else if (isOpen(value)) {
 				if (!depth--) return false
-			} else if (
-				!depth &&
-				(value === 'const' || value === 'let' || value === 'var')
-			) {
-				const before = tokens[j - 1]?.value
-				return before !== '.' && before !== '?.'
-			}
+			} else if (!depth && isDecl(value)) return !isDot(tv(j - 1))
 		}
 
 		return false
@@ -370,8 +339,8 @@ export function inferParameterReads<K extends string>(
 	const patterns: Pattern[] = []
 	let closedPattern: Pattern | undefined
 
-	for (let i = bodyStart; i < tokens.length; i++) {
-		const token = tokens[i]
+	for (let i = bodyStart; i < toks.length; i++) {
+		const token = toks[i]
 		if (token.value === '{') {
 			patterns.push([new Set(), undefined, i])
 			closedPattern = undefined
@@ -385,48 +354,30 @@ export function inferParameterReads<K extends string>(
 
 		if (patterns.length) {
 			const current = patterns[patterns.length - 1]
-			if (
-				token.value === '[' &&
-				(tokens[i - 1]?.value === '{' || tokens[i - 1]?.value === ',')
-			) {
-				const computed = computedDestructuringChannel(
-					tokens,
-					i,
-					channelOf
-				)
-				current[0].add(computed)
-			} else if (token.value === '...' && tokens[i + 1]?.k === 'i')
-				current[1] = tokens[i + 1].value
-			else if (isOpaqueKey(i)) current[0].add(false)
-			else if (token.k === 'i' && tokens[i - 1]?.value !== ':') {
-				const key = channelOf(token.value)
-				if (key) current[0].add(key)
-			}
+			scanPatternToken(
+				i,
+				(key) => current[0].add(key),
+				(name) => (current[1] = name)
+			)
 		}
 
 		if (token.value === '=') {
-			const right = tokens[i + 1]
+			const right = toks[i + 1]
 			let member = i + 2
-			const optional = tokens[member]?.value === '?.'
+			const optional = tv(member) === '?.'
 			if (optional) member++
 			if (
 				right?.k === 'i' &&
 				aliases.has(right.value) &&
-				tokens[member]?.value !== '.' &&
-				tokens[member]?.value !== '[' &&
+				tv(member) !== '.' &&
+				tv(member) !== '[' &&
 				// without a semicolon, the next statement may start right here
-				(tokens[member]?.k !== 'i' || !optional)
+				(toks[member]?.k !== 'i' || !optional)
 			) {
-				const left = tokens[i - 1]
+				const left = toks[i - 1]
 				if (left?.k === 'i') {
 					// only a new local holds the context: a member or an outer variable lets it escape
-					const member = tokens[i - 2]?.value
-					if (
-						strict ||
-						member === '.' ||
-						member === '?.' ||
-						!declared(i - 1)
-					)
+					if (strict || isDot(tv(i - 2)) || !declared(i - 1))
 						return null
 
 					aliases.add(left.value)
@@ -449,24 +400,23 @@ export function inferParameterReads<K extends string>(
 
 		if (token.k !== 'i') continue
 		// `x.ctx` names a property, not the binding
-		const before = tokens[i - 1]?.value
-		if (before === '.' || before === '?.') continue
+		if (isDot(tv(i - 1))) continue
 		if (token.value === 'arguments' || token.value === 'eval') return null
 		if (!aliases.has(token.value)) continue
 
 		// template boundaries emit no token: in `tag`${c}`.x` the `.x` is
 		// on the tag's result, and `c` escapes into `tag`
-		if (i + 1 < tokens.length)
-			for (let j = token.at + 1; j < tokens[i + 1].at; j++)
+		if (i + 1 < toks.length)
+			for (let j = token.at + 1; j < toks[i + 1].at; j++)
 				if (source.charCodeAt(j) === 96) return null
 
 		let next = i + 1
-		if (tokens[next]?.value === '?.') next++
-		if (tokens[next]?.value === '.') next++
+		if (tv(next) === '?.') next++
+		if (tv(next) === '.') next++
 
-		if (tokens[next]?.k === 'i' && next > i + 1) {
-			const member = tokens[next].value
-			const call = isCall(next + 1, tokens[i - 1]?.value === '(')
+		if (toks[next]?.k === 'i' && next > i + 1) {
+			const member = toks[next].value
+			const call = isCall(next + 1, tv(i - 1) === '(')
 			const key = channelOf(member, call)
 
 			if (key) keys.add(key)
@@ -474,24 +424,24 @@ export function inferParameterReads<K extends string>(
 			continue
 		}
 
-		if (tokens[next]?.value === '[') {
-			const property = tokens[next + 1]
+		if (tv(next) === '[') {
+			const property = toks[next + 1]
 			const key =
 				property?.k === 's' &&
 				!property.value.includes('\\') &&
 				channelOf(
 					property.value.slice(1),
-					isCall(next + 3, tokens[i - 1]?.value === '(')
+					isCall(next + 3, tv(i - 1) === '(')
 				)
-			if (!key || tokens[next + 2]?.value !== ']') return null
+			if (!key || tv(next + 2) !== ']') return null
 
 			keys.add(key)
 			continue
 		}
 
 		if (
-			tokens[i - 1]?.value === '=' &&
-			(tokens[i - 2]?.k === 'i' || tokens[i - 2]?.value === '}')
+			tv(i - 1) === '=' &&
+			(toks[i - 2]?.k === 'i' || tv(i - 2) === '}')
 		)
 			continue
 
@@ -502,16 +452,7 @@ export function inferParameterReads<K extends string>(
 }
 
 // scanned after the handler, in order. `parse` also holds content-type names
-const lifeCycleEvents = [
-	'request',
-	'beforeHandle',
-	'parse',
-	'error',
-	'transform',
-	'afterHandle',
-	'mapResponse',
-	'afterResponse'
-] as const
+const lifeCycleEvents = ['request', ...routeEvents] as const
 
 export function sucrose(
 	handler: Handler | undefined,
@@ -564,7 +505,7 @@ export function sucrose(
 				} else {
 					const channels = inferParameterReads(content, channel)
 					if (channels) {
-						const fresh = defaultSucrose()
+						const fresh = defaultInference()
 						for (const c of channels) fresh[c] = true
 						inferred = Object.freeze(fresh)
 					} else inferred = allAccessed

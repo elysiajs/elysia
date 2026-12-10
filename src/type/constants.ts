@@ -20,7 +20,7 @@ export const ELYSIA_TYPES = {
 
 export type ELYSIA_TYPES = typeof ELYSIA_TYPES
 
-export const primitiveElysiaTypes = new Set([
+export const primitiveElysiaTypes = /* @__PURE__ */ new Set([
 	ELYSIA_TYPES.Numeric,
 	ELYSIA_TYPES.Integer,
 	ELYSIA_TYPES.BooleanString,

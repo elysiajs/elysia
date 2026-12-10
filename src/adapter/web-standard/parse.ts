@@ -9,32 +9,33 @@ function parseFormData(context: Context) {
 	return context.request.formData().then(formDataToObject)
 }
 
+const arrayBuffer = (context: Context) => context.request.arrayBuffer()
+const json = (context: Context) => context.request.json() as any
+const text = (context: Context) => context.request.text()
+const urlencoded = (context: Context) => context.request.text().then(parseQuery)
+
 // Own module: only the body-parse links (`pf`/`pj`/`pu`/`pa`/`pt`/`pd`) and
 // the handler JIT read it, an AOT strip build without them stubs it
 export const parse: ElysiaAdapterOptions['parse'] = {
-	arrayBuffer: (context) => context.request.arrayBuffer(),
+	arrayBuffer,
 	formData: parseFormData,
-	// @ts-ignore
-	json: (context) => context.request.json(),
-	text: (context) => context.request.text(),
-	urlencoded: (context) => context.request.text().then(parseQuery),
+	json,
+	text,
+	urlencoded,
 	default(context, ct) {
 		switch (ct.charCodeAt(12)) {
 			case 106:
-				if (ct === 'application/json') return context.request.json()
-
+				if (ct === 'application/json') return json(context)
 				break
 
 			case 120:
 				if (ct === 'application/x-www-form-urlencoded')
-					return context.request.text().then(parseQuery)
-
+					return urlencoded(context)
 				break
 
 			case 111:
 				if (ct === 'application/octet-stream')
-					return context.request.arrayBuffer()
-
+					return arrayBuffer(context)
 				break
 
 			case 114:
@@ -42,9 +43,9 @@ export const parse: ElysiaAdapterOptions['parse'] = {
 		}
 
 		if (ct.charCodeAt(0) === 116 && ct.startsWith('text/'))
-			return context.request.text()
+			return text(context)
 
 		// RFC 6839 structured syntax suffix
-		if (ct.endsWith('+json')) return context.request.json()
+		if (ct.endsWith('+json')) return json(context)
 	}
 }

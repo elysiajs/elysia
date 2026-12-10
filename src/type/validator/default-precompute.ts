@@ -10,33 +10,36 @@ type ObjectDefaultMerger = (
 	value: Record<string, unknown>
 ) => Record<string, unknown>
 
+const isBailKind = (k: unknown) =>
+	k === 'Union' ||
+	k === 'Intersect' ||
+	k === 'Ref' ||
+	k === 'This' ||
+	k === 'Cyclic'
+
+const isObjSchema = (n: any) => n['~kind'] === 'Object' || n.type === 'object'
+
+const someCond = (node: any, test: (n: any) => boolean) =>
+	schemaSome(node, test, undefined, undefined, true)
+
 function isPrecomputeSafe(schema: any, depth = 0) {
 	if (!schema || typeof schema !== 'object') return true
-
-	const kind = schema['~kind']
-	if (
-		kind === 'Union' ||
-		kind === 'Intersect' ||
-		kind === 'Ref' ||
-		kind === 'This' ||
-		kind === 'Cyclic'
-	)
+	if (isBailKind(schema['~kind']) || schema['~codec'] || schema['~refine'])
 		return false
 
-	if (schema['~codec'] || schema['~refine']) return false
-
 	// Nested Object without its own default = not preallocatable.
-	if (depth > 0 && (kind === 'Object' || schema.type === 'object'))
+	if (depth > 0 && isObjSchema(schema))
 		if (schema.default === undefined || nestedOwnDefaultDiverges(schema))
 			return false
 
-	if (schema.properties)
-		for (const key in schema.properties)
-			if (
-				Object.hasOwn(schema.properties, key) &&
-				!isPrecomputeSafe(schema.properties[key], depth + 1)
-			)
-				return false
+	for (const map of [schema.properties, schema.patternProperties])
+		if (map)
+			for (const key in map)
+				if (
+					Object.hasOwn(map, key) &&
+					!isPrecomputeSafe(map[key], depth + 1)
+				)
+					return false
 
 	if (schema.items) {
 		if (Array.isArray(schema.items)) {
@@ -51,14 +54,6 @@ function isPrecomputeSafe(schema: any, depth = 0) {
 	)
 		return false
 
-	if (schema.patternProperties)
-		for (const key in schema.patternProperties)
-			if (
-				Object.hasOwn(schema.patternProperties, key) &&
-				!isPrecomputeSafe(schema.patternProperties[key], depth + 1)
-			)
-				return false
-
 	return true
 }
 
@@ -66,8 +61,7 @@ function isPrecomputeSafe(schema: any, depth = 0) {
 // field by field, with the defaults its children would fill in
 function nestedOwnDefaultDiverges(objectSchema: any) {
 	const own = objectSchema.default
-	if (own === null || typeof own !== 'object' || Array.isArray(own))
-		return false
+	if (!isRecord(own)) return false
 
 	const props = objectSchema.properties
 	if (!props) return false
@@ -79,18 +73,12 @@ function nestedOwnDefaultDiverges(objectSchema: any) {
 		if ('default' in child) {
 			if (
 				!Object.hasOwn(own, key) ||
-				stableStringify((own as any)[key]) !==
-					stableStringify(child.default)
+				stableStringify(own[key]) !== stableStringify(child.default)
 			)
 				return true
-		} else if (child['~kind'] === 'Object' || child.type === 'object') {
+		} else if (isObjSchema(child)) {
 			if (Object.hasOwn(own, key)) {
-				if (
-					nestedOwnDefaultDiverges({
-						...child,
-						default: (own as any)[key]
-					})
-				)
+				if (nestedOwnDefaultDiverges({ ...child, default: own[key] }))
 					return true
 			} else if (hasDefaultBelow(child)) return true
 		}
@@ -133,63 +121,41 @@ export function applyPrecomputed(
 }
 
 // `conditional`: a default/ref under if/then/else must still decline precompute
-const subtreeHasDefault = (node: any) =>
-	schemaSome(node, (n) => 'default' in n, undefined, undefined, true)
+const subtreeHasDefault = (node: any) => someCond(node, (n) => 'default' in n)
 
 const hasDefaultBelow = (node: any) =>
-	schemaSome(
-		node,
-		(n) => n !== node && 'default' in n,
-		undefined,
-		undefined,
-		true
-	)
+	someCond(node, (n) => n !== node && 'default' in n)
 
 // TypeBox's Default() treats inherited Object.prototype members as present
 // values while our merger only reads own keys, so the build-time probe can't
 // compare them
 const hasPrototypeShadowedDefault = (node: any) =>
-	schemaSome(
-		node,
-		(n) => {
-			const properties = n.properties
-			if (!properties) return false
+	someCond(node, (n) => {
+		const properties = n.properties
+		if (!properties) return false
 
-			for (const key in properties)
-				if (
-					Object.hasOwn(properties, key) &&
-					Object.hasOwn(Object.prototype, key) &&
-					subtreeHasDefault(properties[key])
-				)
-					return true
+		for (const key in properties)
+			if (
+				Object.hasOwn(properties, key) &&
+				Object.hasOwn(Object.prototype, key) &&
+				subtreeHasDefault(properties[key])
+			)
+				return true
 
-			return false
-		},
-		undefined,
-		undefined,
-		true
-	)
+		return false
+	})
 
 const hasUnemittableDefaultValue = (node: any) =>
-	schemaSome(
-		node,
-		(n) => 'default' in n && !isEmittable(n.default, new Set(), true),
-		undefined,
-		undefined,
-		true
-	)
+	someCond(node, (n) => 'default' in n && !isEmittable(n.default, undefined, true))
 
 const containsRefLike = (node: any) =>
-	schemaSome(
+	someCond(
 		node,
 		(n) =>
 			n.$ref !== undefined ||
 			n['~kind'] === 'Ref' ||
 			n['~kind'] === 'This' ||
-			n['~kind'] === 'Cyclic',
-		undefined,
-		undefined,
-		true
+			n['~kind'] === 'Cyclic'
 	)
 
 function structuralPreallocatable(schema: any, depth = 0) {
@@ -197,7 +163,7 @@ function structuralPreallocatable(schema: any, depth = 0) {
 
 	if (
 		!(
-			(schema['~kind'] === 'Object' || schema.type === 'object') &&
+			isObjSchema(schema) &&
 			!schema['~codec'] &&
 			!schema['~refine'] &&
 			!Array.isArray(schema.anyOf) &&
@@ -211,15 +177,12 @@ function structuralPreallocatable(schema: any, depth = 0) {
 		const ownKey =
 			'default' in schema ? stableStringify(schema.default) : undefined
 
-		return !schemaSome(
+		return !someCond(
 			schema,
 			(n) =>
 				n !== schema &&
 				'default' in n &&
-				(ownKey === undefined || stableStringify(n.default) !== ownKey),
-			undefined,
-			undefined,
-			true
+				(ownKey === undefined || stableStringify(n.default) !== ownKey)
 		)
 	}
 
@@ -244,184 +207,176 @@ function structuralPreallocatable(schema: any, depth = 0) {
 	return true
 }
 
-function emittableObjectKeys(v: object): string[] | undefined {
-	if (Object.getOwnPropertySymbols(v).length) return
-
-	const keys = Object.keys(v)
-	if (Object.getOwnPropertyNames(v).length !== keys.length) return
-
-	for (const k of keys) {
-		const descriptor = Object.getOwnPropertyDescriptor(v, k)
-		if (
-			!descriptor ||
-			descriptor.get ||
-			descriptor.set ||
-			!descriptor.enumerable
-		)
-			return
-	}
-
-	return keys
-}
-
 // `constructor` and `prototype` are inert when emitted through quoted keys and
 // bracket assignment. `__proto__` is special object-literal setter syntax.
 const isUnsafeEmittedKey = (key: string) => key === '__proto__'
 
-export function isEmittable(
+function emitLiteral(
 	v: unknown,
-	seen: Set<unknown>,
+	seen: Set<unknown> = new Set(),
 	top = false
-): boolean {
-	if (v === undefined) return top
-	if (v === null) return true
-	const t = typeof v
-	if (t === 'number') return Number.isFinite(v as number) && !Object.is(v, -0)
-	if (t === 'string' || t === 'boolean') return true
-	if (t !== 'object') return false
-	if (seen.has(v)) return false
-	seen.add(v)
-
-	let ok = true
-	if (Array.isArray(v)) {
-		if (Object.getOwnPropertySymbols(v).length) ok = false
-		for (const x of v)
-			if (!isEmittable(x, seen)) {
-				ok = false
-				break
-			}
-	} else {
-		const proto = Object.getPrototypeOf(v)
-		if (proto !== Object.prototype && proto !== null) ok = false
-		else {
-			const keys = emittableObjectKeys(v)
-
-			if (!keys) ok = false
-			else
-				for (const k of keys) {
-					if (isUnsafeEmittedKey(k)) {
-						ok = false
-						break
-					}
-
-					if (!isEmittable((v as Record<string, unknown>)[k], seen)) {
-						ok = false
-						break
-					}
-				}
-		}
-	}
-
-	seen.delete(v)
-	return ok
-}
-
-function cloneExpression(v: unknown): string | undefined {
-	if (v === undefined) return 'undefined'
+): string | undefined {
+	if (v === undefined) return top ? 'undefined' : undefined
 	if (v === null) return 'null'
 
 	const t = typeof v
-	if (t === 'number' || t === 'string' || t === 'boolean')
-		return JSON.stringify(v)
+	if (t === 'number')
+		return Number.isFinite(v as number) && !Object.is(v, -0)
+			? JSON.stringify(v)
+			: undefined
+	if (t === 'string' || t === 'boolean') return JSON.stringify(v)
+	if (t !== 'object' || seen.has(v)) return
 
-	if (t !== 'object') return
+	seen.add(v)
+	try {
+		if (Array.isArray(v)) {
+			if (Object.getOwnPropertySymbols(v).length) return
+			const values: string[] = []
+			for (let i = 0; i < v.length; i++) {
+				if (!(i in v)) return
+				const item = emitLiteral(v[i], seen)
+				if (item === undefined) return
+				values.push(item)
+			}
 
-	if (Array.isArray(v)) {
-		if (Object.getOwnPropertySymbols(v).length) return
-		const values: string[] = []
-		for (const x of v) {
-			const value = cloneExpression(x)
-			if (value === undefined) return
-			values.push(value)
+			return '[' + values.join(',') + ']'
 		}
 
-		return '[' + values.join(',') + ']'
+		const proto = Object.getPrototypeOf(v)
+		if (
+			(proto !== Object.prototype && proto !== null) ||
+			Object.getOwnPropertySymbols(v).length
+		)
+			return
+		const keys = Object.keys(v)
+		if (Object.getOwnPropertyNames(v).length !== keys.length) return
+
+		const entries: string[] = []
+		for (const k of keys) {
+			const d = Object.getOwnPropertyDescriptor(v, k)
+			if (
+				!d ||
+				d.get ||
+				d.set ||
+				!d.enumerable ||
+				isUnsafeEmittedKey(k)
+			)
+				return
+			const val = emitLiteral((v as Record<string, unknown>)[k], seen)
+			if (val === undefined) return
+			entries.push(JSON.stringify(k) + ':' + val)
+		}
+
+		return '{' + entries.join(',') + '}'
+	} finally {
+		seen.delete(v)
 	}
+}
 
-	const proto = Object.getPrototypeOf(v)
-	if (proto !== Object.prototype && proto !== null) return
-	const keys = emittableObjectKeys(v)
-	if (!keys) return
-
-	const entries: string[] = []
-	for (const k of keys) {
-		if (isUnsafeEmittedKey(k)) return
-
-		const value = cloneExpression((v as Record<string, unknown>)[k])
-		if (value === undefined) return
-
-		entries.push(JSON.stringify(k) + ':' + value)
-	}
-
-	return '{' + entries.join(',') + '}'
+export function isEmittable(
+	v: unknown,
+	seen: Set<unknown> = new Set(),
+	top = false
+): boolean {
+	return emitLiteral(v, seen, top) !== undefined
 }
 
 export function buildDefaultClonerSource(value: unknown) {
-	if (!isEmittable(value, new Set(), true)) return
-
-	const expression = cloneExpression(value)
+	const expression = emitLiteral(value, new Set(), true)
 	if (expression === undefined) return
 
 	return `function(){return ${expression}}`
 }
 
+const OBJ_GUARD =
+	"if(v===null||typeof v!=='object'||Array.isArray(v))return v;"
+const isObjExpr = (v: string) =>
+	`${v}!==null&&typeof ${v}==='object'&&!Array.isArray(${v})`
+
+interface MergeAcc {
+	temps: string
+	body: string
+	guard: string[]
+	handled: string[]
+	n: number
+}
+
+function appendMergeField(
+	acc: MergeAcc,
+	key: string,
+	absent: string | undefined,
+	child: string,
+	isObject: boolean
+) {
+	acc.handled.push(key)
+	const access = JSON.stringify(key)
+	const i = acc.n++
+	const val = `_v${i}`
+	acc.temps += `const ${val}=Object.hasOwn(v,${access})?v[${access}]:undefined;`
+	let rhs = val
+
+	if (child) {
+		const tmp = `_t${i}`
+		acc.temps += `const ${tmp}=${isObject ? isObjExpr(val) : `Array.isArray(${val})`}?${child}(${val}):${val};`
+		acc.guard.push(
+			absent === undefined
+				? `(${val}!==undefined&&${tmp}!==${val})`
+				: `(${val}===undefined||${tmp}!==${val})`
+		)
+		rhs = tmp
+	} else if (absent !== undefined) acc.guard.push(`${val}===undefined`)
+
+	acc.body +=
+		absent === undefined
+			? `if(${val}!==undefined)out[${access}]=${rhs};`
+			: `out[${access}]=${val}===undefined?${absent}:${rhs};`
+}
+
+function emitObjectMergeFn(name: string, acc: MergeAcc) {
+	const fastPath = acc.guard.length
+		? `if(!(${acc.guard.join('||')}))return v;`
+		: ''
+	let rest =
+		'for(const k in v){if(!Object.hasOwn(v,k))continue;x=v[k];if(x!==undefined'
+	for (const key of acc.handled) rest += `&&k!==${JSON.stringify(key)}`
+	rest += ')out[k]=x}return out'
+
+	return `function ${name}(v){${OBJ_GUARD}${acc.temps}${fastPath}const out=Object.create(null);let x;${acc.body}${rest}}`
+}
+
+const newAcc = (): MergeAcc => ({
+	temps: '',
+	body: '',
+	guard: [],
+	handled: [],
+	n: 0
+})
+
+const wrapHelpers = (helpers: string[], root: string) =>
+	`(function(){${helpers.join(';')};return ${root}})()`
+
 function buildObjectMergeFunction(
 	defaults: Record<string, unknown>,
 	helpers: string[]
 ) {
-	const name = `_m${helpers.length}`
+	const idx = helpers.length
+	const name = `_m${idx}`
 	helpers.push('')
 
-	const keys = Object.keys(defaults)
+	const acc = newAcc()
 
-	const guard: string[] = []
-	let temps = ''
-	let tempCount = 0
-	let body = 'const out=Object.create(null);let x;'
-
-	for (const key of keys) {
-		const access = JSON.stringify(key)
-		const write = `out[${access}]`
+	for (const key of Object.keys(defaults)) {
 		const d = defaults[key]
-
-		const value = cloneExpression(d)
+		const value = emitLiteral(d)
 		if (value === undefined) return
 
-		const t = `_v${tempCount++}`
-		temps += `const ${t}=Object.hasOwn(v,${access})?v[${access}]:undefined;`
+		const nested = isRecord(d) ? buildObjectMergeFunction(d, helpers) : ''
+		if (nested === undefined) return
 
-		if (d !== null && typeof d === 'object') {
-			if (Array.isArray(d)) {
-				body += `if(${t}===undefined)${write}=${value};else ${write}=${t};`
-				guard.push(`${t}===undefined`)
-				continue
-			}
-
-			const nested = buildObjectMergeFunction(
-				d as Record<string, unknown>,
-				helpers
-			)
-			if (!nested) return
-
-			body += `if(${t}===undefined)${write}=${value};else if(${t}&&typeof ${t}==='object'&&!Array.isArray(${t}))${write}=${nested}(${t});else ${write}=${t};`
-			guard.push(
-				`(${t}===undefined||(typeof ${t}==='object'&&${t}!==null&&!Array.isArray(${t})&&${nested}(${t})!==${t}))`
-			)
-		} else {
-			body += `${write}=${t}===undefined?${value}:${t};`
-			guard.push(`${t}===undefined`)
-		}
+		appendMergeField(acc, key, value, nested, true)
 	}
 
-	body +=
-		'for(const k in v){if(!Object.hasOwn(v,k))continue;x=v[k];if(x!==undefined'
-	for (const key of keys) body += `&&k!==${JSON.stringify(key)}`
-	body += ')out[k]=x}return out'
-
-	const fastPath = guard.length ? `if(!(${guard.join('||')}))return v;` : ''
-
-	helpers[+name.slice(2)] =
-		`function ${name}(v){if(v===null||typeof v!=='object'||Array.isArray(v))return v;${temps}${fastPath}${body}}`
+	helpers[idx] = emitObjectMergeFn(name, acc)
 
 	return name
 }
@@ -429,13 +384,11 @@ function buildObjectMergeFunction(
 export function buildObjectDefaultMergeSource(
 	defaults: Record<string, unknown>
 ) {
-	if (!isEmittable(defaults, new Set(), true)) return
+	if (!isEmittable(defaults, undefined, true)) return
 
 	const helpers: string[] = []
 	const root = buildObjectMergeFunction(defaults, helpers)
-	if (!root) return
-
-	return `(function(){${helpers.join(';')};return ${root}})()`
+	return root ? wrapHelpers(helpers, root) : undefined
 }
 
 let compileFailures = 0
@@ -499,59 +452,35 @@ export function createMergerFromSource(source: string) {
 type MergeCategory = 'identity' | 'object' | 'array' | 'bail'
 
 function mergeCategory(node: any): MergeCategory {
-	if (!node || typeof node !== 'object') return 'identity'
-	if (!subtreeHasDefault(node)) return 'identity'
-	if (node['~codec'] || node['~refine']) return 'bail'
-
-	const kind = node['~kind']
-	if (
-		kind === 'Union' ||
-		kind === 'Intersect' ||
-		kind === 'Ref' ||
-		kind === 'This' ||
-		kind === 'Cyclic'
-	)
+	if (!node || typeof node !== 'object' || !subtreeHasDefault(node))
+		return 'identity'
+	if (node['~codec'] || node['~refine'] || isBailKind(node['~kind']))
 		return 'bail'
-
-	if (kind === 'Object' || node.type === 'object') return 'object'
-
-	if ((kind === 'Array' || node.type === 'array') && node.items)
-		return !Array.isArray(node.items) && subtreeHasDefault(node.items)
-			? 'array'
-			: 'identity'
+	if (isObjSchema(node)) return 'object'
+	if (
+		(node['~kind'] === 'Array' || node.type === 'array') &&
+		node.items &&
+		!Array.isArray(node.items) &&
+		subtreeHasDefault(node.items)
+	)
+		return 'array'
 
 	return 'identity'
 }
 
 function mergeExpression(
 	schema: any,
-	varName: string,
 	helpers: string[],
 	memo: WeakMap<object, string>
-):
-	| {
-			absent: string | undefined
-			present: string
-			child: string
-			isObject: boolean
-	  }
-	| undefined {
+) {
 	const full = Default(schema, undefined)
 	const child = emitMerger(schema, helpers, memo)
 	if (child === undefined) return
 
-	const absent = full === undefined ? undefined : cloneExpression(full)
+	const absent = full === undefined ? undefined : emitLiteral(full)
 	if (full !== undefined && absent === undefined) return
 
-	const isObject = mergeCategory(schema) === 'object'
-
-	let present: string
-	if (child === '') present = varName
-	else if (isObject)
-		present = `(${varName}!==null&&typeof ${varName}==='object'&&!Array.isArray(${varName})?${child}(${varName}):${varName})`
-	else present = `(Array.isArray(${varName})?${child}(${varName}):${varName})`
-
-	return { absent, present, child, isObject }
+	return { absent, child, isObject: mergeCategory(schema) === 'object' }
 }
 
 function emitMerger(
@@ -565,23 +494,14 @@ function emitMerger(
 	if (category === 'identity') return ''
 	if (category === 'bail') return
 
-	const name = `_d${helpers.length}`
+	const idx = helpers.length
+	const name = `_d${idx}`
 	helpers.push('')
-
 	memo.set(node, name)
 
 	if (category === 'object') {
 		const props = node.properties ?? nullObject()
-		const handled: string[] = []
-
-		const typeGuard =
-			"if(v===null||typeof v!=='object'||Array.isArray(v))return v;"
-		let tempDecls = 'let x;'
-
-		const guard: string[] = []
-		let mergeBody = 'const out=Object.create(null);'
-
-		let tempCount = 0
+		const acc = newAcc()
 
 		for (const key in props) {
 			if (!Object.hasOwn(props, key)) continue
@@ -589,86 +509,38 @@ function emitMerger(
 			if (!subtreeHasDefault(ps)) continue
 			if (isUnsafeEmittedKey(key)) return
 
-			const expr = mergeExpression(ps, 'x', helpers, memo)
+			const expr = mergeExpression(ps, helpers, memo)
 			if (!expr) return
 
-			handled.push(key)
-			const access = JSON.stringify(key)
-			const vk = `v[${access}]`
-			const n = tempCount++
-			const value = `_v${n}`
-			tempDecls += `let ${value}=Object.hasOwn(v,${access})?${vk}:undefined;`
-
-			const absentTest =
-				expr.absent === undefined ? undefined : `${value}===undefined`
-
-			if (expr.child !== '') {
-				// Compute the merged result once into a temp variable.
-				const tmp = `_t${n}`
-				const typeCheck = expr.isObject
-					? `${value}!==null&&typeof ${value}==='object'&&!Array.isArray(${value})`
-					: `Array.isArray(${value})`
-
-				tempDecls += `let ${tmp}=${typeCheck}?${expr.child}(${value}):${value};`
-
-				const presentTest = `(${value}!==undefined&&${tmp}!==${value})`
-				const test = [absentTest, presentTest]
-					.filter(Boolean)
-					.join('||')
-				if (test) guard.push(test)
-
-				mergeBody +=
-					expr.absent === undefined
-						? `if(${value}!==undefined)out[${access}]=${tmp};`
-						: `out[${access}]=${value}===undefined?${expr.absent}:${tmp};`
-			} else {
-				// Identity child, no merger call so retain the original approach
-				mergeBody += `x=${value};`
-				mergeBody +=
-					expr.absent === undefined
-						? `if(x!==undefined)out[${access}]=${expr.present};`
-						: `out[${access}]=x===undefined?${expr.absent}:${expr.present};`
-
-				if (absentTest) guard.push(absentTest)
-			}
+			appendMergeField(acc, key, expr.absent, expr.child, expr.isObject)
 		}
 
-		if (!handled.length) {
+		if (!acc.handled.length) {
 			helpers.pop()
 			return ''
 		}
 
-		mergeBody +=
-			'for(const k in v){if(!Object.hasOwn(v,k))continue;x=v[k];if(x!==undefined'
-		for (const key of handled) mergeBody += `&&k!==${JSON.stringify(key)}`
-		mergeBody += ')out[k]=x}return out'
-
-		const fastPath = guard.length
-			? `if(!(${guard.join('||')}))return v;`
-			: ''
-
-		helpers[+name.slice(2)] =
-			`function ${name}(v){${typeGuard}${tempDecls}${fastPath}${mergeBody}}`
+		helpers[idx] = emitObjectMergeFn(name, acc)
 		return name
 	}
 
-	const expr = mergeExpression(node.items, 'e', helpers, memo)
+	const expr = mergeExpression(node.items, helpers, memo)
 	if (!expr) return
 
-	if (expr.absent === undefined && expr.present === 'e') {
+	const present =
+		expr.child === ''
+			? 'e'
+			: `(${expr.isObject ? isObjExpr('e') : 'Array.isArray(e)'}?${expr.child}(e):e)`
+
+	if (expr.absent === undefined && present === 'e') {
 		helpers.pop()
 		return ''
 	}
 
-	const assign =
-		expr.absent === undefined
-			? `e===undefined?undefined:${expr.present}`
-			: `e===undefined?${expr.absent}:${expr.present}`
-
-	helpers[+name.slice(2)] =
+	helpers[idx] =
 		`function ${name}(v){if(!Array.isArray(v))return v;` +
 		`const o=new Array(v.length);let e;` +
-		`for(let i=0;i<v.length;i++){e=v[i];o[i]=${assign}}return o}`
+		`for(let i=0;i<v.length;i++){e=v[i];o[i]=e===undefined?${expr.absent ?? 'undefined'}:${present}}return o}`
 
 	return name
 }
@@ -748,8 +620,7 @@ export function verifyPreallocatableDefault(schema: TSchema, validate = true) {
 		return
 	}
 
-	const s = schema as any
-	const rootIsObject = s.type === 'object' || s['~kind'] === 'Object'
+	const rootIsObject = isObjSchema(schema)
 
 	const pod =
 		rootIsObject &&
@@ -762,8 +633,8 @@ export function verifyPreallocatableDefault(schema: TSchema, validate = true) {
 	if (containsRefLike(schema)) return
 
 	if (
-		!isEmittable(pd, new Set(), true) ||
-		(pod !== undefined && !isEmittable(pod, new Set(), true))
+		!isEmittable(pd, undefined, true) ||
+		(pod !== undefined && !isEmittable(pod, undefined, true))
 	)
 		return
 
@@ -774,7 +645,7 @@ export function verifyPreallocatableDefault(schema: TSchema, validate = true) {
 	if (category === 'object' || category === 'array') {
 		const helpers: string[] = []
 		const root = emitMerger(schema, helpers)
-		if (root) ms = `(function(){${helpers.join(';')};return ${root}})()`
+		if (root) ms = wrapHelpers(helpers, root)
 	}
 
 	if (

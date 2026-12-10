@@ -87,20 +87,17 @@ export const traceEvents = [
 	'error'
 ] as const
 
-export const traceEventIndex: Record<TraceEvent, number> = {
-	request: 0,
-	parse: 1,
-	transform: 2,
-	beforeHandle: 3,
-	handle: 4,
-	afterHandle: 5,
-	mapResponse: 6,
-	afterResponse: 7,
-	error: 8
-}
+export const routeEvents = /* @__PURE__ */ traceEvents.filter(
+	(e): e is Exclude<TraceEvent, 'request' | 'handle'> =>
+		e !== 'request' && e !== 'handle'
+)
+
+export const traceEventIndex = /* @__PURE__ */ Object.fromEntries(
+	/* @__PURE__ */ traceEvents.map((e, i) => [e, i])
+) as Record<TraceEvent, number>
 export type TraceEvent = (typeof traceEvents)[number]
 
-export const StatusMapBack = mapBack(StatusMap)
+export const StatusMapBack = /* @__PURE__ */ mapBack(StatusMap)
 export type StatusMapBack = typeof StatusMapBack
 
 export const dangerousKeys = new Set(['__proto__', 'constructor', 'prototype'])

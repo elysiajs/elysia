@@ -3,42 +3,6 @@ export function skipString(src: string, start: number): number {
 	const quote = src[start]
 	let i = start + 1
 
-	if (quote === '`') {
-		while (i < src.length) {
-			const ch = src[i]
-			if (ch === '\\') {
-				i += 2
-				continue
-			}
-
-			if (ch === '`') return i + 1
-			if (ch === '$' && src[i + 1] === '{') {
-				// skip balanced `${ ... }`
-				let depth = 1
-				i += 2
-
-				while (i < src.length && depth > 0) {
-					const c = src[i]
-					if (c === '"' || c === "'" || c === '`') {
-						i = skipString(src, i)
-						continue
-					}
-
-					if (c === '{') depth++
-					else if (c === '}') depth--
-
-					i++
-				}
-
-				continue
-			}
-
-			i++
-		}
-
-		return i
-	}
-
 	while (i < src.length) {
 		const ch = src[i]
 		if (ch === '\\') {
@@ -47,6 +11,27 @@ export function skipString(src: string, start: number): number {
 		}
 
 		if (ch === quote) return i + 1
+		if (quote === '`' && ch === '$' && src[i + 1] === '{') {
+			// skip balanced `${ ... }`
+			let depth = 1
+			i += 2
+
+			while (i < src.length && depth > 0) {
+				const c = src[i]
+				if (c === '"' || c === "'" || c === '`') {
+					i = skipString(src, i)
+					continue
+				}
+
+				if (c === '{') depth++
+				else if (c === '}') depth--
+
+				i++
+			}
+
+			continue
+		}
+
 		i++
 	}
 
@@ -62,23 +47,11 @@ export interface ScanToken {
 	at: number
 }
 
-const prefixKeywords = new Set([
-	'await',
-	'case',
-	'delete',
-	'do',
-	'else',
-	'extends',
-	'in',
-	'instanceof',
-	'new',
-	'of',
-	'return',
-	'throw',
-	'typeof',
-	'void',
-	'yield'
-])
+const prefixKeywords = new Set(
+	'await case delete do else extends in instanceof new of return throw typeof void yield'.split(
+		' '
+	)
+)
 
 // JS `\s` is exactly WhiteSpace + LineTerminator, NBSP / BOM / U+2028 included
 const isSpace = (char: number) =>
@@ -93,8 +66,14 @@ const isIdentifierStart = (char: number) =>
 	char === 95 ||
 	(char >= 128 && !isSpace(char))
 
+const isDigit = (char: number) => char >= 48 && char <= 57
+const isNL = (char: number) => char === 10 || char === 13
+
 const isIdentifierPart = (char: number) =>
-	isIdentifierStart(char) || (char >= 48 && char <= 57)
+	isIdentifierStart(char) || isDigit(char)
+
+const isMemberOp = (t: ScanToken) =>
+	t.k === 'p' && (t.value === '.' || t.value === '?.' || t.value === '#')
 
 // whether a `(` opens an `if` / `while` / `for` / `with` header. Kept out of
 // scanTokens and never reading a negative index: either makes JSC run the
@@ -120,11 +99,7 @@ function opensControlHeader(tokens: ScanToken[]) {
 	if (keyword === 0) return true
 
 	// but not the property `x.if(`
-	const before = tokens[keyword - 1]
-	return !(
-		before.k === 'p' &&
-		(before.value === '.' || before.value === '?.' || before.value === '#')
-	)
+	return !isMemberOp(tokens[keyword - 1])
 }
 
 export function scanTokens(source: string): ScanToken[] | undefined {
@@ -135,82 +110,69 @@ export function scanTokens(source: string): ScanToken[] | undefined {
 	// per open `(`: a control header's `)` does not end an expression
 	const headerParens: boolean[] = []
 
-	// skips `\u{…}` / `\uXXXX` escape at `index`
-	const skipUnicodeEscape = () => {
+	const cc = (i: number) => source.charCodeAt(i)
+	const prev = () => (tokens.length ? tokens[tokens.length - 1] : undefined)
+
+	// decodes `\u{…}` / `\uXXXX` at `index`, advancing `index` past it
+	const readUnicodeEscape = (): string | undefined => {
 		index += 2
-		if (source.charCodeAt(index) === 123) {
+		let hex: string
+		if (cc(index) === 123) {
 			const end = source.indexOf('}', index + 1)
-			if (end === -1) return false
+			if (end === -1) return
+			hex = source.slice(index + 1, end)
 			index = end + 1
-
-			return true
+		} else {
+			hex = source.slice(index, index + 4)
+			if (hex.length !== 4) return
+			index += 4
 		}
 
-		for (let digit = 0; digit < 4; digit++) {
-			const hex = source.charCodeAt(index + digit)
-			if (
-				!(
-					(hex >= 48 && hex <= 57) ||
-					(hex >= 65 && hex <= 70) ||
-					(hex >= 97 && hex <= 102)
-				)
-			)
-				return false
-		}
-		index += 4
+		if (!/^[\da-fA-F]+$/.test(hex)) return
+		const codePoint = Number.parseInt(hex, 16)
+		if (codePoint > 0x10ffff) return
 
-		return true
+		return String.fromCodePoint(codePoint)
 	}
 
 	const scanCode = (templateExpression = false) => {
 		let templateDepth = 0
 
 		while (index < source.length) {
-			const char = source.charCodeAt(index)
+			const char = cc(index)
 
 			if (isSpace(char)) {
 				index++
 				continue
 			}
 
-			if (char === 92 && source.charCodeAt(index + 1) !== 117)
-				return false
+			if (char === 92 && cc(index + 1) !== 117) return false
 
 			if (char === 47) {
-				const next = source.charCodeAt(index + 1)
+				const next = cc(index + 1)
 				if (next === 47) {
 					index += 2
 					while (
 						index < source.length &&
-						source.charCodeAt(index) !== 10 &&
-						source.charCodeAt(index) !== 13 &&
-						source.charCodeAt(index) !== 0x2028 &&
-						source.charCodeAt(index) !== 0x2029
+						cc(index) !== 10 &&
+						cc(index) !== 13 &&
+						cc(index) !== 0x2028 &&
+						cc(index) !== 0x2029
 					)
 						index++
 					continue
 				}
 				if (next === 42) {
-					index += 2
-					while (
-						index + 1 < source.length &&
-						!(
-							source.charCodeAt(index) === 42 &&
-							source.charCodeAt(index + 1) === 47
-						)
-					)
-						index++
-					if (index + 1 >= source.length) return false
-					index += 2
+					const end = source.indexOf('*/', index + 2)
+					if (end === -1) return false
+					index = end + 2
 					continue
 				}
 
 				if (!canEndExpression) {
 					// `of` / `await` / `yield` may be plain identifiers, so
 					// `of / 2` may be a division: unprovable
-					const previous = tokens.length
-						? tokens[tokens.length - 1]
-						: undefined
+					const previous = prev()
 					if (
 						previous?.k === 'i' &&
 						(previous.value === 'of' ||
@@ -224,7 +186,7 @@ export function scanTokens(source: string): ScanToken[] | undefined {
 					let characterClass = false
 					let closed = false
 					while (index < source.length) {
-						const regexChar = source.charCodeAt(index++)
+						const regexChar = cc(index++)
 						if (escaped) {
 							escaped = false
 							continue
@@ -240,13 +202,12 @@ export function scanTokens(source: string): ScanToken[] | undefined {
 						else if (regexChar === 47 && !characterClass) {
 							closed = true
 							break
-						} else if (regexChar === 10 || regexChar === 13)
-							return false
+						} else if (isNL(regexChar)) return false
 					}
 
 					if (!closed) return false
 
-					while (isIdentifierPart(source.charCodeAt(index))) index++
+					while (isIdentifierPart(cc(index))) index++
 
 					canEndExpression = true
 					continue
@@ -255,9 +216,7 @@ export function scanTokens(source: string): ScanToken[] | undefined {
 				// after a block `}` a `/` starts a regex, after an object
 				// literal it divides: unprovable. So after a line break, which
 				// may end `let x` or `break`
-				const previous = tokens.length
-					? tokens[tokens.length - 1]
-					: undefined
+				const previous = prev()
 
 				if (
 					(previous?.k === 'p' && previous.value === '}') ||
@@ -280,12 +239,11 @@ export function scanTokens(source: string): ScanToken[] | undefined {
 				let escaped = false
 
 				while (index < source.length) {
-					const stringChar = source.charCodeAt(index)
+					const stringChar = cc(index)
 					if (escaped) escaped = false
 					else if (stringChar === 92) escaped = true
 					else if (stringChar === quote) break
-					else if (stringChar === 10 || stringChar === 13)
-						return false
+					else if (isNL(stringChar)) return false
 					index++
 				}
 
@@ -306,7 +264,7 @@ export function scanTokens(source: string): ScanToken[] | undefined {
 				index++
 				let closed = false
 				while (index < source.length) {
-					const templateChar = source.charCodeAt(index)
+					const templateChar = cc(index)
 					if (templateChar === 92) {
 						index += 2
 						continue
@@ -318,10 +276,7 @@ export function scanTokens(source: string): ScanToken[] | undefined {
 						break
 					}
 
-					if (
-						templateChar === 36 &&
-						source.charCodeAt(index + 1) === 123
-					) {
+					if (templateChar === 36 && cc(index + 1) === 123) {
 						index += 2
 						canEndExpression = false
 						if (!scanCode(true)) return false
@@ -339,92 +294,41 @@ export function scanTokens(source: string): ScanToken[] | undefined {
 
 			if (
 				isIdentifierStart(char) ||
-				(char === 92 && source.charCodeAt(index + 1) === 117)
+				(char === 92 && cc(index + 1) === 117)
 			) {
 				const start = index
+				let decoded: string | undefined
 				if (char === 92) {
-					if (!skipUnicodeEscape()) return false
+					const ch = readUnicodeEscape()
+					if (ch === undefined) return false
+					decoded = ch
 				} else index++
 
 				while (index < source.length) {
-					const identifierChar = source.charCodeAt(index)
+					const identifierChar = cc(index)
 					if (isIdentifierPart(identifierChar)) {
+						if (decoded !== undefined) decoded += source[index]
 						index++
 						continue
 					}
 
-					if (
-						identifierChar === 92 &&
-						source.charCodeAt(index + 1) === 117
-					) {
-						if (!skipUnicodeEscape()) return false
+					if (identifierChar === 92 && cc(index + 1) === 117) {
+						decoded ??= source.slice(start, index)
+						const ch = readUnicodeEscape()
+						if (ch === undefined) return false
+						decoded += ch
 						continue
 					}
 					break
 				}
 
-				const identifierText = source.slice(start, index)
-				let value: string | undefined
-				if (!identifierText.includes('\\u')) {
-					value = identifierText
-				} else {
-					let decoded = ''
-					let failed = false
-					for (let i = 0; i < identifierText.length; i++) {
-						if (
-							identifierText.charCodeAt(i) !== 92 ||
-							identifierText.charCodeAt(i + 1) !== 117
-						) {
-							decoded += identifierText[i]
-							continue
-						}
-
-						i += 2
-						let hex: string
-						if (identifierText.charCodeAt(i) === 123) {
-							const end = identifierText.indexOf('}', i + 1)
-							if (end === -1) {
-								failed = true
-								break
-							}
-							hex = identifierText.slice(i + 1, end)
-							// eslint-disable-next-line sonarjs/updated-loop-counter -- scanner resumes past the consumed escape
-							i = end
-						} else {
-							hex = identifierText.slice(i, i + 4)
-							if (hex.length !== 4) {
-								failed = true
-								break
-							}
-							i += 3
-						}
-
-						const codePoint = Number.parseInt(hex, 16)
-						if (
-							!Number.isFinite(codePoint) ||
-							codePoint > 0x10ffff
-						) {
-							failed = true
-							break
-						}
-						decoded += String.fromCodePoint(codePoint)
-					}
-
-					value = failed ? undefined : decoded
-				}
-				if (value === undefined) return false
+				const value = decoded ?? source.slice(start, index)
 
 				// a keyword after `.` / `?.` / `#` is a property name:
 				// `x.in / 2`, `this.#in / 2`
 				canEndExpression = !prefixKeywords.has(value)
-				if (!canEndExpression && tokens.length) {
-					const previous = tokens[tokens.length - 1]
-					canEndExpression =
-						previous.k === 'p' &&
-						(previous.value === '.' ||
-							previous.value === '?.' ||
-							previous.value === '#')
-				}
+				if (!canEndExpression && tokens.length)
+					canEndExpression = isMemberOp(tokens[tokens.length - 1])
 				tokens.push({ k: 'i', value, at: start })
 
 				continue
@@ -432,17 +336,14 @@ export function scanTokens(source: string): ScanToken[] | undefined {
 
 			// `.5` is a number, not a `.` that makes the next keyword a
 			// property name: `x = .5 \n return /a*/`
-			const leadingDot =
-				char === 46 &&
-				source.charCodeAt(index + 1) >= 48 &&
-				source.charCodeAt(index + 1) <= 57
-			if ((char >= 48 && char <= 57) || leadingDot) {
+			const leadingDot = char === 46 && isDigit(cc(index + 1))
+			if (isDigit(char) || leadingDot) {
 				index++
-				while (isIdentifierPart(source.charCodeAt(index))) index++
+				while (isIdentifierPart(cc(index))) index++
 				// the fraction, so `1./2` stays a division
-				if (!leadingDot && source.charCodeAt(index) === 46) {
+				if (!leadingDot && cc(index) === 46) {
 					index++
-					while (isIdentifierPart(source.charCodeAt(index))) index++
+					while (isIdentifierPart(cc(index))) index++
 				}
 				canEndExpression = true
 				continue

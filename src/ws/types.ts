@@ -330,6 +330,13 @@ export interface WSOptionsEntry {
 	origin: string
 }
 
+export type WSMatcher = (
+	context: Context,
+	request: Request,
+	path: string,
+	method: string
+) => MaybePromise<Response> | undefined
+
 /**
  * Runtime WebSocket capability provider, an immutable module-level singleton
  * produced by `elysia/websocket` and stored on `~ext.capability.ws.provider`.

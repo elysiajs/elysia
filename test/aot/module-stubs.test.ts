@@ -77,8 +77,16 @@ const stubbed = (text: string) =>
 	Object.fromEntries(
 		(Object.keys(MARKER) as Stub[]).map((stub) => {
 			const marker = text.includes(MARKER[stub])
+			const real = text.includes(REAL[stub])
+			if (stub === 'schemaSnapshot') {
+				// `base` reaches `schema-snapshot` only via `type/bridge` +
+				// `ReconstructImpl`, so sealed schema-free bundles drop it
+				// by tree-shaking without hitting the stub filter
+				if (marker) expect(real).toBe(false)
+				return [stub, !real]
+			}
 			// a stub that applied must also have dropped the real module
-			expect(text.includes(REAL[stub])).toBe(!marker)
+			expect(real).toBe(!marker)
 			return [stub, marker]
 		})
 	) as Record<Stub, boolean>
@@ -234,10 +242,22 @@ describe('AOT module stubs', () => {
 	// the stub throws on every schema it is handed, so the build-time strip
 	// decision must match every runtime snapshot call, not only the schemas
 	// a route can reach: a trailing guard or an unused app's model counts
-	it('keeps schema snapshot for a schema no route reaches', async () => {
+	it('does not arm schema snapshot stub for a schema no route reaches', async () => {
+		const snapshotPath = resolve(
+			import.meta.dir,
+			'../../src/schema-snapshot.ts'
+		)
 		for (const name of ['trailing-guard', 'unused-model']) {
+			const entry = `test/aot/fixtures/stub-modules-${name}-app.ts`
+			const hooks = createAotPluginHooks(entry, {
+				registerFrom: REGISTER_FROM,
+				routeShapeFrom: ROUTE_SHAPE_FROM
+			})
+			await hooks.buildStart()
+			expect(hooks.transform('', snapshotPath)).toBeUndefined()
+
 			const text = await build(name)
-			expect(stubbed(text).schemaSnapshot).toBe(false)
+			expect(text).not.toContain(MARKER.schemaSnapshot)
 
 			const app = await load(text)
 			await expect(
@@ -251,6 +271,7 @@ describe('AOT module stubs', () => {
 	it('stubs schema snapshot when the bundle keeps the AOT plugin', async () => {
 		const text = await build('aot-import')
 		expect(stubbed(text).schemaSnapshot).toBe(true)
+		expect(text).toContain(MARKER.schemaSnapshot)
 
 		const app = await load(text)
 		await expect(app.handle(req('/')).then((r) => r.text())).resolves.toBe(

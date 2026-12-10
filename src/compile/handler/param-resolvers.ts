@@ -1,4 +1,4 @@
-import { ElysiaStatus, ParseError, ValidationError } from '../../error'
+import { ElysiaStatus, ParseError } from '../../error'
 import { parseQueryFromURL } from '../../parse-query'
 import {
 	parseCookieRaw,
@@ -13,6 +13,7 @@ import { requestId } from '../../utils'
 import { StatusMap } from '../../constants'
 import { applyErrorStatus } from '../../handler/error'
 import {
+	drainDeferred,
 	drainDisposables,
 	emptyResponse,
 	finalizeRouteErrorOf,
@@ -28,9 +29,10 @@ import {
 	observeStream,
 	tee as teeStream
 } from '../../adapter/utils'
+import { getReconstruct } from '../aot'
+import { getQueryParseChannels } from '../../type/bridge'
 import {
 	cloneResponse,
-	getQueryParseChannels,
 	hasRequestBody,
 	replaceDeriveContext,
 	mergeDerive,
@@ -67,9 +69,13 @@ export const pd: Resolver = (c) => c.parse.default
 export const nc: Resolver = () => normalizeContentType
 export const hb: Resolver = () => hasRequestBody
 export const qa: Resolver = (c) =>
-	getQueryParseChannels((c.vali as any)?.query?.schema)?.array
+	(getQueryParseChannels ?? getReconstruct()?.getQueryParseChannels)?.(
+		(c.vali as any)?.query?.schema
+	)?.array
 export const qo: Resolver = (c) =>
-	getQueryParseChannels((c.vali as any)?.query?.schema)?.object
+	(getQueryParseChannels ?? getReconstruct()?.getQueryParseChannels)?.(
+		(c.vali as any)?.query?.schema
+	)?.object
 // response adapter
 export const rm: Resolver = (c) => c.res.map
 export const rc: Resolver = (c) => c.res.compact
@@ -82,12 +88,11 @@ export const sm: Resolver = () => StatusMap
 export const rdc: Resolver = () => replaceDeriveContext
 export const dsp: Resolver = () => registerDeriveDisposable
 export const mdr: Resolver = () => mergeDerive
+export const ddf: Resolver = () => drainDeferred
 export const dds: Resolver = () => drainDisposables
 export const emp: Resolver = () => emptyResponse
 // route-entry abort probe
 export const ea: Resolver = () => armEntryAbort
-// allowUnsafeValidationDetails opt-in: `e instanceof verr` in the error catch
-export const verr: Resolver = () => ValidationError
 export const tee: Resolver = () => teeStream
 export const obs: Resolver = () => observeStream
 export const msh: Resolver = () => materializeSetHeaders

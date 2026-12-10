@@ -1,14 +1,13 @@
 import type { MaybeArray } from '../types'
+import { list } from '../utils'
 
 /** a schema value (TypeBox, Elysia ACL or Standard Schema), not a status map */
 export const isSingleSchema = (schema: object) =>
 	'~kind' in schema || '~elyAcl' in schema || '~standard' in schema
 
 export function isAsyncFunction(fn: Function) {
-	return (
-		fn.constructor.name === 'AsyncFunction' ||
-		fn.constructor.name === 'AsyncGeneratorFunction'
-	)
+	const name = fn.constructor.name
+	return name === 'AsyncFunction' || name === 'AsyncGeneratorFunction'
 }
 
 // Only simple headers are proof: defaults, comments and opaque functions
@@ -44,8 +43,4 @@ export function mayReturnPromise(fn: Function): boolean {
 }
 
 export const isAsyncLifecycle = (handlers: MaybeArray<Function> | undefined) =>
-	handlers
-		? Array.isArray(handlers)
-			? handlers.some(isAsyncFunction)
-			: isAsyncFunction(handlers)
-		: false
+	!!handlers && list(handlers).some(isAsyncFunction)

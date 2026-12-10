@@ -7,6 +7,7 @@ import {
 	emptyResponse,
 	getNotFoundBody,
 	getNotFound,
+	drainDeferred,
 	drainDisposables,
 	forwardError,
 	forwardErrorOf,
@@ -19,11 +20,18 @@ import { createErrorHandler, maskedResponse, signFailed } from './error'
 import { compileCookieConfig } from '../cookie/config'
 import { signCookieValues } from '../cookie/utils'
 import { frozenRootOf } from '../generation'
-import { flattenChain, nullObject, isNotEmpty, authorityEnd } from '../utils'
+import {
+	flattenChain,
+	nullObject,
+	isNotEmpty,
+	isThenable,
+	authorityEnd
+} from '../utils'
 import { handleSet, hput, materializeSetHeaders } from '../adapter/utils'
 import { InternalServerError, NotFound, PROBLEM_JSON } from '../error'
 
 import type { AppHook, CompiledHandler, MaybePromise } from '../types'
+import type { WSMatcher } from '../ws/types'
 import type { Server } from '../universal/server'
 
 function extractPath(url: string, context: any) {
@@ -159,17 +167,57 @@ function dispatchResult(
 	handleError: ErrorHandler,
 	afterResponse: ((context: Context, status?: number) => void) | undefined
 ): MaybePromise<Response> {
-	if (result instanceof Promise)
-		return result.catch(
-			catchError(context, handleError, afterResponse)
-		) as Promise<Response>
+	return isThenable(result)
+		? (Promise.resolve(result).catch(
+				catchError(context, handleError, afterResponse)
+			) as Promise<Response>)
+		: (result as Response)
+}
 
-	if (typeof (result as any)?.then === 'function')
-		return Promise.resolve(result).catch(
-			catchError(context, handleError, afterResponse)
-		) as Promise<Response>
+function createWSMatcher(
+	map: NonNullable<AnyElysia['~map']>,
+	router: AnyElysia['~router'],
+	hasDynamicWS: boolean,
+	handleError: ErrorHandler,
+	afterResponse: (context: Context, status?: number) => void
+): WSMatcher {
+	return (context, request, path, method) => {
+		if (method !== 'GET') return
 
-	return result as Response
+		const wsMap = map['WS']
+		// '/' by id, see `methodMap` in `findRoute`
+		const handler =
+			path.length === 1 && path === '/' ? wsMap?.['/'] : wsMap?.[path]
+		const found =
+			handler === undefined && hasDynamicWS
+				? router?.find('WS', path)
+				: undefined
+
+		if (handler === undefined && !found) return
+
+		const upgrade = request.headers.get('upgrade')
+		if (!upgrade || upgrade.toLowerCase() !== 'websocket') return
+
+		if (handler)
+			return dispatchResult(
+				(handler as CompiledHandler)(context),
+				context,
+				handleError,
+				afterResponse
+			)
+
+		context.params =
+			path.indexOf('%') === -1
+				? found!.params
+				: decodeParams(found!.params)
+
+		return dispatchResult(
+			(found!.store as CompiledHandler)(context),
+			context,
+			handleError,
+			afterResponse
+		)
+	}
 }
 
 function findRoute(
@@ -183,52 +231,15 @@ function findRoute(
 	handleError: ErrorHandler,
 	afterResponse: ((context: Context, status?: number) => void) | undefined,
 	strictPath: boolean,
-	hasWS: boolean | undefined,
-	hasDynamicWS: boolean | undefined,
+	matchWS: WSMatcher | undefined,
 	app: AnyElysia
 ) {
 	const path = context.path
 	const method = request.method
 
-	// `map['WS']` is read before `method` is compared: without WS routes JSC
-	// compiles this never-taken branch to a bare exit, see `methodMap` below
-	if (hasWS) {
-		const wsMap = map['WS']
-
-		if (method === 'GET') {
-			// '/' by id, see `methodMap` below
-			const handler =
-				path.length === 1 && path === '/' ? wsMap?.['/'] : wsMap?.[path]
-			const found =
-				handler === undefined && hasDynamicWS
-					? router?.find('WS', path)
-					: undefined
-
-			if (handler !== undefined || found) {
-				const upgrade = request.headers.get('upgrade')
-				if (upgrade && upgrade.toLowerCase() === 'websocket') {
-					if (handler)
-						return dispatchResult(
-							handler(context),
-							context,
-							handleError,
-							afterResponse
-						)
-
-					context.params =
-						path.indexOf('%') === -1
-							? found!.params
-							: decodeParams(found!.params)
-
-					return dispatchResult(
-						(found!.store as CompiledHandler)(context),
-						context,
-						handleError,
-						afterResponse
-					)
-				}
-			}
-		}
+	if (matchWS) {
+		const ws = matchWS(context, request, path, method)
+		if (ws !== undefined) return ws
 	}
 
 	const methodMap = map[method]
@@ -254,37 +265,28 @@ function findRoute(
 		}
 	} else handler = methodMap?.[context.path] || map['*']?.[path]
 
+	let result: unknown
 	if (handler)
-		return dispatchResult(
+		result =
 			// a number is a lazy route's encoded index, see `~map`
 			typeof handler === 'number'
 				? app['~dispatch'](~handler, context)
-				: handler(context),
-			context,
-			handleError,
-			afterResponse
-		)
+				: handler(context)
+	else {
+		const found = router?.find(method, path) ?? router?.find('*', path)
+		if (!found) return onNotFound(context)
 
-	const found = router?.find(method, path) ?? router?.find('*', path)
-
-	if (found) {
 		context.params =
 			path.indexOf('%') === -1 ? found.params : decodeParams(found.params)
 
 		const store = found.store
-		const dynamic = typeof store === 'number' ? undefined : store
-
-		return dispatchResult(
-			dynamic
-				? dynamic(context)
-				: app['~dispatch'](store as number, context),
-			context,
-			handleError,
-			afterResponse
-		)
+		result =
+			typeof store === 'number'
+				? app['~dispatch'](store, context)
+				: store(context)
 	}
 
-	return onNotFound(context)
+	return dispatchResult(result, context, handleError, afterResponse)
 }
 
 export function createFetchHandler(
@@ -293,8 +295,6 @@ export function createFetchHandler(
 	const Context = createListenedContext(app)
 	const map = app['~map']! ?? nullObject()
 	const router = app['~router']!
-	const hasWS = !!app['~hasWS']
-	const hasDynamicWS = hasWS && !!app['~hasDynamicWS']
 	const strictPath = !!app['~config']?.strictPath
 
 	const hook = flattenChain(app['~hookChain'])
@@ -335,6 +335,8 @@ export function createFetchHandler(
 	const armedAbort = (context: Context) =>
 		abortSignal && (context as any)['~sig']?.aborted === true
 
+	const empty = () => emptyResponse.clone() as Response
+
 	const baseMapResponse = (app['~config']?.adapter ?? defaultAdapter).response
 		.map as (
 		response: unknown,
@@ -349,10 +351,9 @@ export function createFetchHandler(
 		request: Request | undefined,
 		sign: ((set: Context['set']) => unknown) | undefined
 	) {
-		if (!sign)
-			return baseMapResponse(response, set, request, true)
+		if (!sign) return baseMapResponse(response, set, request, true)
 
-			// a body can write while it is mapped, signed again in `handleSet`
+		// a body can write while it is mapped, signed again in `handleSet`
 		;(set as { '~sign'?: Function })['~sign'] = sign
 
 		let pending: any
@@ -360,12 +361,8 @@ export function createFetchHandler(
 			pending = sign(set)
 		} catch {}
 
-		return pending
-			? pending.then(
-					() => baseMapResponse(response, set, request, true),
-					() => baseMapResponse(response, set, request, true)
-				)
-			: baseMapResponse(response, set, request, true)
+		const map = () => baseMapResponse(response, set, request, true)
+		return pending ? pending.then(map, map) : map()
 	}
 
 	const plainMap = (
@@ -389,17 +386,15 @@ export function createFetchHandler(
 		const request = context.request
 		const aborted = () => abort && armedAbort(context)
 		const done = (value: unknown) =>
-			aborted()
-				? (emptyResponse.clone() as Response)
-				: finalMap(value, set, request, sign)
+			aborted() ? empty() : finalMap(value, set, request, sign)
 
 		const run = (i: number): unknown => {
 			for (; i < mapResponseHooks.length; i++) {
-				if (aborted()) return emptyResponse.clone()
+				if (aborted()) return empty()
 
 				const result = mapResponseHooks[i](context)
 
-				if (typeof (result as any)?.then === 'function') {
+				if (isThenable(result)) {
 					if (abort) (context as any)['~sig'] ??= request.signal
 
 					// eslint-disable-next-line sonarjs/function-inside-loop -- promise continuation for the hook at index i
@@ -519,28 +514,7 @@ export function createFetchHandler(
 
 			const end = traceAR?.(context, afterResponses)
 
-			if (afterResponses)
-				for (let i = 0; i < afterResponses.length; i++)
-					try {
-						await afterResponses[i](context as any)
-					} catch (e) {
-						console.error(e)
-					}
-
-			const deferred = (context as any)['~afterResponse'] as
-				| ((context: Context) => unknown)[]
-				| undefined
-
-			if (deferred) {
-				const total = deferred.length
-
-				for (let i = 0; i < total; i++)
-					try {
-						await deferred[i](context)
-					} catch (e) {
-						console.error(e)
-					}
-			}
+			await drainDeferred(context, false, afterResponses)
 
 			// derive values are released after the user's own callbacks
 			await drainDisposables(context)
@@ -557,6 +531,16 @@ export function createFetchHandler(
 
 	const routeAfterResponse = (context: Context, status?: number) =>
 		afterResponse(context, status, null)
+
+	const matchWS = app['~hasWS']
+		? createWSMatcher(
+				map,
+				router,
+				!!app['~hasDynamicWS'],
+				handleRouteError,
+				routeAfterResponse
+			)
+		: undefined
 
 	// what a matched route throws: before routing, `fail`
 	const failRoute: typeof fail = (context, error, sign) =>
@@ -642,7 +626,7 @@ export function createFetchHandler(
 				signFailed(set) ? fail(context, new InternalServerError()) : r
 			const mapped = mapResponse(response, set, context, rootSign)
 
-			return typeof (mapped as any)?.then === 'function'
+			return isThenable(mapped)
 				? Promise.resolve(mapped).then(checked)
 				: checked(mapped)
 		})
@@ -656,6 +640,20 @@ export function createFetchHandler(
 	const forwardEarly = earlyErrorClasses
 		? forwardErrorOf(earlyErrorClasses)
 		: forwardError
+
+	const route = (context: Context, request: Request) =>
+		findRoute(
+			context,
+			request,
+			map,
+			router,
+			onNotFound,
+			handleRouteError,
+			routeAfterResponse,
+			strictPath,
+			matchWS,
+			app
+		)
 
 	if (traceRequestPhase)
 		return traceProvider!.requestLane({
@@ -673,20 +671,7 @@ export function createFetchHandler(
 			afterResponse,
 			fail,
 			failRoute,
-			route: (context, request) =>
-				findRoute(
-					context,
-					request,
-					map,
-					router,
-					onNotFound,
-					handleRouteError,
-					routeAfterResponse,
-					strictPath,
-					hasWS,
-					hasDynamicWS,
-					app
-				)
+			route
 		})
 
 	if (requestHooks) {
@@ -698,7 +683,7 @@ export function createFetchHandler(
 				| PromiseLike<Response>
 
 			// an adapter may map to any thenable, not only a native Promise
-			if (typeof (response as any)?.then === 'function')
+			if (isThenable(response))
 				return Promise.resolve(response).then(
 					(response) => {
 						afterResponse(context)
@@ -723,30 +708,17 @@ export function createFetchHandler(
 
 					// a pending hook is awaited even when the request aborted, so
 					// its rejection reaches `fail` instead of going unhandled
-					if (typeof (result as any)?.then === 'function')
-						return resume(context, request, i, result as any)
+					if (isThenable(result))
+						return resume(context, request, i, result)
 
-					if (abortSignal && (context as any)['~sig']?.aborted)
-						return emptyResponse.clone() as Response
+					if (armedAbort(context)) return empty()
 
 					if (result !== undefined)
 						return respond(context, forwardEarly(result))
 				}
 
 				routed = true
-				return findRoute(
-					context,
-					request,
-					map,
-					router,
-					onNotFound,
-					handleRouteError,
-					routeAfterResponse,
-					strictPath,
-					hasWS,
-					hasDynamicWS,
-					app
-				)
+				return route(context, request)
 			} catch (error) {
 				return (routed ? failRoute : fail)(context, error as Error)
 			}
@@ -762,8 +734,7 @@ export function createFetchHandler(
 
 			return Promise.resolve(pending).then(
 				(result) => {
-					if (armedAbort(context))
-						return emptyResponse.clone() as Response
+					if (armedAbort(context)) return empty()
 
 					if (result === undefined)
 						return run(context, request, i + 1)
@@ -784,8 +755,7 @@ export function createFetchHandler(
 		): MaybePromise<Response> => {
 			const context = new Context(request)
 			materializeSetHeaders(context.set)
-			if (armEager(request, context))
-				return emptyResponse.clone() as Response
+			if (armEager(request, context)) return empty()
 
 			extractPath(request.url, context)
 			context.server = server ?? null
@@ -804,19 +774,7 @@ export function createFetchHandler(
 		context.server = server ?? null
 
 		try {
-			return findRoute(
-				context,
-				request,
-				map,
-				router,
-				onNotFound,
-				handleRouteError,
-				routeAfterResponse,
-				strictPath,
-				hasWS,
-				hasDynamicWS,
-				app
-			)
+			return route(context, request)
 		} catch (error) {
 			return failRoute(context, error as Error)
 		}

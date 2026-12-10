@@ -1,7 +1,17 @@
-import { EmptyObject } from '../utils'
+import { EmptyObject, nullObject } from '../utils'
 import { dangerousKeys } from '../constants'
 import { InvalidCookie } from './error'
 import type { CookieOptions } from './types'
+
+function trimSlice(str: string, start: number, end: number) {
+	let c: number
+	while (start < end && ((c = str.charCodeAt(start)) === 0x20 || c === 0x09))
+		start++
+	while (end > start && ((c = str.charCodeAt(end - 1)) === 0x20 || c === 0x09))
+		end--
+
+	return str.slice(start, end)
+}
 
 export function parse(str: string): Record<string, string | undefined> {
 	const obj = new EmptyObject()
@@ -23,34 +33,9 @@ export function parse(str: string): Record<string, string | undefined> {
 			continue
 		}
 
-		// trim key [i, eq)
-		let ks = i,
-			ke = eq,
-			c
-
-		while (ks < ke && ((c = str.charCodeAt(ks)) === 0x20 || c === 0x09))
-			ks++
-
-		while (ke > ks && ((c = str.charCodeAt(ke - 1)) === 0x20 || c === 0x09))
-			ke--
-
-		const key = str.slice(ks, ke)
-		if (obj[key] === undefined && !dangerousKeys.has(key)) {
-			// trim value [eq+1, semi)
-			let vs = eq + 1,
-				ve = semi
-
-			while (vs < ve && ((c = str.charCodeAt(vs)) === 0x20 || c === 0x09))
-				vs++
-
-			while (
-				ve > vs &&
-				((c = str.charCodeAt(ve - 1)) === 0x20 || c === 0x09)
-			)
-				ve--
-
-			obj[key] = str.slice(vs, ve)
-		}
+		const key = trimSlice(str, i, eq)
+		if (obj[key] === undefined && !dangerousKeys.has(key))
+			obj[key] = trimSlice(str, eq + 1, semi)
 
 		i = semi + 1
 	}
@@ -58,8 +43,17 @@ export function parse(str: string): Record<string, string | undefined> {
 	return obj
 }
 
-const PRIORITY = '; Priority='
-const SAMESITE = '; SameSite='
+const PRIORITIES: Record<string, string> = Object.assign(nullObject(), {
+	low: 'Low',
+	medium: 'Medium',
+	high: 'High'
+})
+
+const SAMESITES: Record<string, string> = Object.assign(nullObject(), {
+	strict: 'Strict',
+	lax: 'Lax',
+	none: 'None'
+})
 
 // Name is an RFC 6265 token (no separators/whitespace/CTL); attributes just
 // must not carry the `;` separator or control chars.
@@ -67,6 +61,16 @@ const SAMESITE = '; SameSite='
 const COOKIE_NAME_INVALID = /[\x00-\x1F\x7F()<>@,;:\\"/[\]?={} \t]/
 // eslint-disable-next-line no-control-regex
 const COOKIE_ATTR_INVALID = /[\x00-\x1F\x7F;]/
+
+function formatAttr(label: string, val: string | undefined) {
+	if (!val) return ''
+	if (COOKIE_ATTR_INVALID.test(val))
+		throw new InvalidCookie(
+			`Invalid cookie ${label} ${JSON.stringify(val)}.`
+		)
+
+	return `; ${label}=${val}`
+}
 
 export function serialize(
 	name: string,
@@ -93,47 +97,22 @@ export function serialize(
 		str += '; Max-Age=' + age
 	}
 
-	const domain = options.domain
-	if (domain) {
-		if (COOKIE_ATTR_INVALID.test(domain))
-			throw new InvalidCookie(
-				`Invalid cookie Domain ${JSON.stringify(domain)}.`
-			)
+	str += formatAttr('Domain', options.domain) + formatAttr('Path', options.path)
 
-		str += '; Domain=' + domain
-	}
-
-	const path = options.path
-	if (path) {
-		if (COOKIE_ATTR_INVALID.test(path))
-			throw new InvalidCookie(
-				`Invalid cookie Path ${JSON.stringify(path)}.`
-			)
-
-		str += '; Path=' + path
-	}
-
-	const expires = options.expires
-	if (expires) str += '; Expires=' + expires.toUTCString()
+	if (options.expires) str += '; Expires=' + options.expires.toUTCString()
 
 	if (options.httpOnly) str += '; HttpOnly'
 	if (options.secure) str += '; Secure'
 	if (options.partitioned) str += '; Partitioned'
 
-	const priority = options.priority
-	if (priority) {
-		if (priority === 'low') str += `${PRIORITY}Low`
-		else if (priority === 'medium') str += `${PRIORITY}Medium`
-		else if (priority === 'high') str += `${PRIORITY}High`
-	}
+	const priority = options.priority && PRIORITIES[options.priority]
+	if (priority) str += '; Priority=' + priority
 
-	const sameSite = options.sameSite
-	if (sameSite) {
-		if (sameSite === true || sameSite === 'strict')
-			str += `${SAMESITE}Strict`
-		else if (sameSite === 'lax') str += `${SAMESITE}Lax`
-		else if (sameSite === 'none') str += `${SAMESITE}None`
-	}
+	const sameSite =
+		options.sameSite === true
+			? 'Strict'
+			: options.sameSite && SAMESITES[options.sameSite]
+	if (sameSite) str += '; SameSite=' + sameSite
 
 	return str
 }

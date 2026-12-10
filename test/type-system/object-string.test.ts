@@ -1,7 +1,7 @@
 import Elysia, { t } from '../../src'
 import { describe, expect, it } from 'bun:test'
 import { Value } from 'typebox/value'
-import { TypeBoxValidator } from '../../src/type/bridge'
+import { TypeBoxValidator } from '../../src/type/validator'
 import { parseCount } from '../utils'
 
 describe('TypeSystem - ObjectString', () => {

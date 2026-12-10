@@ -4,13 +4,14 @@ import { noEnumerable } from '../constants'
 import { evictOldestHalf } from '../../utils'
 import { referenceCache, SHARED_REFERENCE_CACHE_LIMIT } from '../shared'
 
-const emptyString = Object.freeze(
+const makeString = (props?: Record<string, unknown>) =>
 	Object.defineProperty(
-		{ type: 'string', '~kind': 'String' },
+		{ ...props, type: 'string', '~kind': 'String' },
 		'~kind',
 		noEnumerable
 	) as any as TString
-)
+
+const emptyString = Object.freeze(makeString())
 const stringFormatCache = new Map<string, TString>()
 referenceCache(stringFormatCache)
 
@@ -34,21 +35,10 @@ export function StringType(options?: TStringOptions): TString {
 		if (stringFormatCache.size >= SHARED_REFERENCE_CACHE_LIMIT)
 			evictOldestHalf(stringFormatCache)
 
-		const schema = Object.freeze(
-			Object.defineProperty(
-				{
-					type: 'string',
-					format: options.format,
-					'~kind': 'String'
-				},
-				'~kind',
-				noEnumerable
-			) as any as TString
-		)
+		const schema = Object.freeze(makeString({ format: options.format }))
 		stringFormatCache.set(options.format, schema)
 		return schema
 	}
 
-	const schema = { ...options, type: 'string', '~kind': 'String' }
-	return Object.defineProperty(schema, '~kind', noEnumerable) as any
+	return makeString(options)
 }

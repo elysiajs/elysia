@@ -1,6 +1,7 @@
 import { build } from 'tsdown'
 
 const LAZY_SHIM = /^\.\/typebox-(?:value-ops|system-lite)$/
+const ESM_ONLY_SHIM = /^\.\/typebox-system-lite$/
 
 await build({
 	entry: ['src/**/*.ts'],
@@ -26,14 +27,17 @@ await build({
 	plugins: [
 		{
 			name: 'lazy-shim-extension',
-			renderChunk: (code: string) =>
-				code.replace(
+			renderChunk: (code: string, chunk: { fileName: string }) => {
+				const ext = chunk.fileName.endsWith('.mjs') ? '.mjs' : '.js'
+				return code.replace(
 					new RegExp(
 						`(["'])(${LAZY_SHIM.source.slice(1, -1)})\\1`,
 						'g'
 					),
-					'$1$2.mjs$1'
+					(_, quote: string, spec: string) =>
+						`${quote}${spec}${ESM_ONLY_SHIM.test(spec) ? '.mjs' : ext}${quote}`
 				)
+			}
 		},
 		{
 			// Bun skips its transpiler for a file that opens with `// @bun`, as

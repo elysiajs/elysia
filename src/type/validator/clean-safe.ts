@@ -11,57 +11,52 @@ export function schemaSome(
 	// also descend if/then/else and inherited `properties` keys
 	// (default-precompute walkers)
 	conditional = false
-) {
-	if (!schema || typeof schema !== 'object' || seen.has(schema)) return false
-	seen.add(schema)
+): boolean {
+	const walk = (n: any): boolean => {
+		if (!n || typeof n !== 'object' || seen.has(n)) return false
+		seen.add(n)
 
-	if (test(schema)) return true
-	if (prune && prune(schema)) return false
+		if (test(n)) return true
+		if (prune?.(n)) return false
 
-	const props = schema.properties
-	if (props)
-		for (const k in props)
-			if (
-				(conditional || Object.hasOwn(props, k)) &&
-				schemaSome(props[k], test, seen, prune, conditional)
-			)
-				return true
+		for (const map of [n.properties, n.patternProperties])
+			if (map)
+				for (const k in map)
+					if (
+						(conditional ||
+							map !== n.properties ||
+							Object.hasOwn(map, k)) &&
+						walk(map[k])
+					)
+						return true
 
-	const items = schema.items
-	if (Array.isArray(items)) {
-		for (const it of items)
-			if (schemaSome(it, test, seen, prune, conditional)) return true
-	} else if (items && schemaSome(items, test, seen, prune, conditional))
-		return true
+		const items = n.items
+		if (Array.isArray(items)) {
+			for (const it of items) if (walk(it)) return true
+		} else if (walk(items)) return true
 
-	for (const k of ['anyOf', 'allOf', 'oneOf'] as const) {
-		const arr = schema[k]
-		if (Array.isArray(arr))
-			for (const x of arr)
-				if (schemaSome(x, test, seen, prune, conditional)) return true
+		for (const k of ['anyOf', 'allOf', 'oneOf']) {
+			const arr = n[k]
+			if (Array.isArray(arr))
+				for (const x of arr) if (walk(x)) return true
+		}
+
+		if (
+			typeof n.additionalProperties === 'object' &&
+			walk(n.additionalProperties)
+		)
+			return true
+
+		if (walk(n.not)) return true
+
+		if (conditional)
+			for (const k of ['if', 'then', 'else'])
+				if (walk(n[k])) return true
+
+		return false
 	}
 
-	if (
-		schema.additionalProperties &&
-		typeof schema.additionalProperties === 'object' &&
-		schemaSome(schema.additionalProperties, test, seen, prune, conditional)
-	)
-		return true
-
-	if (schema.not && schemaSome(schema.not, test, seen, prune, conditional))
-		return true
-
-	if (conditional)
-		for (const k of ['if', 'then', 'else'] as const)
-			if (schema[k] && schemaSome(schema[k], test, seen, prune, true))
-				return true
-
-	const pp = schema.patternProperties
-	if (pp)
-		for (const k in pp)
-			if (schemaSome(pp[k], test, seen, prune, conditional)) return true
-
-	return false
+	return walk(schema)
 }
 
 export const schemaHasDangerousProperties = (schema: any) =>
@@ -75,85 +70,68 @@ export const schemaHasDangerousProperties = (schema: any) =>
 		return false
 	})
 
-function isCleanSafeNode(
-	node: any,
-	visiting: WeakSet<object>,
-	clean: WeakSet<object>
-) {
-	if (!node || typeof node !== 'object') return true
-	if (clean.has(node)) return true
-	if (visiting.has(node)) return false // cycle: bail (Ref/This/Cyclic territory)
-
-	visiting.add(node)
-
-	const safe = checkCleanSafeNode(node, visiting, clean)
-
-	visiting.delete(node)
-	if (safe) clean.add(node)
-
-	return safe
-}
-
-function checkCleanSafeNode(
-	node: any,
-	visiting: WeakSet<object>,
-	clean: WeakSet<object>
-): boolean {
-	// A codec/refine can rewrite the value → Clean is not redundant.
-	if (node['~codec'] || node['~refine'] || node['~elyTyp'] !== undefined)
-		return false
-
-	const kind = node['~kind']
+export function isFullyClosedObject(schema: any) {
 	if (
-		kind === 'Union' ||
-		kind === 'Intersect' ||
-		kind === 'Ref' ||
-		kind === 'This' ||
-		kind === 'Cyclic' ||
-		node.$ref !== undefined ||
-		Array.isArray(node.anyOf) ||
-		Array.isArray(node.allOf) ||
-		Array.isArray(node.oneOf) ||
-		node.not !== undefined ||
-		node.if !== undefined ||
-		node.patternProperties !== undefined
+		!schema ||
+		typeof schema !== 'object' ||
+		(schema['~kind'] !== 'Object' && schema.type !== 'object')
 	)
 		return false
 
-	const isObject = kind === 'Object' || node.type === 'object'
-	if (isObject) {
-		// Must be closed: an open object lets excess keys pass Check.
-		if (node.additionalProperties !== false) return false
+	const visiting = new WeakSet<object>()
+	const clean = new WeakSet<object>()
 
-		if (node.properties)
-			for (const k in node.properties)
-				if (
-					Object.hasOwn(node.properties, k) &&
-					!isCleanSafeNode(node.properties[k], visiting, clean)
-				)
-					return false
+	const walk = (node: any): boolean => {
+		if (!node || typeof node !== 'object' || clean.has(node)) return true
+		if (visiting.has(node)) return false // cycle: bail (Ref/This/Cyclic territory)
 
-		return true
+		visiting.add(node)
+		let safe = true
+		const kind = node['~kind']
+
+		// A codec/refine can rewrite the value → Clean is not redundant.
+		if (
+			node['~codec'] ||
+			node['~refine'] ||
+			node['~elyTyp'] !== undefined ||
+			kind === 'Union' ||
+			kind === 'Intersect' ||
+			kind === 'Ref' ||
+			kind === 'This' ||
+			kind === 'Cyclic' ||
+			node.$ref !== undefined ||
+			Array.isArray(node.anyOf) ||
+			Array.isArray(node.allOf) ||
+			Array.isArray(node.oneOf) ||
+			node.not !== undefined ||
+			node.if !== undefined ||
+			node.patternProperties !== undefined
+		)
+			safe = false
+		else if (kind === 'Object' || node.type === 'object') {
+			// Must be closed: an open object lets excess keys pass Check.
+			if (node.additionalProperties !== false) safe = false
+			else if (node.properties)
+				for (const k in node.properties)
+					if (
+						Object.hasOwn(node.properties, k) &&
+						!walk(node.properties[k])
+					) {
+						safe = false
+						break
+					}
+		} else if (kind === 'Array' || node.type === 'array') {
+			const items = node.items
+			safe = !Array.isArray(items) && items !== undefined && walk(items)
+		}
+
+		visiting.delete(node)
+		if (safe) clean.add(node)
+
+		return safe
 	}
 
-	if (kind === 'Array' || node.type === 'array') {
-		const items = node.items
-		if (Array.isArray(items) || items === undefined) return false
-
-		return isCleanSafeNode(items, visiting, clean)
-	}
-
-	// Any other leaf (String/Number/Boolean/Date/...)
-	return true
-}
-
-export function isFullyClosedObject(schema: any) {
-	if (!schema || typeof schema !== 'object') return false
-
-	const kind = schema['~kind']
-	if (kind !== 'Object' && schema.type !== 'object') return false
-
-	return isCleanSafeNode(schema, new WeakSet(), new WeakSet())
+	return walk(schema)
 }
 
 export const hasClosedObject = (schema: unknown) =>

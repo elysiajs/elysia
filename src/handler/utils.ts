@@ -1,6 +1,6 @@
-import { isDisposable, isSingleton } from '../utils'
+import { isDisposable, isSingleton, isThenable, list } from '../utils'
 import { isCloudflareWorker, isFastly } from '../universal/constants'
-import { HTTPError, problemTypeOf } from '../error'
+import { getHTTPErrorTypeBase, problemTypeOf } from '../error'
 import { PROBLEM_JSON } from '../constants'
 import { env } from '../universal'
 
@@ -22,7 +22,7 @@ let notFoundBody: string | undefined
 let notFoundResponse: Response | undefined
 
 export function getNotFoundBody() {
-	const base = HTTPError.typeBase
+	const base = getHTTPErrorTypeBase()
 
 	if (notFoundBody === undefined || base !== notFoundBase) {
 		notFoundBase = base
@@ -71,9 +71,9 @@ export function returnedErrorClasses(
 	if (!error) return
 
 	let into: Function[] | undefined
-	const list = Array.isArray(error) ? error : [error]
-	for (let i = 0; i < list.length; i++) {
-		const errorClass = (list[i] as any)?.['~errorClass']
+	const items = list(error)
+	for (let i = 0; i < items.length; i++) {
+		const errorClass = (items[i] as any)?.['~errorClass']
 		if (errorClass && !into?.includes(errorClass))
 			(into ??= []).push(errorClass)
 	}
@@ -174,6 +174,41 @@ export function registerDeriveDisposable(
 	const release = () => dispose.call(value)
 	release.value = value
 	stack.push(release)
+}
+
+async function runAfterHooks(
+	list: readonly ((context: any) => unknown)[],
+	length: number,
+	context: any
+) {
+	for (let i = 0; i < length; i++)
+		try {
+			const r = list[i](context)
+			if (isThenable(r)) await r
+		} catch (e) {
+			console.error(e)
+		}
+}
+
+export async function drainDeferred(
+	context: any,
+	warn?: number | boolean,
+	hooks?: readonly ((context: any) => unknown)[] | null
+) {
+	if (hooks) await runAfterHooks(hooks, hooks.length, context)
+
+	const queue = context['~afterResponse'] as
+		| ((context: any) => unknown)[]
+		| undefined
+	if (!queue) return
+
+	const total = queue.length
+	await runAfterHooks(queue, total, context)
+
+	if (warn && queue.length !== total)
+		console.warn(
+			'[elysia] defer() called from inside the afterResponse drain is ignored'
+		)
 }
 
 export async function drainDisposables(context: any) {

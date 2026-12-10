@@ -31,7 +31,7 @@ import { JITProbe } from '../jit-probe'
 import { defaultAdapter } from '../../adapter/constants'
 import { Reconstruct } from './reconstruct'
 
-import { isNotEmpty, type CompactBeforeHandlePrefix } from '../../utils'
+import { isNotEmpty, list, type CompactBeforeHandlePrefix } from '../../utils'
 import type { AnyLocalHook, AppHook, MaybeArray } from '../../types'
 
 export interface RouteDescriptor {
@@ -126,12 +126,7 @@ const noTracePhases: ReadonlySet<TraceEvent> = new Set<TraceEvent>()
 
 const lifecycleMayReturnPromise = (
 	handlers: MaybeArray<Function> | undefined
-) =>
-	handlers
-		? Array.isArray(handlers)
-			? handlers.some(mayReturnPromise)
-			: mayReturnPromise(handlers)
-		: false
+) => (handlers ? list(handlers).some(mayReturnPromise) : false)
 
 const compactPrefixInference = new WeakMap<
 	CompactBeforeHandlePrefix,
@@ -139,50 +134,21 @@ const compactPrefixInference = new WeakMap<
 >()
 const compactPrefixAsync = new WeakMap<CompactBeforeHandlePrefix, boolean>()
 
-const inferCompactPrefix = (
-	prefix: CompactBeforeHandlePrefix
-): Sucrose.Inference => {
-	const cached = compactPrefixInference.get(prefix)
-	if (cached) return cached
-
-	const pending: CompactBeforeHandlePrefix[] = []
-	let current: CompactBeforeHandlePrefix | undefined = prefix
-	let inference: Sucrose.Inference | undefined
-
-	while (current) {
-		inference = compactPrefixInference.get(current)
-		if (inference) break
-
-		pending.push(current)
-		current = current.previous
-	}
-
-	for (let i = pending.length - 1; i >= 0; i--) {
-		const item = pending[i]!
-		const added = sucrose(undefined, {
-			beforeHandle: item.added as any
-		})
-		inference = inference ? mergeInference(inference, added) : added
-		compactPrefixInference.set(item, inference)
-	}
-
-	return inference!
-}
-
-function compactPrefixForcesAsync(prefix: CompactBeforeHandlePrefix) {
-	const cached = compactPrefixAsync.get(prefix)
+function walkCompactPrefix<T>(
+	cache: WeakMap<CompactBeforeHandlePrefix, T>,
+	prefix: CompactBeforeHandlePrefix,
+	step: (prev: T | undefined, added: readonly Function[]) => T
+): T {
+	const cached = cache.get(prefix)
 	if (cached !== undefined) return cached
 
 	const pending: CompactBeforeHandlePrefix[] = []
 	let current: CompactBeforeHandlePrefix | undefined = prefix
-	let value = false
+	let value: T | undefined
 
 	while (current) {
-		const previous = compactPrefixAsync.get(current)
-		if (previous !== undefined) {
-			value = previous
-			break
-		}
+		value = cache.get(current)
+		if (value !== undefined) break
 
 		pending.push(current)
 		current = current.previous
@@ -190,15 +156,32 @@ function compactPrefixForcesAsync(prefix: CompactBeforeHandlePrefix) {
 
 	for (let i = pending.length - 1; i >= 0; i--) {
 		const item = pending[i]!
-		for (let j = 0; !value && j < item.added.length; j++) {
-			const fn = item.added[j]!
-			value = mayReturnPromise(fn)
-		}
-		compactPrefixAsync.set(item, value)
+		value = step(value, item.added)
+		cache.set(item, value)
 	}
 
-	return value
+	return value!
 }
+
+const inferCompactPrefix = (prefix: CompactBeforeHandlePrefix) =>
+	walkCompactPrefix(compactPrefixInference, prefix, (prev, added) => {
+		const next = sucrose(undefined, { beforeHandle: added as any })
+		return prev ? mergeInference(prev, next) : next
+	})
+
+const compactPrefixForcesAsync = (prefix: CompactBeforeHandlePrefix) =>
+	walkCompactPrefix(
+		compactPrefixAsync,
+		prefix,
+		(prev, added) => prev || added.some(mayReturnPromise)
+	)
+
+const pipelineHooks = [
+	'beforeHandle',
+	'transform',
+	'afterHandle',
+	'mapResponse'
+] as const
 
 const isAsyncValidator = (vali: Validator | undefined) =>
 	(vali?.isAsync ?? true) || vali?.mayReturnPromise === true
@@ -249,11 +232,17 @@ export function describeRoute(input: DescribeRouteInput): RouteCompileState {
 			(parseLength > 0 || inference.body) &&
 			parseFirst !== 'none')
 
+	const valiAsync = (v: Validator | undefined) => !!v && isAsyncValidator(v)
 	const bodyValiIsAsync = hasBody && isAsyncValidator(vali?.body)
-	const headersValiIsAsync = vali?.headers && isAsyncValidator(vali.headers)
-	const paramsValiIsAsync = vali?.params && isAsyncValidator(vali.params)
-	const queryValiIsAsync = vali?.query && isAsyncValidator(vali.query)
-	const cookieValiIsAsync = vali?.cookie && isAsyncValidator(vali.cookie)
+	const headersValiIsAsync = valiAsync(vali?.headers)
+	const paramsValiIsAsync = valiAsync(vali?.params)
+	const queryValiIsAsync = valiAsync(vali?.query)
+	const cookieValiIsAsync = valiAsync(vali?.cookie)
+	const anySlotAsync =
+		headersValiIsAsync ||
+		paramsValiIsAsync ||
+		queryValiIsAsync ||
+		cookieValiIsAsync
 
 	const needsCookie = !!vali?.cookie || !!inference.cookie
 	// a hook or handler can write `set.cookie` without reading `cookie`: a
@@ -343,13 +332,9 @@ export function describeRoute(input: DescribeRouteInput): RouteCompileState {
 
 	const lifecycleForcesAsync =
 		!!hook &&
-		((beforeHandlePrefix
-			? compactPrefixForcesAsync(beforeHandlePrefix)
-			: false) ||
-			lifecycleMayReturnPromise(hook.beforeHandle) ||
-			lifecycleMayReturnPromise(hook.transform) ||
-			lifecycleMayReturnPromise(hook.afterHandle) ||
-			lifecycleMayReturnPromise(hook.mapResponse))
+		((!!beforeHandlePrefix &&
+			compactPrefixForcesAsync(beforeHandlePrefix)) ||
+			pipelineHooks.some((k) => lifecycleMayReturnPromise(hook[k])))
 
 	const isAsync =
 		hasBody ||
@@ -363,10 +348,7 @@ export function describeRoute(input: DescribeRouteInput): RouteCompileState {
 		// chains the signer onto its response, a cookie-free one pays no Promise
 		(asyncCookieSign && needsCookie) ||
 		responseValiAsync ||
-		headersValiIsAsync ||
-		paramsValiIsAsync ||
-		queryValiIsAsync ||
-		cookieValiIsAsync
+		anySlotAsync
 
 	const callHandlerSyncOnAsync =
 		isAsync && isHandleFunction && !handlerIsAsync
@@ -381,18 +363,11 @@ export function describeRoute(input: DescribeRouteInput): RouteCompileState {
 		!responseValiAsync &&
 		!hasTrace &&
 		!beforeHandlePrefix?.length &&
-		!bodyValiIsAsync &&
-		!headersValiIsAsync &&
-		!paramsValiIsAsync &&
-		!queryValiIsAsync &&
-		!cookieValiIsAsync &&
+		!anySlotAsync &&
 		!(
 			hook &&
-			(isAsyncLifecycle(hook.afterHandle) ||
-				isAsyncLifecycle(hook.beforeHandle) ||
-				isAsyncLifecycle(hook.transform) ||
-				isAsyncLifecycle(hook.mapResponse) ||
-				isAsyncLifecycle(hook.error))
+			(isAsyncLifecycle(hook.error) ||
+				pipelineHooks.some((k) => isAsyncLifecycle(hook[k])))
 		)
 
 	const syncErrorHook = hasErrorHook && !isAsync && !hasTrace
@@ -421,7 +396,7 @@ export function describeRoute(input: DescribeRouteInput): RouteCompileState {
 		hasBeforeHandle ||
 		!!hook?.transform?.length ||
 		!!(hook as any)?.['~deriveEntries']?.length ||
-		adapter !== defaultAdapter
+		adapter.response !== defaultAdapter.response
 
 	const hasDefaultHeaders = isNotEmpty(frozenRootOf(root)['~ext']?.headers)
 	const hasDefaultHeaderSink =

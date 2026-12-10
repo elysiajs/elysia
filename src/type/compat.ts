@@ -7,10 +7,7 @@ import {
 } from './typebox-type'
 import {
 	Compile,
-	Create,
 	Decode,
-	HasCodec,
-	Clone,
 	Check,
 	Errors,
 	injectTypebox,
@@ -19,22 +16,18 @@ import {
 	type TypeboxNamespaces
 } from './typebox-value'
 
-import { applyCoercions } from './coerce'
+import { clearTypeboxCaches, createTypeBoxValidator } from './create-validator'
+import { compileMultiTypeBoxMember } from './multi'
+import { coercesForSlot } from './route-coerce'
+import { expectedForSchema } from './expected'
+import { gatherCookieConfig } from './cookie-config'
+import { collapseCoercionErrors, findSchemaError } from './validation-error'
+import { snapshotHookSchemas, snapshotSchema } from '../schema-snapshot'
 import {
-	TypeBoxValidator,
-	TypeBoxValidatorCache,
-	mayHaveFileType
-} from './validator'
-
-import { Intersect } from './elysia/intersect'
-import {
-	coerceFormData,
-	coerceQuery,
-	coerceRoot,
-	coerceStringToStructure,
-	coerceBody
-} from './coerce'
-import { hasTypes } from './utils'
+	getQueryParseChannels,
+	isMaybeEmptySchema,
+	schemaMediaKind
+} from './jit-schema'
 import { setExactMirror, type CreateMirror } from './validator/exact-mirror'
 
 let setup = false
@@ -74,22 +67,21 @@ export function setupTypebox(options?: {
 
 	useTypebox({
 		Compile,
-		Create,
 		Decode,
-		applyCoercions,
-		TypeBoxValidator: TypeBoxValidator as any,
-		TypeBoxValidatorCache: TypeBoxValidatorCache as any,
-		coerceFormData,
-		coerceQuery,
-		coerceRoot,
-		coerceStringToStructure,
-		coerceBody,
-		hasTypes,
-		mayHaveFileType,
-		HasCodec,
-		Intersect,
+		createTypeBoxValidator,
+		coercesForSlot,
+		compileMultiTypeBoxMember,
+		expectedForSchema,
+		gatherCookieConfig,
+		findSchemaError,
+		collapseCoercionErrors,
+		snapshotSchema,
+		snapshotHookSchemas,
+		getQueryParseChannels,
+		schemaMediaKind,
+		isMaybeEmptySchema,
+		clearTypeboxCaches,
 		Ref,
-		Clone,
 		Check,
 		Errors,
 		warmTypebox,

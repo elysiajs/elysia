@@ -76,74 +76,48 @@ export function DateType(property?: DateOptions): DateSchema {
 }
 
 function DateWithProperty(options: DateOptions) {
-	const min = options.minimumTimestamp
-	const max = options.maximumTimestamp
-	const xMin = options.exclusiveMinimumTimestamp
-	const xMax = options.exclusiveMaximumTimestamp
-	const step = options.multipleOfTimestamp
+	const checks: [bad: (t: number) => boolean, msg: string][] = []
+	const bound = (
+		v: unknown,
+		bad: (t: number, b: number) => boolean,
+		label: string
+	) => {
+		if (typeof v === 'number')
+			checks.push([
+				(t) => bad(t, v),
+				`date must be ${label} ${new Date(v).toISOString()}`
+			])
+	}
 
-	const minMessage =
-		typeof min === 'number'
-			? `date must be after or equal to ${new Date(min).toISOString()}`
-			: undefined
-
-	const maxMessage =
-		typeof max === 'number'
-			? `date must be before or equal to ${new Date(max).toISOString()}`
-			: undefined
-
-	const xMinMessage =
-		typeof xMin === 'number'
-			? `date must be after ${new Date(xMin).toISOString()}`
-			: undefined
-
-	const xMaxMessage =
-		typeof xMax === 'number'
-			? `date must be before ${new Date(xMax).toISOString()}`
-			: undefined
-
-	const stepMessage =
-		typeof step === 'number'
-			? `date timestamp must be a multiple of ${step}`
-			: undefined
+	bound(options.minimumTimestamp, (t, b) => t < b, 'after or equal to')
+	bound(options.maximumTimestamp, (t, b) => t > b, 'before or equal to')
+	bound(options.exclusiveMinimumTimestamp, (t, b) => t <= b, 'after')
+	bound(options.exclusiveMaximumTimestamp, (t, b) => t >= b, 'before')
+	if (typeof options.multipleOfTimestamp === 'number') {
+		const step = options.multipleOfTimestamp
+		checks.push([
+			(t) => t % step !== 0,
+			`date timestamp must be a multiple of ${step}`
+		])
+	}
 
 	let schema: any = StringifiedDate
 
-	if (minMessage || maxMessage || xMinMessage || xMaxMessage || stepMessage) {
+	if (checks.length) {
 		let failed = 'must be Date'
 
 		schema = Refine(
 			schema,
 			(value: Date | string | number) => {
-				const t =
-					value instanceof Date
-						? value.getTime()
-						: toDate(value).getTime()
+				const t = (
+					value instanceof Date ? value : toDate(value)
+				).getTime()
 
-				if (minMessage && t < (min as number)) {
-					failed = minMessage
-					return false
-				}
-
-				if (maxMessage && t > (max as number)) {
-					failed = maxMessage
-					return false
-				}
-
-				if (xMinMessage && t <= (xMin as number)) {
-					failed = xMinMessage
-					return false
-				}
-
-				if (xMaxMessage && t >= (xMax as number)) {
-					failed = xMaxMessage
-					return false
-				}
-
-				if (stepMessage && t % (step as number) !== 0) {
-					failed = stepMessage
-					return false
-				}
+				for (const [bad, msg] of checks)
+					if (bad(t)) {
+						failed = msg
+						return false
+					}
 
 				return true
 			},

@@ -1,49 +1,21 @@
-import { Create } from './type/bridge'
+import {
+	collapseCoercionErrors,
+	expectedForSchema,
+	findSchemaError
+} from './type/bridge'
+import { getReconstruct } from './compile/aot'
 
 import type { MaybePromise } from './types'
 import { isProduction } from './universal/is-production'
 import { StatusMap, StatusMapBack, PROBLEM_JSON } from './constants'
-import { primitiveElysiaTypes } from './type/constants'
 import { skipClone } from './adapter/skip-clone'
+import { isObject, textEncoder } from './utils'
+
+const { isArray } = Array
+const problemHeaders = { 'content-type': PROBLEM_JSON }
 
 export { isProduction } from './universal/is-production'
 export { PROBLEM_JSON } from './constants'
-
-const expectedCache = new WeakMap<object, unknown>()
-
-function freezeExpected(value: unknown) {
-	if (!value || typeof value !== 'object') return typeof value !== 'function'
-	if (!Array.isArray(value) && (value as any).constructor !== Object) return
-
-	for (const key in value as any)
-		if (!freezeExpected((value as any)[key])) return
-
-	return Object.freeze(value)
-}
-
-function isCacheableExpected(value: unknown, visited = new Set<object>()) {
-	if (value === null || value === undefined) return true
-
-	const t = typeof value
-	if (t === 'string' || t === 'number' || t === 'boolean' || t === 'bigint')
-		return true
-
-	if (t !== 'object') return false
-	const obj = value as object
-
-	if (visited.has(obj)) return true
-
-	const proto = Object.getPrototypeOf(obj)
-	if (proto !== Object.prototype && proto !== null && !Array.isArray(obj))
-		return false
-
-	visited.add(obj)
-
-	for (const key in obj)
-		if (!isCacheableExpected((obj as any)[key], visited)) return false
-
-	return true
-}
 
 export class ElysiaError<
 	Status extends number = number,
@@ -61,9 +33,14 @@ export class ElysiaError<
 	/**
 	 * RFC 9457 problem type served in the `type` member. Mirrors `code`, or
 	 * resolves to `<typeBase>/<code>` once {@link HTTPError.typeBase} is set.
-	 * Defined on the prototype below
 	 */
-	declare type?: string
+	get type(): string | undefined {
+		return problemTypeOf(this.code)
+	}
+
+	set type(value: string | undefined) {
+		defineData(this, 'type', value)
+	}
 
 	constructor(message: string, cause?: Error) {
 		super(message)
@@ -76,6 +53,15 @@ export class ElysiaError<
 	}
 }
 
+const httpErrors = new WeakSet<object>()
+
+export const isHTTPError = (error: unknown): error is HTTPError =>
+	typeof error === 'object' && error !== null && httpErrors.has(error)
+
+let httpErrorTypeBase: string | undefined
+
+export const getHTTPErrorTypeBase = () => httpErrorTypeBase
+
 /**
  * `type` an error slug resolves to: the slug verbatim, or `<typeBase>/<slug>`
  * once {@link HTTPError.typeBase} is set. Shared by `ElysiaError` and every
@@ -84,7 +70,7 @@ export class ElysiaError<
 export function problemTypeOf(code: string | undefined) {
 	if (code === undefined) return
 
-	const base = HTTPError.typeBase
+	const base = httpErrorTypeBase
 	if (!base) return code
 
 	return (base.endsWith('/') ? base : base + '/') + code
@@ -110,7 +96,7 @@ export function elysiaErrorProblem(error: ElysiaError): Problem {
 	}
 }
 
-function defineData(
+export function defineData(
 	target: object,
 	key: PropertyKey,
 	value: unknown,
@@ -136,8 +122,6 @@ function defineProblemType(prototype: object) {
 		configurable: true
 	})
 }
-
-defineProblemType(ElysiaError.prototype)
 
 /**
  * Wrap a string into a TypeBox `error` callback that overrides the default
@@ -243,51 +227,12 @@ const segmentString = (part: unknown) =>
 		? (part as { key: unknown }).key + ''
 		: part + ''
 
-const propertyAccessor = (path: unknown) => {
-	if (Array.isArray(path))
-		return path.length ? '/' + path.map(segmentString).join('/') : 'root'
-
-	if (typeof path === 'string') return path || 'root'
-
-	return 'root'
-}
-
-function walkComposition(
-	schema: any,
-	parts: string[],
-	seen: WeakSet<object> = new WeakSet()
-): unknown {
-	if (parts.length === 0) return schema
-	if (!schema || typeof schema !== 'object' || seen.has(schema)) return
-
-	seen.add(schema)
-
-	try {
-		const branches: any[] | undefined =
-			schema.anyOf ?? schema.oneOf ?? schema.allOf
-
-		if (Array.isArray(branches)) {
-			for (let i = 0; i < branches.length; i++) {
-				const result = walkComposition(branches[i], parts, seen)
-				if (result !== undefined) return result
-			}
-		}
-
-		const [head, ...rest] = parts
-		if (schema.properties?.[head])
-			return walkComposition(schema.properties[head], rest, seen)
-
-		if (
-			schema.additionalProperties &&
-			typeof schema.additionalProperties === 'object'
-		)
-			return walkComposition(schema.additionalProperties, rest, seen)
-
-		if (schema.items) return walkComposition(schema.items, rest, seen)
-	} finally {
-		seen.delete(schema)
-	}
-}
+const propertyAccessor = (path: unknown) =>
+	isArray(path)
+		? path.length
+			? '/' + path.map(segmentString).join('/')
+			: 'root'
+		: (typeof path === 'string' && path) || 'root'
 
 // RFC 6901: TypeBox >= 1.3.35 escapes keys in `instancePath` ('~' as '~0',
 // '/' as '~1'). Older versions pass keys raw, so there a key holding '/' or
@@ -295,72 +240,26 @@ function walkComposition(
 const decodePointer = (pointer: string) =>
 	pointer.replace(/~1/g, '/').replace(/~0/g, '~')
 
-const walkSubSchema = (schema: any, instancePath: string | undefined) =>
-	!schema || !instancePath
-		? schema
-		: walkComposition(
-				schema,
-				instancePath.split('/').filter(Boolean).map(decodePointer)
-			)
-
 const FOUND_ECHO_LIMIT = 8192
 const FOUND_ECHO_OMITTED = `[value exceeds ${FOUND_ECHO_LIMIT} byte echo limit]`
 export const MAX_ERRORS = 64
 
-function jsonStringLengthWithin(value: string, budget: number) {
-	budget -= 2
-
-	for (let i = 0; i < value.length && budget >= 0; i++) {
-		const code = value.charCodeAt(i)
-
-		if (code === 34 || code === 92) budget -= 2
-		else if (code < 32)
-			budget -=
-				code === 8 ||
-				code === 9 ||
-				code === 10 ||
-				code === 12 ||
-				code === 13
-					? 2
-					: 6
-		else if (code < 128) budget--
-		else if (code < 2048) budget -= 2
-		else if (code >= 0xd800 && code <= 0xdbff) {
-			const low = value.charCodeAt(i + 1)
-			if (low >= 0xdc00 && low <= 0xdfff) {
-				budget -= 4
-				i++
-			} else budget -= 6
-		} else if (code >= 0xdc00 && code <= 0xdfff) budget -= 6
-		else budget -= 3
-	}
-
-	return budget
-}
+const jsonStringLengthWithin = (value: string, budget: number) =>
+	value.length + 2 > budget
+		? -1
+		: budget - textEncoder.encode(JSON.stringify(value)).length
 
 const jsonLengthWithin = (value: unknown, budget: number): number => {
 	if (budget < 0) return -1
 
-	switch (typeof value) {
-		case 'object':
-			break
+	const t = typeof value
+	if (t === 'string') return jsonStringLengthWithin(value as string, budget)
+	if (t === 'number')
+		return budget - (Number.isFinite(value) ? String(value).length : 4)
+	if (t === 'boolean') return budget - (value ? 4 : 5)
+	if (t !== 'object' || value === null) return budget - 4
 
-		case 'string':
-			return jsonStringLengthWithin(value, budget)
-
-		case 'number':
-			return budget - (Number.isFinite(value) ? String(value).length : 4)
-
-		case 'boolean':
-			return budget - (value ? 4 : 5)
-
-		default:
-			return budget - 4
-	}
-
-	if (value === null) return budget - 4
-
-	if (Array.isArray(value)) {
+	if (isArray(value)) {
 		budget -= 2
 		for (let i = 0; i < value.length; i++) {
 			budget = jsonLengthWithin(value[i], budget - (i ? 1 : 0))
@@ -390,19 +289,18 @@ const jsonLengthWithin = (value: unknown, budget: number): number => {
 // empty parts resolve to `value` itself (root-level errors); an unrecognized
 // path shape resolves to undefined
 export function subValueAt(value: unknown, path: unknown) {
-	let parts: any[] | undefined
-
-	if (typeof path === 'string')
-		parts = path.split('/').filter(Boolean).map(decodePointer)
-	else if (Array.isArray(path)) parts = path
-
+	const parts =
+		typeof path === 'string'
+			? path.split('/').filter(Boolean).map(decodePointer)
+			: isArray(path)
+				? path
+				: undefined
 	if (!parts) return
 
 	let current: any = value
-	for (let i = 0; i < parts.length; i++) {
+	for (const part of parts) {
 		if (current === null || typeof current !== 'object') return
 
-		const part = parts[i]
 		current =
 			current[typeof part === 'object' && part !== null ? part.key : part]
 	}
@@ -416,64 +314,45 @@ function scopeIssues(errors: any[]) {
 	let budget = FOUND_ECHO_LIMIT
 	let out: any[] | undefined
 
+	const fit = (value: unknown) => {
+		const rest = jsonLengthWithin(value, budget)
+		return rest >= 0 ? ((budget = rest), true) : false
+	}
+
 	for (let i = 0; i < errors.length; i++) {
 		const issue = errors[i]
-
-		if (!issue || typeof issue !== 'object') {
-			out?.push(issue)
-			continue
-		}
-
 		let scoped: any
 
-		for (const key in issue) {
-			if (issueLocator.has(key)) continue
+		if (issue && typeof issue === 'object')
+			for (const key in issue) {
+				const member = issue[key]
+				if (issueLocator.has(key) || fit(member)) continue
 
-			const member = issue[key]
-			const remaining = jsonLengthWithin(member, budget)
+				scoped ??= { ...issue }
 
-			if (remaining >= 0) {
-				budget = remaining
-				continue
+				if (isObject(member)) {
+					const narrowed: Record<string, unknown> = {}
+					for (const name in member)
+						narrowed[name] = fit(member[name])
+							? member[name]
+							: FOUND_ECHO_OMITTED
+					scoped[key] = narrowed
+				} else scoped[key] = FOUND_ECHO_OMITTED
 			}
 
-			scoped ??= { ...issue }
-
-			if (
-				member === null ||
-				typeof member !== 'object' ||
-				Array.isArray(member)
-			) {
-				scoped[key] = FOUND_ECHO_OMITTED
-				continue
-			}
-
-			const narrowed: Record<string, unknown> = {}
-
-			for (const name in member) {
-				const value = member[name]
-				const rest = jsonLengthWithin(value, budget)
-
-				if (rest >= 0) {
-					narrowed[name] = value
-					budget = rest
-				} else narrowed[name] = FOUND_ECHO_OMITTED
-			}
-
-			scoped[key] = narrowed
-		}
-
-		if (!scoped) {
-			out?.push(issue)
-			continue
-		}
-
-		out ??= errors.slice(0, i)
-		out.push(scoped)
+		if (scoped) (out ??= errors.slice(0, i)).push(scoped)
+		else out?.push(issue)
 	}
 
 	return out ?? errors
 }
+
+export const validationProblemBase = {
+	type: 'validation',
+	code: 'validation',
+	title: 'Validation Error',
+	status: 422
+} as const
 
 // one accessor pair for every instance: fresh closures per error drop V8
 // objects to dictionary mode
@@ -504,7 +383,7 @@ export class ValidationError extends ElysiaError {
 	#state?: { errors: any[]; custom: unknown; message: string }
 
 	constructor(
-		public type: string | undefined,
+		type: string | undefined,
 		public value: unknown,
 		errors: any[] | (() => any[]),
 		schema?: unknown,
@@ -514,6 +393,7 @@ export class ValidationError extends ElysiaError {
 	) {
 		super(undefined as any)
 
+		this.type = type
 		if (type === 'response') this.status = 500
 
 		this.schema = schema
@@ -532,78 +412,47 @@ export class ValidationError extends ElysiaError {
 		if (this.#state) return this.#state
 
 		const { type, value } = this
-		const production = isProduction()
-		const allowUnsafe = this.allowUnsafeValidationDetails
+		const prod = this.#productionDetail
 		const findCustomError = this.#findCustomError
 
 		let resolved: any[]
-		let custom: unknown
+		let err: unknown
 
-		if (production && !allowUnsafe && findCustomError) {
+		if (prod && findCustomError) {
 			const hit = findCustomError(value)
 			resolved = hit ? [{ instancePath: hit.instancePath }] : []
-
-			if (hit && hit.error !== undefined)
-				custom =
-					typeof hit.error === 'function'
-						? hit.error({
-								type: 'validation',
-								on: type,
-								found: undefined
-							})
-						: hit.error
+			err = hit?.error
 		} else {
 			resolved = this.#thunk() ?? []
 			if (resolved.length > MAX_ERRORS)
 				resolved = resolved.slice(0, MAX_ERRORS)
 			resolved = scopeIssues(resolved)
-
-			let sub: any = walkSubSchema(this.schema, resolved[0]?.instancePath)
-
-			// TypeBox reports a missing required key at its object: use the
-			// first missing key that has its own error (only on a plain
-			// object, a union's branch keys stay with the union). Not always
-			// an array: `scopeIssues` swaps an oversized list for a string
-			const missing =
-				resolved[0]?.keyword === 'required' && sub?.properties
-					? resolved[0].params?.requiredProperties
-					: undefined
-
-			if (Array.isArray(missing))
-				for (const key of missing)
-					if (sub.properties[key]?.error !== undefined) {
-						sub = sub.properties[key]
-						break
-					}
-
-			if (sub?.error !== undefined)
-				custom =
-					typeof sub.error === 'function'
-						? sub.error(
-								production && !allowUnsafe
-									? {
-											type: 'validation',
-											on: type,
-											found: undefined
-										}
-									: {
-											type: 'validation',
-											on: type,
-											value,
-											errors: resolved
-										}
-							)
-						: sub.error
+			err = (findSchemaError ?? getReconstruct()?.findSchemaError)?.(
+				this.schema,
+				resolved[0]
+			)
 		}
+
+		const custom =
+			typeof err === 'function'
+				? err(
+						prod
+							? { type: 'validation', on: type, found: undefined }
+							: {
+									type: 'validation',
+									on: type,
+									value,
+									errors: resolved
+								}
+					)
+				: err
 
 		const message =
 			custom !== undefined
 				? typeof custom === 'string'
 					? custom
 					: JSON.stringify(custom)
-				: resolved[0]?.message
-					? resolved[0].message
-					: `Validation error on ${type ?? 'unknown'}`
+				: resolved[0]?.message || `Validation error on ${type ?? 'unknown'}`
 
 		return (this.#state = { errors: resolved, custom, message })
 	}
@@ -639,11 +488,9 @@ export class ValidationError extends ElysiaError {
 		// need arrow function to preserve `this`
 		return this.#collapseCoercionErrors(this.errors.filter(Boolean)).map(
 			(e) => {
-				if (!e) return e
-
 				const raw = e.path ?? e.instancePath
 				const path =
-					Array.isArray(raw) && raw.length
+					isArray(raw) && raw.length
 						? raw.map(segmentString).join('.')
 						: typeof raw === 'string' && raw
 							? decodePointer(
@@ -666,57 +513,10 @@ export class ValidationError extends ElysiaError {
 	}
 
 	#collapseCoercionErrors(errors: any[]) {
-		if (!this.schema || !errors.length) return errors
+		const collapse =
+			collapseCoercionErrors ?? getReconstruct()?.collapseCoercionErrors
 
-		let coercionPaths: Map<string, boolean> | undefined
-		let seen: Set<string> | undefined
-		let out: any[] | undefined
-
-		for (let i = 0; i < errors.length; i++) {
-			const e = errors[i]
-			const path = e?.instancePath
-
-			if (
-				typeof path !== 'string' ||
-				typeof e?.schemaPath !== 'string' ||
-				(e.keyword !== 'anyOf' && !e.schemaPath.includes('/anyOf'))
-			) {
-				out?.push(e)
-				continue
-			}
-
-			coercionPaths ??= new Map()
-			let isCoercion = coercionPaths.get(path)
-			if (isCoercion === undefined) {
-				const sub: any = walkSubSchema(this.schema, path)
-				isCoercion =
-					!!sub?.['~elyTyp'] &&
-					primitiveElysiaTypes.has(sub['~elyTyp'])
-				coercionPaths.set(path, isCoercion)
-			}
-
-			if (!isCoercion) {
-				out?.push(e)
-				continue
-			}
-
-			out ??= errors.slice(0, i)
-			seen ??= new Set()
-
-			if (seen.has(path)) continue
-			seen.add(path)
-
-			const internal = e.keyword === '~refine' || e.keyword === 'anyOf'
-			out.push({
-				...e,
-				keyword: internal ? 'type' : e.keyword,
-				schemaPath: e.schemaPath.replace(/\/anyOf(\/\d+)?$/, ''),
-				params: internal ? {} : e.params,
-				message: internal ? (e.params?.message ?? e.message) : e.message
-			})
-		}
-
-		return out ?? errors
+		return collapse ? collapse(this.schema, errors) : errors
 	}
 
 	get #productionDetail() {
@@ -724,21 +524,16 @@ export class ValidationError extends ElysiaError {
 	}
 
 	detail(message: unknown) {
-		if (!this.#productionDetail)
-			return {
-				type: 'validation',
-				on: this.type,
-				message,
-				errors: this.all
-			}
+		const prod = this.#productionDetail
 
 		return {
 			type:
-				this.type === 'response'
+				prod && this.type === 'response'
 					? 'internal-server-error'
 					: 'validation',
 			on: this.type,
-			message
+			message,
+			...(prod ? {} : { errors: this.all })
 		}
 	}
 
@@ -752,118 +547,58 @@ export class ValidationError extends ElysiaError {
 			const first = (this.errors ?? []).find(Boolean)
 
 			return {
-				type: 'validation',
-				code: 'validation',
-				title: 'Validation Error',
-				status: 422,
+				...validationProblemBase,
 				on: this.type,
-				property: first
-					? propertyAccessor(
-							first.instancePath ??
-								(Array.isArray(first.path)
-									? first.path
-									: undefined)
-						)
-					: 'root'
+				property: propertyAccessor(
+					first?.instancePath ??
+						(isArray(first?.path) ? first.path : undefined)
+				)
 			}
 		}
 
 		const errors = this.#collapseCoercionErrors(
 			(this.errors ?? []).filter(Boolean)
 		)
-
 		const first = errors[0] as any
-
-		const property = first
-			? propertyAccessor(first.instancePath ?? first.path)
-			: 'root'
-
-		const detail = first?.message ?? this.message
-
-		let expected: unknown
-		const schemaForExpected = first?.schema ?? this.schema
-
-		if (schemaForExpected)
-			if (expectedCache.has(schemaForExpected as object))
-				expected = expectedCache.get(schemaForExpected as object)
-			else {
-				try {
-					const created = Create(schemaForExpected as any)
-
-					if (isCacheableExpected(created))
-						try {
-							const snapshot = structuredClone(created)
-							expected = snapshot
-							if (freezeExpected(snapshot)) {
-								expectedCache.set(
-									schemaForExpected as object,
-									snapshot
-								)
-							}
-						} catch {
-							expected = created
-						}
-					else
-						// just recreate exotic value (class instance, Date, etc.)
-						expected = created
-				} catch {}
-			}
-
+		const path = first?.instancePath ?? first?.path
+		const schema = first?.schema ?? this.schema
 		const value = this.value
-		let found: unknown
-		if (jsonLengthWithin(value, FOUND_ECHO_LIMIT) >= 0) found = value
+		const fits = (v: unknown) => jsonLengthWithin(v, FOUND_ECHO_LIMIT) >= 0
+		let found: unknown = FOUND_ECHO_OMITTED
+		if (fits(value)) found = value
 		else {
-			const sub = subValueAt(value, first?.instancePath ?? first?.path)
-			if (
-				sub !== undefined &&
-				jsonLengthWithin(sub, FOUND_ECHO_LIMIT) >= 0
-			)
-				found = sub
-			else found = FOUND_ECHO_OMITTED
+			const sub = subValueAt(value, path)
+			if (sub !== undefined && fits(sub)) found = sub
 		}
 
 		return {
-			...(server
-				? internalServerErrorProblem()
-				: {
-						type: 'validation',
-						code: 'validation',
-						title: 'Validation Error',
-						status: 422 as const
-					}),
-			detail,
+			...(server ? internalServerErrorProblem() : validationProblemBase),
+			detail: first?.message ?? this.message,
 			on: this.type,
-			property,
+			property: propertyAccessor(path),
 			found,
-			expected,
+			expected: schema ? expectedForSchema(schema) : undefined,
 			errors
 		}
 	}
 
 	toResponse(headers?: Record<string, any>) {
-		if (this.type === 'response' && this.#productionDetail)
-			return problemResponse(this.payload, headers)
-
-		// validateDetail
-		if (this.customError !== undefined) {
-			const isString = typeof this.customError === 'string'
-			const response = new Response(
-				isString
-					? (this.customError as string)
-					: JSON.stringify(this.customError),
-				{
-					status:
-						this.type === 'response' ? 500 : (this.status ?? 422),
-					headers: {
+		if (!(this.type === 'response' && this.#productionDetail)) {
+			const custom = this.customError
+			// validateDetail
+			if (custom !== undefined) {
+				const isString = typeof custom === 'string'
+				return ownResponse(
+					isString ? custom : JSON.stringify(custom),
+					this.type === 'response' ? 500 : (this.status ?? 422),
+					{
 						...headers,
 						'content-type': isString
 							? 'text/plain'
 							: 'application/json'
 					}
-				}
-			)
-			skipClone.add(response)
-			return response
+				)
+			}
 		}
 
 		return problemResponse(this.payload, headers)
@@ -1020,6 +755,16 @@ export function problemBody(
 	return body
 }
 
+function ownResponse(
+	body: string | null,
+	status: number,
+	headers: Record<string, any>
+) {
+	const response = new Response(body, { status, headers })
+	skipClone.add(response)
+	return response
+}
+
 export function problemResponse(p: Problem, headers?: Record<string, any>) {
 	const body = problemBody(p)
 
@@ -1036,14 +781,10 @@ export function problemResponse(p: Problem, headers?: Record<string, any>) {
 			)
 		}
 
-	const response = new Response(json, {
-		status: body.status,
-		headers: { ...headers, 'content-type': PROBLEM_JSON }
+	return ownResponse(json, body.status, {
+		...headers,
+		...problemHeaders
 	})
-
-	skipClone.add(response)
-
-	return response
 }
 
 // Read typeBase on every call because it can change.
@@ -1065,16 +806,13 @@ export function internalServerErrorBody(error: any) {
 		// response, request config and Authorization header. Serve only what
 		// names it; `Error.isError` covers an Error from another realm
 		const cause = error?.cause
+		const ct = typeof cause
 		if (cause instanceof Error || Error.isError?.(cause))
 			body.cause = {
 				name: String((cause as Error).name),
 				message: String((cause as Error).message)
 			}
-		else if (
-			typeof cause === 'string' ||
-			typeof cause === 'number' ||
-			typeof cause === 'boolean'
-		)
+		else if (ct === 'string' || ct === 'number' || ct === 'boolean')
 			body.cause = cause
 	}
 
@@ -1082,31 +820,23 @@ export function internalServerErrorBody(error: any) {
 }
 
 export function internalServerErrorBodyString(error: any): string {
+	let body: Record<string, unknown> | undefined
 	try {
-		return JSON.stringify(internalServerErrorBody(error))
+		return JSON.stringify((body = internalServerErrorBody(error)))
 	} catch {
 		// A circular `error.cause` (DB client, Request, stream, looping chain)
 		try {
-			const safe = internalServerErrorBody(error)
-			delete safe.cause
-			return JSON.stringify(safe)
-		} catch {
-			return JSON.stringify(internalServerErrorProblem())
-		}
+			if (body) {
+				delete body.cause
+				return JSON.stringify(body)
+			}
+		} catch {}
+		return JSON.stringify(internalServerErrorProblem())
 	}
 }
 
 export function internalServerErrorResponse(error: any) {
-	const body = internalServerErrorBodyString(error)
-
-	const response = new Response(body, {
-		status: 500,
-		headers: { 'content-type': PROBLEM_JSON }
-	})
-
-	skipClone.add(response)
-
-	return response
+	return ownResponse(internalServerErrorBodyString(error), 500, problemHeaders)
 }
 
 /**
@@ -1153,9 +883,11 @@ export function problem(
 			? statusOrDetail
 			: { ...detail, status: statusOrDetail }
 
-	return new ElysiaStatus((body.status ?? 500) as any, problemBody(body), {
-		'content-type': PROBLEM_JSON
-	})
+	return new ElysiaStatus(
+		(body.status ?? 500) as any,
+		problemBody(body),
+		{ 'content-type': PROBLEM_JSON }
+	)
 }
 
 type CheckExcessProps<T, U> = 0 extends 1 & T
@@ -1271,6 +1003,10 @@ export type TaggedHTTPError<Type extends string, Annotation = {}> = {
 export abstract class HTTPError<
 	const in out T extends string = string
 > extends Error {
+	constructor(message?: string, options?: ErrorOptions) {
+		super(message, options)
+		httpErrors.add(this)
+	}
 	/**
 	 * RFC 9457 problem type served in the `type` member, a URI or a slug.
 	 * Doubles as the tag that discriminates one error class from another
@@ -1305,8 +1041,13 @@ export abstract class HTTPError<
 	 * //     code: 'OUT_OF_CREDIT', … }
 	 * ```
 	 */
-	// eslint-disable-next-line sonarjs/public-static-readonly -- the knob is set by the app at boot
-	static typeBase?: string
+	static get typeBase(): string | undefined {
+		return httpErrorTypeBase
+	}
+
+	static set typeBase(value: string | undefined) {
+		httpErrorTypeBase = value
+	}
 
 	/**
 	 * HTTP status served when the error reaches the error pipeline,

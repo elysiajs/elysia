@@ -2,7 +2,7 @@
 import { readFileSync } from 'node:fs'
 
 import { type CapturedValidator } from '../../../src/compile/aot'
-import { hasTypes, isBridgeLive } from '../../../src/type/bridge'
+import { coercesForSlot, isBridgeLive } from '../../../src/type/bridge'
 import { claimManifest, materialise } from '../../aot/_manifest'
 
 const out = (tag: string, data: unknown) =>
@@ -11,7 +11,7 @@ const out = (tag: string, data: unknown) =>
 // The bridge must remain unwired for this process to isolate the
 // `!isBridgeLive()` branch in `Reconstruct.validator`.
 try {
-	hasTypes([], { '~kind': 'Object' } as any)
+	coercesForSlot('body', { '~kind': 'Object' } as any)
 	out('BRIDGE', 'wired')
 	process.exit(2)
 } catch {

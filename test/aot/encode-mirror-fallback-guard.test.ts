@@ -1,4 +1,12 @@
-import { afterEach, describe, expect, it, spyOn } from 'bun:test'
+import {
+	afterAll,
+	afterEach,
+	beforeAll,
+	describe,
+	expect,
+	it,
+	spyOn
+} from 'bun:test'
 import * as TBValue from 'typebox/value'
 import * as TBSchema from 'typebox/schema'
 import * as TBCompile from 'typebox/compile'
@@ -8,6 +16,7 @@ import { Validator } from '../../src/validator'
 import { TypeBoxValidator } from '../../src/type/validator'
 import { Compiled } from '../../src/compile/aot'
 import { injectTypebox } from '../../src/type/typebox-value'
+import * as defaultOps from '../../src/type/typebox-value-ops'
 
 const encodeSpy = spyOn(TBValue, 'Encode')
 
@@ -15,7 +24,18 @@ const encodeSpy = spyOn(TBValue, 'Encode')
 // patching the namespace afterwards is invisible to the runtime. Re-inject the
 // spied namespace so the spy is the `Encode` Elysia actually calls, whether or
 // not an earlier test file already triggered the lazy load
-injectTypebox({ value: TBValue, schema: TBSchema, compile: TBCompile })
+beforeAll(() => {
+	injectTypebox({ value: TBValue, schema: TBSchema, compile: TBCompile })
+})
+
+afterAll(() => {
+	encodeSpy.mockRestore()
+	injectTypebox({
+		value: defaultOps,
+		schema: { Compile: defaultOps.SchemaCompile, Build: defaultOps.Build },
+		compile: { Compile: defaultOps.Compile }
+	})
+})
 
 afterEach(() => {
 	Compiled.clear()

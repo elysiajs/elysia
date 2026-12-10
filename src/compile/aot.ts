@@ -2,13 +2,26 @@ import { env } from '../universal'
 import { isNotEmpty, nullObject } from '../utils'
 import packageJson from '../../package.json'
 import type { CoerceNode } from '../type/coerce'
-import type { routeShape } from './handler/route-shape'
+import type { gatherCookieConfig } from '../type/cookie-config'
+import type {
+	collapseCoercionErrors,
+	findSchemaError
+} from '../type/validation-error'
+import type {
+	snapshotHookSchemas,
+	snapshotSchema
+} from '../schema-snapshot'
+import type {
+	getQueryParseChannels,
+	isMaybeEmptySchema,
+	schemaMediaKind
+} from '../type/jit-schema'
+import type { replayHandler, routeShape } from './handler/route-shape'
 import type { resolveHandlerParams } from './handler/params'
 import type { buildFrozenRouteValidator } from './handler/frozen-validator'
 import type { ValidatorOptions } from '../validator'
 
 export const AOT_MANIFEST_FORMAT = 12
-const AOT_ABI = `${packageJson.version}:${AOT_MANIFEST_FORMAT}`
 
 export interface AotFingerprint {
 	abi: string
@@ -19,9 +32,12 @@ export interface ProgramId {
 	readonly '~programId': ProgramId
 }
 
-const sharedAotFingerprint: AotFingerprint = Object.freeze({ abi: AOT_ABI })
+let sharedAotFingerprint: AotFingerprint | undefined
 
-export const createAotFingerprint = () => sharedAotFingerprint
+export const createAotFingerprint = () =>
+	(sharedAotFingerprint ??= Object.freeze({
+		abi: `${packageJson.version}:${AOT_MANIFEST_FORMAT}`
+	}))
 
 export interface CompilerSession {
 	readonly sucroseCache: Map<number, { content: string; inference: unknown }>
@@ -245,6 +261,14 @@ export interface ReconstructImpl {
 		ic: NonNullable<FrozenValidator['ic']>,
 		schema: any
 	): void
+	gatherCookieConfig: typeof gatherCookieConfig
+	findSchemaError: typeof findSchemaError
+	collapseCoercionErrors: typeof collapseCoercionErrors
+	snapshotSchema: typeof snapshotSchema
+	snapshotHookSchemas: typeof snapshotHookSchemas
+	getQueryParseChannels: typeof getQueryParseChannels
+	schemaMediaKind: typeof schemaMediaKind
+	isMaybeEmptySchema: typeof isMaybeEmptySchema
 }
 
 export interface ReplayImpl {
@@ -252,11 +276,15 @@ export interface ReplayImpl {
 	resolveHandlerParams?: typeof resolveHandlerParams
 	// left out by a manifest with no frozen validator
 	buildFrozenRouteValidator?: typeof buildFrozenRouteValidator
+	// attached by `installReplay` when `resolveHandlerParams` is installed
+	replayHandler?: typeof replayHandler
 }
 
 let reconstructImpl: ReconstructImpl | undefined
 let routeShapeImpl: typeof routeShape | undefined
 let replayImpl: ReplayImpl | undefined
+
+export const getReconstruct = () => reconstructImpl
 
 export function reconstruct() {
 	if (reconstructImpl === undefined)
@@ -279,19 +307,154 @@ export function warnAotDrift(method: string, path: string) {
 	console.warn(aotDriftMessage(method, path) + ', compiled at runtime')
 }
 
-// build registry by instance name
-let registered:
-	| Record<string, CompiledProgramRegistration | undefined>
-	| undefined
-let claimed: Record<string, WeakRef<ProgramId> | undefined> | undefined
-let programs = new WeakMap<ProgramId, CompiledProgram>()
+interface CompiledOps {
+	register(manifest: CompiledProgramRegistration, key?: string): void
+	claim(
+		id: ProgramId,
+		fingerprint?: AotFingerprint,
+		key?: string
+	): boolean
+	lookupHandler(
+		id: ProgramId | undefined,
+		method: string,
+		path: string
+	): FrozenHandler | undefined
+	getHandler(
+		id: ProgramId | undefined,
+		method: string,
+		path: string
+	): FrozenHandler | undefined
+	hasProgram(id: ProgramId | undefined): boolean
+	getValidator(
+		method: string,
+		path: string,
+		slot: ValidatorSlot,
+		id?: ProgramId
+	): FrozenValidator | undefined
+	hasValidator(
+		method: string,
+		path: string,
+		slot: ValidatorSlot,
+		id?: ProgramId
+	): boolean
+	getPlanRebuilder(
+		id?: ProgramId
+	): CompiledProgramRegistration['planRebuilder']
+	release(id: ProgramId): void
+	hasFrozenValidators(id?: ProgramId): boolean
+	getRegistry(): CompiledSnapshot
+	setRegistry(snapshot: CompiledSnapshot): void
+}
 
-const programFor = (id?: ProgramId) => (id ? programs.get(id) : undefined)
+let compiledOps: CompiledOps | undefined
 
 const replayMissing = () =>
 	new Error(
 		'[elysia-aot] Replay module is not installed: please rebuild th server'
 	)
+
+function createCompiledOps(): CompiledOps {
+	// build registry by instance name
+	let registered:
+		| Record<string, CompiledProgramRegistration | undefined>
+		| undefined
+	let claimed: Record<string, WeakRef<ProgramId> | undefined> | undefined
+	let programs = new WeakMap<ProgramId, CompiledProgram>()
+
+	const programFor = (id?: ProgramId) => (id ? programs.get(id) : undefined)
+
+	return {
+		register(manifest, key = '') {
+			;(registered ??= nullObject())[key] = manifest
+			claimed ??= nullObject()
+		},
+		claim(id, fingerprint = createAotFingerprint(), key = '') {
+			const manifest = registered?.[key]
+			if (!manifest) {
+				// the same app rebuilding keeps its claim
+				if (claimed && claimed[key]?.deref() !== id && !isAotBuildEnv())
+					throw new Error(
+						`[elysia-aot] App "${key}" has no AOT manifest. Name and export it, .mount() ones too`
+					)
+
+				return false
+			}
+
+			if (manifest.fingerprint.abi !== fingerprint.abi)
+				throw new Error(
+					`[elysia-aot] Mismatch fingerprint: the manifest was built for elysia ${manifest.fingerprint.abi}, this is ${fingerprint.abi} (version:format). Rebuild the app`
+				)
+
+			claimed![key] = new WeakRef(id)
+			registered![key] = undefined
+			programs.set(id, {
+				...manifest,
+				builtGroups: new Set()
+			})
+
+			return true
+		},
+		lookupHandler: (id, method, path) =>
+			Compiled.getHandler(id, method, path),
+		getHandler: (id, method, path) =>
+			programFor(id)?.handlers?.[method]?.[path],
+		hasProgram: (id) => programFor(id) !== undefined,
+		getValidator(method, path, slot, id) {
+			const program = programFor(id)
+			if (!program) return undefined
+
+			let programValidators = program.validators
+			let e = programValidators?.[method]?.[path]?.[slot]
+			if (e !== undefined || !program.lazyGroupOf) return e
+
+			const g = program.lazyGroupOf[method]?.[path]
+			if (g !== undefined && !program.builtGroups.has(g)) {
+				program.builtGroups.add(g)
+				const slice = program.lazyGroups![g]!()
+				// free the thunk, its slice is merged into `program.validators` below
+				program.lazyGroups![g] = undefined as any
+
+				programValidators ??= program.validators =
+					nullObject() as ValidatorManifest
+
+				for (const m in slice) {
+					const into = (programValidators[m] ??= nullObject() as any)
+					Object.assign(into, slice[m])
+				}
+
+				e = programValidators?.[method]?.[path]?.[slot]
+			}
+
+			return e
+		},
+		hasValidator(method, path, slot, id) {
+			const program = programFor(id)
+			if (!program) return false
+
+			return (
+				program.validators?.[method]?.[path]?.[slot] !== undefined ||
+				program.lazyGroupOf?.[method]?.[path] !== undefined
+			)
+		},
+		getPlanRebuilder: (id) => programFor(id)?.planRebuilder,
+		release(id) {
+			programs.delete(id)
+		},
+		hasFrozenValidators(id) {
+			const program = programFor(id)
+			return !!(
+				program &&
+				(program.lazyGroups?.length || isNotEmpty(program.validators))
+			)
+		},
+		getRegistry: () => ({ registered, claimed, programs }),
+		setRegistry(snapshot) {
+			registered = snapshot.registered
+			claimed = snapshot.claimed
+			programs = snapshot.programs
+		}
+	}
+}
 
 export function replayHandlerParams(
 	...args: Parameters<typeof resolveHandlerParams>
@@ -300,6 +463,15 @@ export function replayHandlerParams(
 	if (!resolve) throw replayMissing()
 
 	return resolve(...args)
+}
+
+export function replayCompiledHandler(
+	...args: Parameters<typeof replayHandler>
+) {
+	const replay = replayImpl?.replayHandler
+	if (!replay) throw replayMissing()
+
+	return replay(...args)
 }
 
 /**
@@ -317,13 +489,44 @@ export function frozenRouteValidator(
 	const build = replayImpl?.buildFrozenRouteValidator
 	if (build) return build(hook, root, method, path)
 
-	const program = programFor(root['~programId'])
-	if (
-		program &&
-		(program.lazyGroups?.length || isNotEmpty(program.validators))
-	)
+	if (compiledOps?.hasFrozenValidators(root['~programId']))
 		throw replayMissing()
 }
+
+export function claimProgram(
+	id: ProgramId,
+	fingerprint?: AotFingerprint,
+	key = ''
+) {
+	return compiledOps ? compiledOps.claim(id, fingerprint, key) : false
+}
+
+export function getHandler(
+	id: ProgramId | undefined,
+	method: string,
+	path: string
+): FrozenHandler | undefined {
+	return compiledOps?.lookupHandler(id, method, path)
+}
+
+export function hasProgram(id: ProgramId | undefined) {
+	return compiledOps ? compiledOps.hasProgram(id) : false
+}
+
+export function hasValidator(
+	method: string,
+	path: string,
+	slot: ValidatorSlot,
+	id?: ProgramId
+) {
+	return compiledOps ? compiledOps.hasValidator(method, path, slot, id) : false
+}
+
+export function releaseProgram(id: ProgramId) {
+	compiledOps?.release(id)
+}
+
+export const getRouteShape = () => routeShapeImpl
 
 /**
  * @internal AOT manifest registry, written by the module a build plugin
@@ -332,35 +535,11 @@ export function frozenRouteValidator(
  */
 export abstract class Compiled {
 	static register(manifest: CompiledProgramRegistration, key = '') {
-		;(registered ??= nullObject())[key] = manifest
-		claimed ??= nullObject()
+		;(compiledOps ??= createCompiledOps()).register(manifest, key)
 	}
 
-	static claim(id: ProgramId, fingerprint: AotFingerprint, key = '') {
-		const manifest = registered?.[key]
-		if (!manifest) {
-			// the same app rebuilding keeps its claim
-			if (claimed && claimed[key]?.deref() !== id && !isAotBuildEnv())
-				throw new Error(
-					`[elysia-aot] App "${key}" has no AOT manifest. Name and export it, .mount() ones too`
-				)
-
-			return false
-		}
-
-		if (manifest.fingerprint.abi !== fingerprint.abi)
-			throw new Error(
-				`[elysia-aot] Mismatch fingerprint: the manifest was built for elysia ${manifest.fingerprint.abi}, this is ${fingerprint.abi} (version:format). Rebuild the app`
-			)
-
-		claimed![key] = new WeakRef(id)
-		registered![key] = undefined
-		programs.set(id, {
-			...manifest,
-			builtGroups: new Set()
-		})
-
-		return true
+	static claim(id: ProgramId, fingerprint?: AotFingerprint, key = '') {
+		return claimProgram(id, fingerprint, key)
 	}
 
 	static set reconstruct(impl: ReconstructImpl | undefined) {
@@ -390,11 +569,11 @@ export abstract class Compiled {
 		method: string,
 		path: string
 	): FrozenHandler | undefined {
-		return programFor(id)?.handlers?.[method]?.[path]
+		return compiledOps?.getHandler(id, method, path)
 	}
 
 	static hasProgram(id: ProgramId | undefined) {
-		return programFor(id) !== undefined
+		return hasProgram(id)
 	}
 
 	static getValidator(
@@ -403,32 +582,7 @@ export abstract class Compiled {
 		slot: ValidatorSlot,
 		id?: ProgramId
 	): FrozenValidator | undefined {
-		const program = programFor(id)
-		if (!program) return undefined
-
-		let programValidators = program.validators
-		let e = programValidators?.[method]?.[path]?.[slot]
-		if (e !== undefined || !program.lazyGroupOf) return e
-
-		const g = program.lazyGroupOf[method]?.[path]
-		if (g !== undefined && !program.builtGroups.has(g)) {
-			program.builtGroups.add(g)
-			const slice = program.lazyGroups![g]!()
-			// free the thunk, its slice is merged into `program.validators` below
-			program.lazyGroups![g] = undefined as any
-
-			programValidators ??= program.validators =
-				nullObject() as ValidatorManifest
-
-			for (const m in slice) {
-				const into = (programValidators[m] ??= nullObject() as any)
-				Object.assign(into, slice[m])
-			}
-
-			e = programValidators?.[method]?.[path]?.[slot]
-		}
-
-		return e
+		return compiledOps?.getValidator(method, path, slot, id)
 	}
 
 	static hasValidator(
@@ -437,28 +591,20 @@ export abstract class Compiled {
 		slot: ValidatorSlot,
 		id?: ProgramId
 	) {
-		const program = programFor(id)
-		if (!program) return false
-
-		return (
-			program.validators?.[method]?.[path]?.[slot] !== undefined ||
-			program.lazyGroupOf?.[method]?.[path] !== undefined
-		)
+		return hasValidator(method, path, slot, id)
 	}
 
 	static getPlanRebuilder(id?: ProgramId) {
-		return programFor(id)?.planRebuilder
+		return compiledOps?.getPlanRebuilder(id)
 	}
 
 	static release(id: ProgramId) {
-		programs.delete(id)
+		releaseProgram(id)
 	}
 
 	/** @internal test isolation */
 	static clear() {
-		registered = undefined
-		claimed = undefined
-		programs = new WeakMap()
+		compiledOps = undefined
 		drifted?.clear()
 	}
 }
@@ -476,12 +622,16 @@ export const CompilerState = {
 	},
 	newSession: newCompilerSession,
 	get registry(): CompiledSnapshot {
-		return { registered, claimed, programs }
+		return compiledOps
+			? compiledOps.getRegistry()
+			: {
+					registered: undefined,
+					claimed: undefined,
+					programs: new WeakMap()
+				}
 	},
 	set registry(snapshot: CompiledSnapshot) {
-		registered = snapshot.registered
-		claimed = snapshot.claimed
-		programs = snapshot.programs
+		;(compiledOps ??= createCompiledOps()).setRegistry(snapshot)
 	}
 }
 
@@ -493,7 +643,9 @@ export interface CheckBuildResult {
 	external: { identifier: string; variables: unknown[] }
 }
 
-export const EMPTY_EXTERNALS = Object.freeze([]) as unknown as unknown[]
+export const EMPTY_EXTERNALS = /* @__PURE__ */ Object.freeze(
+	[]
+) as unknown as unknown[]
 
 // `ic[i]` in a frozen validator aligns 1:1 with the ObjectString/ArrayString
 // nodes `collectStringCodecNodes` (aot-reconstruct.ts) walks off the schema
@@ -583,7 +735,11 @@ const captureGet = (loc: {
 	slot: ValidatorSlot
 }) => activeSession?.capture?.get(`${loc.method}_${loc.path}_${loc.slot}`)
 
-const isAotBuildEnv = () => !!env.ELYSIA_AOT_BUILD
+export const isAotBuildEnv = () => !!env.ELYSIA_AOT_BUILD
+
+export function captureHandler(v: CapturedHandler) {
+	if (inAotBuild()) captureImpl!.handler(v)
+}
 
 /**
  * `vs<i>` / `vr<i>`: status and validator of the route's i-th declared response
@@ -610,9 +766,7 @@ export const Capture = {
 		if (inAotBuild()) captureImpl!.set(loc, partial)
 	},
 	get: captureGet,
-	handler(v: CapturedHandler) {
-		if (inAotBuild()) captureImpl!.handler(v)
-	},
+	handler: captureHandler,
 	isAotBuildEnv: isAotBuildEnv
 } as const
 

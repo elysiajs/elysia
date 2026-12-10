@@ -117,48 +117,48 @@ export function collectCustomErrorNodes(
 	return out
 }
 
-const literalOf = (propSchema: any) => {
-	if (!propSchema || typeof propSchema !== 'object') return
-	if ('const' in propSchema) return { value: propSchema.const }
-	if (Array.isArray(propSchema.enum) && propSchema.enum.length === 1)
-		return { value: propSchema.enum[0] }
-}
+const NO_LIT = Symbol()
+
+const literalOf = (p: any) =>
+	!p || typeof p !== 'object'
+		? NO_LIT
+		: 'const' in p
+			? p.const
+			: Array.isArray(p.enum) && p.enum.length === 1
+				? p.enum[0]
+				: NO_LIT
 
 const findDiscriminators = (branches: any[]) => {
 	// candidate keys present with a single-literal in every object branch
-	let candidates: Set<string> | undefined
+	const firstProps = branches[0]?.properties
+	if (!firstProps) return null
 
-	for (const branch of branches) {
-		if (!branch?.properties) return null
+	const candidates = new Set<string>()
+	for (const k in firstProps)
+		if (literalOf(firstProps[k]) !== NO_LIT) candidates.add(k)
+	if (!candidates.size) return null
 
-		const keys = new Set<string>()
-		for (const k in branch.properties)
-			if (literalOf(branch.properties[k])) keys.add(k)
-
-		if (!candidates) candidates = keys
-		else
-			for (const c of [...candidates])
-				if (!keys.has(c)) candidates.delete(c)
-
+	for (let i = 1; i < branches.length; i++) {
+		const props = branches[i]?.properties
+		if (!props) return null
+		for (const k of candidates)
+			if (literalOf(props[k]) === NO_LIT) candidates.delete(k)
 		if (!candidates.size) return null
 	}
-
-	if (!candidates) return null
 
 	const perBranch: Array<Record<string, unknown>> = branches.map(nullObject)
 	let hasDisambiguating = false
 
 	for (const key of candidates) {
-		const seenValues: unknown[] = []
+		const seenValues = new Set<unknown>()
 		for (let i = 0; i < branches.length; i++) {
-			const lit = literalOf(branches[i].properties[key])!
-			perBranch[i][key] = lit.value
-			seenValues.push(lit.value)
+			const v = literalOf(branches[i].properties[key])
+			perBranch[i][key] = v
+			seenValues.add(v)
 		}
 
 		// distinct across all branches → this key can disambiguate
-		if (new Set(seenValues).size === branches.length)
-			hasDisambiguating = true
+		if (seenValues.size === branches.length) hasDisambiguating = true
 	}
 
 	return hasDisambiguating ? perBranch : null
@@ -184,16 +184,13 @@ export function buildFindCustomError(
 	>()
 
 	const compileOnce = (node: any): ((v: unknown) => boolean) | undefined => {
-		const cached = checkCache.get(node)
-		if (cached) return cached
-		try {
-			const uc = Compile(node)
-			const fn = (v: unknown) => uc.Check(v)
-			checkCache.set(node, fn)
-			return fn
-		} catch {
-			return undefined
-		}
+		let fn = checkCache.get(node)
+		if (!fn)
+			try {
+				const uc = Compile(node)
+				checkCache.set(node, (fn = (v: unknown) => uc.Check(v)))
+			} catch {}
+		return fn
 	}
 
 	let found: unknown
@@ -226,13 +223,6 @@ export function buildFindCustomError(
 		return 1
 	}
 
-	const discriminatorsOf = (node: any, branches: any[]) => {
-		if (!discriminatorCache.has(node))
-			discriminatorCache.set(node, findDiscriminators(branches))
-
-		return discriminatorCache.get(node) ?? undefined
-	}
-
 	const checks: {
 		segments: Segment[]
 		required?: boolean
@@ -261,24 +251,32 @@ export function buildFindCustomError(
 
 		let gate: ((root: unknown) => boolean) | undefined
 		if (union) {
-			const branches: any[] = union.node.anyOf ?? union.node.oneOf ?? []
-			const discriminators = discriminatorsOf(union.node, branches)
+			let discriminators = discriminatorCache.get(union.node)
+			if (discriminators === undefined)
+				discriminatorCache.set(
+					union.node,
+					(discriminators = findDiscriminators(
+						union.node.anyOf ?? union.node.oneOf ?? []
+					))
+				)
 
 			if (!discriminators) gate = () => true
 			else {
 				const unionCheck = compileOnce(union.node)
 				if (!unionCheck) continue
 
-				const unionSegments = union.segments
-				const branchIndex = union.branchIndex
+				const { segments: unionSegments, branchIndex } = union
 
 				gate = (root) => {
 					if (reach(root, unionSegments) < 1) return true
 
 					const unionValue = found
 					// union succeeds → no error to report
-					if (unionCheck(unionValue)) return true
-					if (unionValue === null || typeof unionValue !== 'object')
+					if (
+						unionCheck(unionValue) ||
+						unionValue === null ||
+						typeof unionValue !== 'object'
+					)
 						return true
 
 					// value must match this branch's discriminators and
@@ -295,7 +293,7 @@ export function buildFindCustomError(
 							}
 
 						if (ok) {
-							matches++
+							if (++matches > 1) break
 							selected = i
 						}
 					}

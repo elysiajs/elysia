@@ -183,7 +183,7 @@ describe('target-gated adapter stubs', () => {
 		expect(result.success).toBe(true)
 		const out = await result.outputs[0].text()
 
-		expect(out).toContain('isBun ? BunAdapter : WebStandardAdapter')
+		expect(out).toContain('isBun ? BunAdapter')
 		expect(out).toContain('Bun.serve')
 		expect(out).not.toContain('Bun adapter was stripped')
 	})

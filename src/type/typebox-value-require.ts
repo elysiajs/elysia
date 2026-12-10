@@ -1,5 +1,6 @@
 import type { TypeboxNamespaces } from './typebox-value'
 import type { TypeboxTypeNamespaces } from './typebox-type'
+import { typeNamespace } from './typebox-type-require'
 
 const fromOps = (
 	ops: typeof import('./typebox-value-ops')
@@ -27,7 +28,7 @@ export const importTypebox: () =>
 	| Promise<[TypeboxTypeNamespaces, TypeboxNamespaces]>
 	| undefined = async () => {
 	const system = await import('./typebox-system-lite')
-	const type = await import('typebox/type')
+	const type = typeNamespace(system.Memory)
 	const ops = await import('./typebox-value-ops')
 
 	return [{ type, system }, fromOps(ops)]

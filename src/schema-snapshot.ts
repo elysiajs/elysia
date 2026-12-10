@@ -1,6 +1,7 @@
 import { isPureRefinement, pureRefine } from './type/shared'
+import { isSingleSchema } from './compile/utils'
 import { env } from './universal'
-import { assignOwn, evictOldestHalf } from './utils'
+import { assignOwn, evictOldestHalf, isEmpty, isRecordNumber } from './utils'
 
 const modelSnapshots = new WeakMap<object, object>()
 // `.model()` clone -> its source and name, identity only: each app's model
@@ -16,6 +17,20 @@ const hookSnapshots = new WeakMap<object, object>()
 const interned = new Map<string, object>()
 
 const INTERN_LIMIT = 1024
+
+function internGet(key: string) {
+	const shared = interned.get(key)
+	if (shared !== undefined && interned.size >= INTERN_LIMIT) {
+		interned.delete(key)
+		interned.set(key, shared)
+	}
+	return shared
+}
+
+function internSet(key: string, value: object) {
+	if (interned.size >= INTERN_LIMIT) evictOldestHalf(interned)
+	interned.set(key, value)
+}
 
 // snapshots produced for idempotency
 const produced = new WeakSet<object>()
@@ -439,13 +454,9 @@ function internSchema<T>(
 	}
 
 	if (key !== undefined) {
-		const shared = interned.get(key)
+		const shared = internGet(key)
 
 		if (shared !== undefined) {
-			if (interned.size >= INTERN_LIMIT) {
-				interned.delete(key)
-				interned.set(key, shared)
-			}
 			hookSnapshots.set(object, shared)
 
 			return shared as T
@@ -458,11 +469,7 @@ function internSchema<T>(
 	hookSnapshots.set(object, cloned)
 	produced.add(cloned)
 
-	if (key !== undefined) {
-		if (interned.size >= INTERN_LIMIT) evictOldestHalf(interned)
-
-		interned.set(key, cloned)
-	}
+	if (key !== undefined) internSet(key, cloned)
 
 	return cloned as T
 }
@@ -499,60 +506,33 @@ function snapshotSlots(
 
 	const response = target.response
 	if (response != null) {
-		if (
-			typeof response === 'object' &&
-			!('~standard' in response) &&
-			isStatusMap(response)
-		) {
-			let next: Record<string, any> = {}
-			const state: FingerprintState = { bail: false }
-			let key = 'M'
+		if (typeof response === 'object' && !isSingleSchema(response)) {
+			if (isEmpty(response)) target.response = {}
+			else if (isRecordNumber(response)) {
+				let next: Record<string, any> = {}
+				const state: FingerprintState = { bail: false }
+				let key = 'M'
 
-			for (const status in response) {
-				const schema = internSchema(response[status], intern, models)
+				for (const status in response) {
+					const schema = internSchema(response[status], intern, models)
 
-				Object.defineProperty(next, status, {
-					value: schema,
-					enumerable: true
-				})
-				key += status.length + ':' + status + byRefKey(schema, state)
-			}
+					Object.defineProperty(next, status, {
+						value: schema,
+						enumerable: true
+					})
+					key += status.length + ':' + status + byRefKey(schema, state)
+				}
 
-			if (key === 'M') target.response = next
-			else {
 				if (intern && !state.bail) {
-					const shared = interned.get(key)
-
-					if (shared === undefined) {
-						if (interned.size >= INTERN_LIMIT)
-							evictOldestHalf(interned)
-
-						interned.set(key, next)
-					} else {
-						if (interned.size >= INTERN_LIMIT) {
-							interned.delete(key)
-							interned.set(key, shared)
-						}
-
-						next = shared
-					}
+					const shared = internGet(key)
+					if (shared === undefined) internSet(key, next)
+					else next = shared
 				}
 
 				target.response = Object.freeze(next)
-			}
+			} else target.response = internSchema(response, intern, models)
 		} else target.response = internSchema(response, intern, models)
 	}
-}
-
-function isStatusMap(response: Record<string, any>): boolean {
-	if ('type' in response || '~kind' in response || '$ref' in response)
-		return false
-
-	for (const key in response) {
-		if (!Number.isInteger(Number(key))) return false
-	}
-
-	return true
 }
 
 const hasSlot = (target: Record<string, any>) =>
@@ -578,26 +558,21 @@ export function snapshotHookSchemas<T extends Record<string, any> | undefined>(
 	const intern = !env.ELYSIA_AOT_BUILD
 	const scope = models && { table: models }
 
-	const copy: Record<string, any> = Object.assign(
-		Object.create(Object.getPrototypeOf(hook)),
-		hook
-	)
-
-	snapshotSlots(copy, intern, scope)
-
-	if (Array.isArray(schemas)) {
-		copy.schemas = schemas.map((entry) => {
-			if (!entry || typeof entry !== 'object') return entry
-
-			const entryCopy: Record<string, any> = Object.assign(
-				Object.create(Object.getPrototypeOf(entry)),
-				entry
-			)
-			snapshotSlots(entryCopy, intern, scope)
-
-			return entryCopy
-		})
+	const copyWithSlots = (entry: Record<string, any>) => {
+		const out = Object.assign(
+			Object.create(Object.getPrototypeOf(entry)),
+			entry
+		)
+		snapshotSlots(out, intern, scope)
+		return out
 	}
+
+	const copy = copyWithSlots(hook)
+
+	if (Array.isArray(schemas))
+		copy.schemas = schemas.map((entry) =>
+			entry && typeof entry === 'object' ? copyWithSlots(entry) : entry
+		)
 
 	return copy as T
 }

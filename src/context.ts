@@ -125,22 +125,15 @@ function buildEmptyContext(members: object, headers: object | null = null) {
 		constructor(request: Request) {
 			super()
 			this.request = request
-
-			if (immutableHeaders)
-				this.set = {
-					headers: headers!,
-					status: undefined,
-					cookie: undefined
-				} as any
-			else
-				this.set = {
-					headers:
-						headers === null
-							? new EmptyObject()
-							: Object.assign(new EmptyObject(), headers),
-					status: undefined,
-					cookie: undefined
-				}
+			this.set = {
+				headers: immutableHeaders
+					? (headers! as Record<string, string>)
+					: headers === null
+						? new EmptyObject()
+						: Object.assign(new EmptyObject(), headers),
+				status: undefined,
+				cookie: undefined
+			}
 		}
 	}
 

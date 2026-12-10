@@ -1,4 +1,3 @@
-/* eslint-disable sonarjs/public-static-readonly */
 import type { TSchema } from 'typebox/type'
 import type { Validator as BaseTypeBoxValidator } from 'typebox/schema'
 
@@ -100,19 +99,21 @@ function walk(value: any, key: string | number, state: WalkState) {
 		return state.buildKey ? quote(fnKey(value)) : ''
 
 	if (value !== null && typeof value === 'object') {
-		if (value instanceof Number) value = +value
-		else if (value instanceof String) value = String(value)
-		else if (value instanceof Boolean) value = value.valueOf()
+		if (
+			value instanceof Number ||
+			value instanceof String ||
+			value instanceof Boolean
+		)
+			value = value.valueOf()
 		else {
 			if (++state.depth > MAX_DEPTH)
 				throw new TypeError('Converting circular structure to JSON')
 
+			const optional = value['~optional'] === true
 			const serialized =
-				value['~optional'] === true
-					? walkOptional(value, state)
-					: Array.isArray(value)
-						? walkArray(value, state)
-						: walkObject(value, state)
+				!optional && Array.isArray(value)
+					? walkArray(value, state)
+					: walkObject(value, state, optional)
 
 			state.depth--
 
@@ -138,42 +139,17 @@ function walk(value: any, key: string | number, state: WalkState) {
 	}
 }
 
-// `Object.keys` is exactly `JSON.stringify`'s own-enumerable key order.
-function walkObject(value: any, state: WalkState) {
-	const keys = Object.keys(value)
-
+function walkObject(value: any, state: WalkState, optional: boolean): string {
 	// `join` builds a flat string; a `+=` key stays a rope whose fibers the
 	// meta cache would pin for the schema's lifetime
-	const parts = ['{']
-
-	for (let i = 0; i < keys.length; i++) {
-		const key = keys[i]!
-		const child = value[key]
-
-		const piece = walk(child, key, state)
-		if (piece === undefined) continue
-
-		if (state.buildKey) {
-			if (parts.length > 1) parts.push(',')
-			parts.push(quote(key), ':', piece)
-		}
-	}
-
-	parts.push('}')
-
-	return parts.join('')
-}
-
-function walkOptional(value: any, state: WalkState): string {
 	const parts = ['{']
 	let emittedOptional = false
 
 	for (const key in value) {
-		const child = value[key]
-
-		const piece = walk(child, key, state)
-
+		if (!optional && !Object.hasOwn(value, key)) continue
 		if (key === '~optional') emittedOptional = true
+
+		const piece = walk(value[key], key, state)
 		if (piece === undefined) continue
 
 		if (state.buildKey) {
@@ -182,7 +158,7 @@ function walkOptional(value: any, state: WalkState): string {
 		}
 	}
 
-	if (!emittedOptional && state.buildKey) {
+	if (optional && !emittedOptional && state.buildKey) {
 		if (parts.length > 1) parts.push(',')
 		parts.push('"~optional":true')
 	}
@@ -244,6 +220,27 @@ let clearWeak: ClearWeak | undefined
 type Coercions = CoerceOption[] | {}
 type Bucket = WeakMap<Coercions, BaseTypeBoxValidator>
 
+const touch = <K, V>(map: Map<K, V>, key: K, value: V) => {
+	if (map.size >= DEFAULT_CACHE_LIMIT) {
+		map.delete(key)
+		map.set(key, value)
+	}
+}
+
+const modelsIds = new WeakMap<object, number>()
+let nextModelsId = 0
+let lastSchema: TSchema | undefined
+let lastMeta: SchemaMeta | undefined
+let metaCache = new WeakMap<TSchema, SchemaMeta>()
+
+const modelsToken = (models: object | undefined, hasRef: boolean): string => {
+	if (!hasRef || !models) return ''
+
+	let id = modelsIds.get(models)
+	if (id === undefined) modelsIds.set(models, (id = ++nextModelsId))
+	return '@m' + id
+}
+
 export class TypeBoxValidatorCache {
 	private static EMPTY = nullObject() as {}
 
@@ -254,40 +251,14 @@ export class TypeBoxValidatorCache {
 	#gc: ReturnType<typeof setTimeout> | undefined
 	#gcTime: number
 
-	static #modelsIds = new WeakMap<object, number>()
-	static #nextModelsId = 0
-
-	static #modelsToken(models: object | undefined, hasRef: boolean): string {
-		if (!hasRef || !models) return ''
-
-		let id = TypeBoxValidatorCache.#modelsIds.get(models)
-		if (id === undefined) {
-			id = ++TypeBoxValidatorCache.#nextModelsId
-			TypeBoxValidatorCache.#modelsIds.set(models, id)
-		}
-		return '@m' + id
-	}
-
-	static #lastSchema: TSchema | undefined
-	static #lastMeta: SchemaMeta | undefined
-
-	static #metaCache = new WeakMap<TSchema, SchemaMeta>()
-
 	static meta(schema: TSchema): SchemaMeta {
-		if (
-			TypeBoxValidatorCache.#lastSchema === schema &&
-			TypeBoxValidatorCache.#lastMeta
-		)
-			return TypeBoxValidatorCache.#lastMeta
+		if (lastSchema === schema && lastMeta) return lastMeta
 
-		let meta = TypeBoxValidatorCache.#metaCache.get(schema)
-		if (!meta) {
-			meta = computeSchemaMeta(schema, false)
-			TypeBoxValidatorCache.#metaCache.set(schema, meta)
-		}
+		let meta = metaCache.get(schema)
+		if (!meta) metaCache.set(schema, (meta = computeSchemaMeta(schema, false)))
 
-		TypeBoxValidatorCache.#lastSchema = schema
-		TypeBoxValidatorCache.#lastMeta = meta
+		lastSchema = schema
+		lastMeta = meta
 
 		return meta
 	}
@@ -303,42 +274,29 @@ export class TypeBoxValidatorCache {
 		models?: object
 	) {
 		const meta = TypeBoxValidatorCache.meta(schema)
-
-		normalize += TypeBoxValidatorCache.#modelsToken(models, meta.hasRef)
+		normalize += modelsToken(models, meta.hasRef)
 
 		const byNormalize = this.#referenceCache.get(schema)
 		const refBucket = byNormalize?.get(normalize)
 		if (refBucket?.has(coercions)) {
-			if (byNormalize!.size >= DEFAULT_CACHE_LIMIT) {
-				byNormalize!.delete(normalize)
-				byNormalize!.set(normalize, refBucket)
-			}
-
+			touch(byNormalize!, normalize, refBucket)
 			return refBucket.get(coercions)
 		}
 
 		if (meta.special) return
 
 		const key = meta.key + '\0' + normalize
-		const coercionsCache = this.#cache.get(key)
-
-		if (coercionsCache) {
-			if (this.#cache.size >= DEFAULT_CACHE_LIMIT) {
-				this.#cache.delete(key)
-				this.#cache.set(key, coercionsCache)
-			}
-
-			if (coercionsCache.has(coercions))
-				return coercionsCache.get(coercions)
+		const bucket = this.#cache.get(key)
+		if (bucket) {
+			touch(this.#cache, key, bucket)
+			return bucket.get(coercions)
 		}
 	}
 
 	#setRefBucket(schema: TSchema, normalize: string, cache: Bucket) {
 		let byNormalize = this.#referenceCache.get(schema)
-		if (!byNormalize) {
-			byNormalize = new Map()
-			this.#referenceCache.set(schema, byNormalize)
-		}
+		if (!byNormalize)
+			this.#referenceCache.set(schema, (byNormalize = new Map()))
 
 		if (
 			!byNormalize.has(normalize) &&
@@ -376,32 +334,31 @@ export class TypeBoxValidatorCache {
 		}
 
 		const meta = TypeBoxValidatorCache.meta(schema)
-
-		normalize += TypeBoxValidatorCache.#modelsToken(models, meta.hasRef)
+		normalize += modelsToken(models, meta.hasRef)
 
 		if (meta.special) {
-			const cache = new WeakMap().set(coercions, validator) as Bucket
-			this.#setRefBucket(schema, normalize, cache)
-
+			this.#setRefBucket(
+				schema,
+				normalize,
+				new WeakMap().set(coercions, validator) as Bucket
+			)
 			return
 		}
 
 		const key = meta.key + '\0' + normalize
-		if (this.#cache.has(key)) {
-			const cache = this.#cache.get(key)!.set(coercions, validator!)
-			const byNormalize = this.#referenceCache.get(schema)
-
-			if (byNormalize?.has(normalize))
-				byNormalize.get(normalize)!.set(coercions, validator!)
+		let cache = this.#cache.get(key)
+		if (cache) {
+			cache.set(coercions, validator!)
+			const ref = this.#referenceCache.get(schema)?.get(normalize)
+			if (ref) ref.set(coercions, validator!)
 			else this.#setRefBucket(schema, normalize, cache)
-
 			return
 		}
 
 		if (this.#cache.size >= DEFAULT_CACHE_LIMIT)
 			evictOldestHalf(this.#cache)
 
-		const cache = new WeakMap().set(coercions, validator) as Bucket
+		cache = new WeakMap().set(coercions, validator) as Bucket
 		this.#cache.set(key, cache)
 		this.#setRefBucket(schema, normalize, cache)
 	}
@@ -417,10 +374,10 @@ export class TypeBoxValidatorCache {
 
 		// the 1-slot fast path is process-wide now, so it has to be released here
 		// or `clear()` will keep last schema alive on its own
-		TypeBoxValidatorCache.#lastSchema = undefined
-		TypeBoxValidatorCache.#lastMeta = undefined
+		lastSchema = undefined
+		lastMeta = undefined
 		// a live schema would otherwise pin its serialized key forever
-		TypeBoxValidatorCache.#metaCache = new WeakMap()
+		metaCache = new WeakMap()
 
 		deferCoercions()
 	}

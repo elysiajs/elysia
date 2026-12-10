@@ -1032,41 +1032,40 @@ export const STUB_SOURCES: Record<
 			source: `export * from './bridge-live'\n`,
 			// the bridge's own types; `declare` emits nothing, so the values stay `-live`'s
 			typed:
-				`import type { TAny, TSchema, Ref as RefType } from 'typebox/type'\n` +
+				`import type { Ref as RefType } from 'typebox/type'\n` +
 				`import type { Compile as CompileType } from 'typebox/compile'\n` +
-				`import type { Create as CreateType, Decode as DecodeType, HasCodec as HasCodecType, Clone as CloneType, Check as CheckType, Errors as ErrorsType } from 'typebox/value'\n` +
-				`import type { applyCoercions as applyCoercionsType, coerceFormData as coerceFormDataType, coerceQuery as coerceQueryType, coerceRoot as coerceRootType, coerceStringToStructure as coerceStringToStructureType, coerceBody as coerceBodyType } from './coerce'\n` +
-				`import type { TypeBoxValidator as TypeBoxValidatorType, TypeBoxValidatorCache as TypeBoxValidatorCacheType, mayHaveFileType as mayHaveFileTypeType } from './validator'\n` +
-				`import type { Intersect as IntersectType } from './elysia/intersect'\n` +
-				`import type { hasTypes as hasTypesType } from './utils'\n` +
+				`import type { Decode as DecodeType, Check as CheckType, Errors as ErrorsType } from 'typebox/value'\n` +
+				`import type { createTypeBoxValidator as createTypeBoxValidatorType } from './create-validator'\n` +
+				`import type { compileMultiTypeBoxMember as compileMultiTypeBoxMemberType } from './multi'\n` +
+				`import type { coercesForSlot as coercesForSlotType } from './route-coerce'\n` +
+				`import type { expectedForSchema as expectedForSchemaType } from './expected'\n` +
+				`import type { gatherCookieConfig as gatherCookieConfigType } from './cookie-config'\n` +
+				`import type { collapseCoercionErrors as collapseCoercionErrorsType, findSchemaError as findSchemaErrorType } from './validation-error'\n` +
+				`import type { snapshotSchema as snapshotSchemaType, snapshotHookSchemas as snapshotHookSchemasType } from '../schema-snapshot'\n` +
+				`import type { getQueryParseChannels as getQueryParseChannelsType, schemaMediaKind as schemaMediaKindType, isMaybeEmptySchema as isMaybeEmptySchemaType } from './jit-schema'\n` +
 				`interface TypeboxModule {\n` +
 				`\tCompile: typeof CompileType\n` +
-				`\tCreate: typeof CreateType\n` +
 				`\tDecode: typeof DecodeType\n` +
-				`\tapplyCoercions: typeof applyCoercionsType\n` +
-				`\tTypeBoxValidator: typeof TypeBoxValidatorType\n` +
-				`\tTypeBoxValidatorCache: typeof TypeBoxValidatorCacheType\n` +
-				`\tcoerceFormData: typeof coerceFormDataType\n` +
-				`\tcoerceQuery: typeof coerceQueryType\n` +
-				`\tcoerceRoot: typeof coerceRootType\n` +
-				`\tcoerceStringToStructure: typeof coerceStringToStructureType\n` +
-				`\tcoerceBody: typeof coerceBodyType\n` +
-				`\thasTypes: typeof hasTypesType\n` +
-				`\tmayHaveFileType: typeof mayHaveFileTypeType\n` +
-				`\tHasCodec: typeof HasCodecType\n` +
-				`\tIntersect: typeof IntersectType\n` +
+				`\tcreateTypeBoxValidator: typeof createTypeBoxValidatorType\n` +
+				`\tcoercesForSlot: typeof coercesForSlotType\n` +
+				`\tcompileMultiTypeBoxMember: typeof compileMultiTypeBoxMemberType\n` +
+				`\texpectedForSchema: typeof expectedForSchemaType\n` +
+				`\tgatherCookieConfig: typeof gatherCookieConfigType\n` +
+				`\tfindSchemaError: typeof findSchemaErrorType\n` +
+				`\tcollapseCoercionErrors: typeof collapseCoercionErrorsType\n` +
+				`\tsnapshotSchema: typeof snapshotSchemaType\n` +
+				`\tsnapshotHookSchemas: typeof snapshotHookSchemasType\n` +
+				`\tgetQueryParseChannels: typeof getQueryParseChannelsType\n` +
+				`\tschemaMediaKind: typeof schemaMediaKindType\n` +
+				`\tisMaybeEmptySchema: typeof isMaybeEmptySchemaType\n` +
+				`\tclearTypeboxCaches: () => void\n` +
 				`\tRef: typeof RefType\n` +
-				`\tClone: typeof CloneType\n` +
 				`\tCheck: typeof CheckType\n` +
 				`\tErrors: typeof ErrorsType\n` +
 				`\twarmTypebox: () => void\n` +
 				`\tpreloadTypebox: () => Promise<void> | undefined\n` +
 				`}\n` +
 				`export * from './bridge-live'\n` +
-				`export declare let TypeBoxValidator: typeof TypeBoxValidatorType\n` +
-				`export type TypeBoxValidator<T extends TSchema = TAny> = TypeBoxValidatorType<T>\n` +
-				`export declare let TypeBoxValidatorCache: typeof TypeBoxValidatorCacheType\n` +
-				`export type TypeBoxValidatorCache = TypeBoxValidatorCacheType\n` +
 				`export declare function useTypebox(mod: TypeboxModule): void\n`
 		}
 	],

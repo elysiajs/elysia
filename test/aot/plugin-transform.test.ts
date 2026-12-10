@@ -151,10 +151,9 @@ describe('AOT plugin source transforms', () => {
 			const typed = hooks.transform('x', bridge, true)!
 			for (const line of [
 				`export * from './bridge-live'`,
-				'export declare let TypeBoxValidator: typeof TypeBoxValidatorType',
-				'export type TypeBoxValidator<T extends TSchema = TAny> = TypeBoxValidatorType<T>',
-				'export declare let TypeBoxValidatorCache: typeof TypeBoxValidatorCacheType',
-				'export type TypeBoxValidatorCache = TypeBoxValidatorCacheType',
+				'\tcreateTypeBoxValidator: typeof createTypeBoxValidatorType',
+				'\tsnapshotSchema: typeof snapshotSchemaType',
+				'\tgetQueryParseChannels: typeof getQueryParseChannelsType',
 				'export declare function useTypebox(mod: TypeboxModule): void'
 			])
 				expect(typed.split('\n')).toContain(line)

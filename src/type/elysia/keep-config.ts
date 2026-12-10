@@ -18,22 +18,19 @@ const mayCarryCookieConfig = (
 	seen = new Set<unknown>()
 ): boolean => {
 	if (!schema || typeof schema !== 'object' || seen.has(schema)) return false
-
 	seen.add(schema)
 
 	if (
 		schema.config !== undefined ||
 		schema.$ref !== undefined ||
-		schema['~kind'] === 'Deferred' ||
-		compositionKeys.some(
-			(key) =>
-				Array.isArray(schema[key]) &&
-				schema[key].some((member: unknown) =>
-					mayCarryCookieConfig(member, isProperty, seen)
-				)
-		)
+		schema['~kind'] === 'Deferred'
 	)
 		return true
+
+	for (const key of compositionKeys)
+		if (Array.isArray(schema[key]))
+			for (const member of schema[key])
+				if (mayCarryCookieConfig(member, isProperty, seen)) return true
 
 	// `for..in` like the walk, inherited fields included
 	if (!isProperty)

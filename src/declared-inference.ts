@@ -1,7 +1,7 @@
 // Not in sucrose.ts because of circular dependency
 import type { Sucrose } from './sucrose'
 
-const declarable = [
+export const inferenceKeys = [
 	'query',
 	'headers',
 	'body',
@@ -11,22 +11,25 @@ const declarable = [
 	'afterResponse'
 ] as const
 
+export const defaultInference = (fill = false): Sucrose.Inference => ({
+	query: fill,
+	headers: fill,
+	body: fill,
+	cookie: fill,
+	set: fill,
+	route: fill,
+	...(fill ? { afterResponse: true } : {})
+})
+
 export function declaredInference(fn: unknown) {
 	if (typeof fn !== 'function') return
 
 	const value = Object.getOwnPropertyDescriptor(fn, '~inference')?.value
 	if (value === null || typeof value !== 'object') return
 
-	const declared: Sucrose.Inference = {
-		query: false,
-		headers: false,
-		body: false,
-		cookie: false,
-		set: false,
-		route: false
-	}
+	const declared = defaultInference()
 
-	for (const field of declarable)
+	for (const field of inferenceKeys)
 		if (value[field] === true) declared[field] = true
 
 	return Object.freeze(declared)

@@ -1,5 +1,6 @@
 import type { AnyElysia } from '../../base'
-import type { AnyLocalHook } from '../../types'
+import type { ElysiaAdapter } from '../../adapter'
+import type { AnyLocalHook, CompiledHandler, InternalRoute } from '../../types'
 
 import { defaultAdapter } from '../../adapter/constants'
 import { frozenRootOf } from '../../generation'
@@ -9,19 +10,84 @@ import { declaredInference } from '../../declared-inference'
 import { isAsyncFunction, mayReturnPromise } from '../utils'
 import { deriveModes } from './utils'
 import { isResponseMap } from './frozen-validator'
+import { Reconstruct } from './reconstruct'
+import { resolveHandlerParams } from './params'
 import {
 	compositionKeys,
 	flattenChain,
 	fnv1a,
 	isNotEmpty,
+	nullObject,
 	refTargets
 } from '../../utils'
 
-import { Compiled, type ReplayImpl } from '../aot'
+import {
+	aotDriftMessage,
+	Compiled,
+	getRouteShape,
+	isResponseParam,
+	type FrozenHandler,
+	type ReplayImpl
+} from '../aot'
 
 // `Compiled.replay`: same entry as the walker, so also off the plain graph
 export { resolveHandlerParams } from './params'
 export { buildFrozenRouteValidator } from './frozen-validator'
+
+export function replayHandler(
+	reconstructed: FrozenHandler,
+	route: InternalRoute,
+	root: AnyElysia,
+	method: string,
+	path: string,
+	handler: unknown,
+	hook: AnyLocalHook | undefined,
+	adapter: ElysiaAdapter,
+	buildValidator: () => unknown,
+	compileLive: (
+		route: InternalRoute,
+		root: AnyElysia,
+		liveOnly: boolean
+	) => CompiledHandler,
+	warnDrift: (method: string, path: string) => void
+): CompiledHandler {
+	const shape = getRouteShape()?.(hook, handler, root)
+
+	// drifted or unprovable: compile live
+	if (!shape || reconstructed.k !== shape) {
+		let live: CompiledHandler
+		try {
+			live = compileLive(route, root, true)
+		} catch (cause) {
+			throw new Error(aotDriftMessage(method, path), { cause })
+		}
+
+		warnDrift(method, path)
+		return live
+	}
+
+	const aliases = reconstructed.a!
+	return reconstructed.f!(
+		handler,
+		...resolveHandlerParams(aliases, {
+			root,
+			parse: adapter.parse as any,
+			res: adapter.response as any,
+			hook: (hook ?? nullObject()) as any,
+			vali: aliases.some(
+				(name) => name === 'va' || isResponseParam(name)
+			)
+				? buildValidator()
+				: undefined,
+			cookieConfig: aliases.includes('cc')
+				? Reconstruct.cookie(hook!, root)
+				: undefined,
+			tracers: aliases.includes('tr')
+				? Reconstruct.trace(hook!, root)
+				: undefined
+		})
+	) as CompiledHandler
+}
 
 /**
  * The replay members read this copy's `Compiled` registry and error classes:
@@ -33,7 +99,9 @@ export function installReplay(compiled: typeof Compiled, impl: ReplayImpl) {
 			'[elysia-aot] `elysia` and `elysia/route-shape` resolve to different copies of elysia: check aliases and duplicate installs, or the `registerFrom` / `routeShapeFrom` options'
 		)
 
-	compiled.replay = impl
+	compiled.replay = impl.resolveHandlerParams
+		? { ...impl, replayHandler }
+		: impl
 }
 
 /**

@@ -385,3 +385,62 @@ describe('WebSocket connection', () => {
 		expect(ponged).toBe(true)
 	})
 })
+
+// A plugin pinned to an older elysia copy registers its own provider, which only
+// has the methods below. Core must route, match and serve WS through just these
+describe('WebSocket provider from an older copy', () => {
+	const legacyWebsocket = (options?: Record<string, unknown>) => {
+		const current = (websocket() as any)['~ext'].capability.ws.provider
+		const id = current.id + '#legacy'
+		const app = new Elysia({ name: 'legacy-websocket', seed: id })
+		;(app as any)['~ext'] = {
+			capability: {
+				ws: {
+					provider: {
+						id,
+						buildWSRoute: current.buildWSRoute,
+						buildGlobalWSHandler: current.buildGlobalWSHandler,
+						resolveOptions: current.resolveOptions,
+						accumulateOptions: current.accumulateOptions,
+						declaredOptions: current.declaredOptions
+					},
+					options: options && [
+						{ depth: 0, value: options, origin: id }
+					]
+				}
+			}
+		}
+
+		return app
+	}
+
+	it('serves static and dynamic WS routes, then stops', async () => {
+		const app = new Elysia()
+			.use(legacyWebsocket({ idleTimeout: 30 }))
+			.ws('/ws', {
+				message(ws, message) {
+					ws.send('static:' + message)
+				}
+			})
+			.ws('/room/:id', {
+				message(ws, message) {
+					ws.send(ws.params.id + ':' + message)
+				}
+			})
+			.listen(0)
+
+		const staticWs = newWebsocket(app.server!)
+		await wsOpen(staticWs)
+		const staticReply = wsMessage(staticWs)
+		staticWs.send('hi')
+		expect((await staticReply).data).toBe('static:hi')
+
+		const roomWs = newWebsocket(app.server!, '/room/1')
+		await wsOpen(roomWs)
+		const roomReply = wsMessage(roomWs)
+		roomWs.send('hi')
+		expect((await roomReply).data).toBe('1:hi')
+
+		await app.stop(true)
+	})
+})

@@ -3,6 +3,7 @@ import { type readFile as ReadFile, type stat as Stat } from 'fs/promises'
 import type { BunFile } from 'bun'
 
 import { isBun } from './constants'
+import { isElysiaFile, markElysiaFile } from './file-brand'
 
 const text = 'text/'
 const application = 'application/'
@@ -78,9 +79,14 @@ function warnMissing() {
 }
 
 export class ElysiaFile {
+	static {
+		Object.defineProperty(this, 'name', { value: 'ElysiaFile' })
+	}
+
 	readonly #value?: BunFile
 
 	constructor(public path: string) {
+		markElysiaFile(this)
 		if (isBun) this.#value = Bun.file(path)
 		else {
 			// Browser
@@ -117,11 +123,11 @@ export class ElysiaFile {
 	}
 
 	/**
-	 * Brand check on the private field: true for subclasses, and unlike
+	 * Brand check on the WeakSet: true for subclasses, and unlike
 	 * `instanceof` it never walks the prototype chain, so no user trap runs
 	 */
 	static isElysiaFile(value: unknown): value is ElysiaFile {
-		return typeof value === 'object' && value !== null && #value in value
+		return isElysiaFile(value)
 	}
 
 	get stats() {
@@ -173,5 +179,3 @@ export class ElysiaFile {
 		)
 	}
 }
-
-Object.defineProperty(ElysiaFile, 'name', { value: 'ElysiaFile' })

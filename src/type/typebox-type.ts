@@ -20,6 +20,7 @@ import type {
 } from 'typebox/type'
 
 import { syncRequire } from './sync-require'
+import { typeNamespace } from './typebox-type-require'
 
 export interface TypeboxTypeNamespaces {
 	type: typeof import('typebox/type')
@@ -52,9 +53,11 @@ function resolveNamespaces(): TypeboxTypeNamespaces {
 	/* eslint-disable @typescript-eslint/no-require-imports -- lazy load bundlers can follow */
 	if (typeof require === 'function')
 		try {
+			const system = require('./typebox-system-lite')
+
 			return {
-				type: require('typebox/type'),
-				system: require('./typebox-system-lite')
+				type: typeNamespace(system.Memory),
+				system
 			}
 		} catch {}
 
@@ -123,10 +126,19 @@ export let Required: typeof RequiredType = stub(() => Required)
 export let Undefined: typeof UndefinedType = stub(() => Undefined)
 export let Unsafe: typeof UnsafeType = stub(() => Unsafe)
 
+let defaultSettingsApplied = false
+
+export function applyDefaultSettings(
+	settings: TypeboxTypeNamespaces['system']['Settings']
+) {
+	if (defaultSettingsApplied) return
+	defaultSettingsApplied = true
+	settings.Set({ unionPrioritySort: false })
+}
+
 export function injectTypeboxType(typebox: TypeboxTypeNamespaces) {
 	// Elysia's default is applied on first materialization only: a
 	// reinjection must never clobber a user's later `Settings.Set`
-	const first = namespaces === undefined
 	namespaces = typebox
 
 	Codec = typebox.type.Codec
@@ -148,5 +160,5 @@ export function injectTypeboxType(typebox: TypeboxTypeNamespaces) {
 	Undefined = typebox.type.Undefined
 	Unsafe = typebox.type.Unsafe
 
-	if (first) typebox.system.Settings.Set({ unionPrioritySort: false })
+	applyDefaultSettings(typebox.system.Settings)
 }

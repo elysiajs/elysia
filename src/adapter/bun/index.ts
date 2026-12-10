@@ -6,8 +6,11 @@ import { buildRouteTable, routeRow, RouteFlag } from '../../route-table'
 import {
 	flattenChain,
 	getLoosePath,
+	isEmpty,
 	isHTMLBundle,
 	isSocketQuiet,
+	isThenable,
+	list,
 	nullObject,
 	throwLifecycleErrors
 } from '../../utils'
@@ -18,6 +21,13 @@ import { preloadTypebox } from '../../type/bridge'
 
 import type { AnyElysia } from '../../base'
 import type { BunHTMLBundlelike, GracefulHandler } from '../../types'
+import type {
+	WebSocketHandler,
+	WSCapability,
+	WSOptions
+} from '../../ws/types'
+
+const SKIP_PROMOTION = '[Elysia] Native static promotion was skipped:'
 
 type LifecycleStop = (
 	closeActiveConnections?: boolean,
@@ -57,6 +67,69 @@ interface WSLifecycle {
 	): T
 }
 
+// only methods every `elysia/websocket` copy has, so an older provider still listens
+function createWSListenSession(bound: WSOptions | undefined) {
+	let lifecycle: WSLifecycle | undefined
+
+	return {
+		initial: bound ? { ...bound, message() {} } : undefined,
+		get closing() {
+			return lifecycle?.closing === true
+		},
+		build(
+			provider: WSCapability,
+			config: WSOptions | undefined,
+			run: WSLifecycle['run']
+		) {
+			const handler = provider.buildGlobalWSHandler()
+			const setter = Object.getOwnPropertyDescriptor(
+				handler,
+				'~lifecycle'
+			)?.set
+			if (setter) {
+				lifecycle = { closing: false, sockets: new Set(), run }
+				setter.call(handler, lifecycle)
+			}
+
+			return {
+				websocket: config ? Object.assign(handler, config) : handler,
+				drifted: !!bound && !Bun.deepEquals(bound, config ?? {})
+			}
+		},
+		async settle(errors: unknown[]) {
+			if (!lifecycle) return true
+
+			lifecycle.closing = true
+			let failed = false
+			do {
+				for (const socket of lifecycle.sockets)
+					if (socket.readyState < 3)
+						try {
+							socket.terminate()
+						} catch (error) {
+							errors.push(error)
+							failed = true
+						}
+
+				if (failed) return false
+				await Bun.sleep(1)
+
+				const abandon = lifecycle.abandon === true
+				for (const socket of lifecycle.sockets)
+					if (abandon || isSocketQuiet(socket)) {
+						delete socket.data['~lifecycleRun']
+						lifecycle.sockets.delete(socket)
+					}
+			} while (lifecycle.sockets.size)
+
+			return true
+		},
+		abandon() {
+			if (lifecycle) lifecycle.abandon = true
+		}
+	}
+}
+
 function runLifecycle<T, Args extends unknown[]>(
 	epoch: LifecycleEpoch,
 	callback: (...args: Args) => T,
@@ -85,47 +158,8 @@ function releaseLifecycle(
 ) {
 	delete ext.stop
 	delete ext.cleanupEpoch
-	if (createdExt && app['~ext'] === ext && !Object.keys(ext).length)
+	if (createdExt && app['~ext'] === ext && isEmpty(ext))
 		app['~ext'] = undefined
-}
-
-async function waitForServerRequests(
-	server: ReturnType<typeof Bun.serve>,
-	abandoned: () => boolean
-) {
-	while (server.pendingRequests && !abandoned()) await Bun.sleep(1)
-}
-
-async function settleServerWebSockets(
-	lifecycle: WSLifecycle | undefined,
-	errors: unknown[]
-) {
-	if (!lifecycle) return true
-
-	lifecycle.closing = true
-	let failed = false
-	do {
-		for (const socket of lifecycle.sockets)
-			if (socket.readyState < 3)
-				try {
-					socket.terminate()
-				} catch (error) {
-					errors.push(error)
-					failed = true
-				}
-
-		if (failed) return false
-		await Bun.sleep(1)
-
-		const abandon = lifecycle.abandon === true
-		for (const socket of lifecycle.sockets)
-			if (abandon || isSocketQuiet(socket)) {
-				delete socket.data['~lifecycleRun']
-				lifecycle.sockets.delete(socket)
-			}
-	} while (lifecycle.sockets.size)
-
-	return true
 }
 
 /**
@@ -148,14 +182,8 @@ const withOrigin =
 		}
 	}
 
-const isNativeStaticMethod = (method: string) =>
-	method === 'GET' ||
-	method === 'POST' ||
-	method === 'PUT' ||
-	method === 'DELETE' ||
-	method === 'PATCH' ||
-	method === 'HEAD' ||
-	method === 'OPTIONS'
+const isNativeStaticMethod = (m: string) =>
+	/^(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)$/.test(m)
 
 export { isHTMLBundle }
 
@@ -164,30 +192,28 @@ type NativeRoutes = Record<string, Record<string, unknown>>
 // `/a/:id?` answers `/a` and `/a/:id`; Bun has no optional segment
 function expandOptional(path: string): string[] {
 	const at = path.indexOf('?')
-	if (at === -1) return [path]
+	if (at < 0) return [path]
 
-	const start = path.lastIndexOf('/', at)
 	const rest = path.slice(at + 1)
 
 	return [
-		...expandOptional(path.slice(0, start) + rest),
+		...expandOptional(path.slice(0, path.lastIndexOf('/', at)) + rest),
 		...expandOptional(path.slice(0, at) + rest)
-	].map((variant) => variant || '/')
+	].map((v) => v || '/')
 }
 
 function isNativePath(path: string) {
 	const names = new Set<string>()
-	const segments = path.split('/')
+	const segs = path.split('/')
 
-	for (let i = 0; i < segments.length; i++) {
-		const segment = segments[i]!
+	for (let i = 0; i < segs.length; i++) {
+		const s = segs[i]!
 
-		if (segment.indexOf('*') !== -1) {
-			if (segment !== '*' || i !== segments.length - 1) return false
-		} else if (segment.indexOf(':') !== -1) {
-			if (!/^:[A-Za-z_$][\w$]*$/.test(segment)) return false
-			if (names.has(segment)) return false
-			names.add(segment)
+		if (s.includes('*')) {
+			if (s !== '*' || i !== segs.length - 1) return false
+		} else if (s.includes(':')) {
+			if (!/^:[A-Za-z_$][\w$]*$/.test(s) || names.has(s)) return false
+			names.add(s)
 		}
 	}
 
@@ -237,12 +263,6 @@ export function collectNativeRoutes(
 	}
 
 	const { method: methods, path: paths, handler: handlers, flags } = table
-	const isPromotable = (h: unknown) =>
-		promoteResponses &&
-		typeof h !== 'function' &&
-		!(h instanceof Error) &&
-		!(h instanceof Promise)
-
 	const strictPath = app['~config']?.strictPath === true
 	const routeIndex = new Map<string, Map<string, number>>()
 
@@ -273,7 +293,8 @@ export function collectNativeRoutes(
 			continue
 		}
 
-		if (bundle || isPromotable(h)) hasCandidate = true
+		if (bundle || (promoteResponses && typeof h !== 'function'))
+			hasCandidate = true
 
 		const path = paths[i]
 		let pathsByMethod = routeIndex.get(method)
@@ -281,7 +302,7 @@ export function collectNativeRoutes(
 
 		pathsByMethod.set(path, i)
 
-		if (!strictPath && (flags[i] & RouteFlag.Encode) !== 0) {
+		if (!strictPath && flags[i] & RouteFlag.Encode) {
 			const encoded = encodeURI(path)
 			if (encoded !== path && !pathsByMethod.has(encoded))
 				pathsByMethod.set(encoded, -1)
@@ -295,29 +316,28 @@ export function collectNativeRoutes(
 		(((routes ??= nullObject())[path] ??= nullObject())[method] = value)
 
 	if (hasCandidate)
-		for (let i = 0; i < length; i++) {
-			const method = methods[i]
-			const pathsByMethod = routeIndex.get(method)
-			const path = paths[i]
-			if (pathsByMethod?.get(path) !== i) continue
+		for (const [method, byMethod] of routeIndex)
+			for (const [path, i] of byMethod) {
+				if (i < 0) continue
 
-			const h = handlers[i]
-			const value = isHTMLBundle(h)
-				? h
-				: isPromotable(h)
-					? buildNativeStaticResponse(routeRow(table, i), app)
-					: undefined
-			if (!value) continue
+				const h = handlers[i]
+				const value = isHTMLBundle(h)
+					? h
+					: promoteResponses && typeof h !== 'function'
+						? buildNativeStaticResponse(routeRow(table, i), app)
+						: undefined
+				if (!value) continue
 
-			const needsEncode = (flags[i] & RouteFlag.Encode) !== 0
-			add(method, needsEncode ? encodeURI(path) : path, value)
+				const needsEncode = !!(flags[i] & RouteFlag.Encode)
+				const encode = (p: string) => (needsEncode ? encodeURI(p) : p)
+				add(method, encode(path), value)
 
-			if (!strictPath) {
-				const loose = getLoosePath(path)
-				if (loose !== path && !pathsByMethod.has(loose))
-					add(method, needsEncode ? encodeURI(loose) : loose, value)
+				if (!strictPath) {
+					const loose = getLoosePath(path)
+					if (loose !== path && !byMethod.has(loose))
+						add(method, encode(loose), value)
+				}
 			}
-		}
 
 	if (!dynamic) return routes
 
@@ -437,8 +457,10 @@ export const BunAdapter = createAdapter({
 		const wsProvider = app['~hasWS']
 			? app['~ext']?.capability?.ws?.provider
 			: undefined
-		const wsBound = wsProvider?.declaredOptions(app as AnyElysia)
-		if (wsBound) serve.websocket = { ...wsBound, message() {} }
+		let wsSession = wsProvider
+			? createWSListenSession(wsProvider.declaredOptions(app as AnyElysia))
+			: undefined
+		if (wsSession?.initial) serve.websocket = wsSession.initial
 
 		const server = (app.server = Bun.serve(
 			serve.routes || serve.error || htmlRoutes
@@ -454,9 +476,9 @@ export const BunAdapter = createAdapter({
 		// the build's limits differ from the ones a parked upgrade would keep
 		let wsDrifted = false
 		let shutdownAttempt: Promise<void> | undefined
-		let wsLifecycle: WSLifecycle | undefined
 		let modulesReady: Promise<void> | undefined
 		let setupsSettled: Promise<PromiseSettledResult<unknown>[]> | undefined
+		const epoch: LifecycleEpoch = { setup: false, invoking: false }
 
 		const build = () => {
 			const fetch = app.fetch
@@ -465,19 +487,10 @@ export const BunAdapter = createAdapter({
 			try {
 				routes = collectNativeRoutes(app as AnyElysia, handoff, true)
 			} catch (error) {
-				console.warn(
-					'[Elysia] Native static promotion was skipped:',
-					error
-				)
+				console.warn(SKIP_PROMOTION, error)
 			}
 
-			let websocket:
-				| (NonNullable<
-						ReturnType<typeof resolvedWsOf>
-				  >['provider'] extends { buildGlobalWSHandler(): infer R }
-						? R
-						: never)
-				| undefined
+			let websocket: WebSocketHandler<any> | undefined
 
 			if (app['~hasWS']) {
 				const resolved = resolvedWsOf(app as AnyElysia)
@@ -486,29 +499,14 @@ export const BunAdapter = createAdapter({
 						'[Elysia] internal: WebSocket routes are present but no capability provider was resolved'
 					)
 
-				wsDrifted =
-					!!wsBound && !Bun.deepEquals(wsBound, resolved.config ?? {})
-
-				const handler = resolved.provider.buildGlobalWSHandler()
-				websocket = resolved.config
-					? Object.assign(handler, resolved.config)
-					: handler
-
-				const setter = Object.getOwnPropertyDescriptor(
-					handler,
-					'~lifecycle'
-				)?.set
-				if (setter) {
-					wsLifecycle = {
-						closing: false,
-						sockets: new Set(),
-						run: runLifecycle.bind(
-							null,
-							epoch
-						) as WSLifecycle['run']
-					}
-					setter.call(handler, wsLifecycle)
-				}
+				wsSession ??= createWSListenSession(undefined)
+				const ws = wsSession.build(
+					resolved.provider,
+					resolved.config,
+					runLifecycle.bind(null, epoch) as any
+				)
+				wsDrifted = ws.drifted
+				websocket = ws.websocket
 			}
 
 			return { fetch, routes, websocket }
@@ -532,7 +530,6 @@ export const BunAdapter = createAdapter({
 		const epochCleanup: GracefulHandler<any>[] = []
 		const createdExt = app['~ext'] === undefined
 		const ext = (app['~ext'] ??= nullObject())
-		const epoch: LifecycleEpoch = { setup: false, invoking: false }
 
 		const registerCleanup = (
 			handler: GracefulHandler<any> | GracefulHandler<any>[]
@@ -542,8 +539,7 @@ export const BunAdapter = createAdapter({
 					'[Elysia] .onStop() called after its onStart epoch settled'
 				)
 
-			if (Array.isArray(handler)) epochCleanup.push(...handler)
-			else epochCleanup.push(handler)
+			epochCleanup.push(...list(handler))
 
 			return true
 		}
@@ -588,36 +584,34 @@ export const BunAdapter = createAdapter({
 			}
 		}
 
-		const isAbandoned = () => abandoned
-
 		const quiesce = async (force: boolean) => {
 			const errors: unknown[] = []
 
-			if (!published) {
+			if (!published || (force && !idleRequired && !wsSession?.closing)) {
 				const stopped = await nativeStop(true, errors)
-				return { errors, releasable: stopped, safe: true }
-			}
-
-			if (force && !idleRequired && !wsLifecycle?.closing) {
-				const stopped = await nativeStop(true, errors)
-				return { errors, releasable: stopped, safe: stopped }
+				return {
+					errors,
+					releasable: stopped,
+					safe: !published || stopped
+				}
 			}
 
 			const gateFailure = gate()
 			if (gateFailure) errors.push(gateFailure.error)
 
-			let socketsSettled = await settleServerWebSockets(
-				wsLifecycle,
-				errors
-			)
+			let socketsSettled = await (wsSession
+				? wsSession.settle(errors)
+				: true)
 			// Let a publishing callback unwind and claim force rollback.
 			await Promise.resolve()
 
 			let close =
 				forceRequested || gateFailure !== undefined || !socketsSettled
+			const drainPending = async () => {
+				while (server.pendingRequests && !abandoned) await Bun.sleep(1)
+			}
 
-			if (!close && nativeStopped)
-				await waitForServerRequests(server, isAbandoned)
+			if (!close && nativeStopped) await drainPending()
 
 			idleRequired = true
 			let stopped = true
@@ -626,36 +620,26 @@ export const BunAdapter = createAdapter({
 
 				stopped = await nativeStop(close, errors)
 				if (stopped) {
-					if (socketsSettled)
-						socketsSettled = await settleServerWebSockets(
-							wsLifecycle,
-							errors
-						)
+					if (socketsSettled && wsSession)
+						socketsSettled = await wsSession.settle(errors)
 
 					continue
 				}
 
 				if (close) break
 
-				await waitForServerRequests(server, isAbandoned)
+				await drainPending()
 				close = true
 			}
 
 			let idleClosed = true
 			if (idleRequired) {
-				const closeIdle = (
-					server as typeof server & {
-						closeIdleConnections?(): void
-					}
-				).closeIdleConnections
-
-				if (closeIdle)
-					try {
-						closeIdle.call(server)
-					} catch (error) {
-						errors.push(error)
-						idleClosed = false
-					}
+				try {
+					;(server as any).closeIdleConnections?.()
+				} catch (error) {
+					errors.push(error)
+					idleClosed = false
+				}
 
 				if (idleClosed && !gateFailure) idleRequired = false
 			}
@@ -682,14 +666,11 @@ export const BunAdapter = createAdapter({
 
 				try {
 					const result = runLifecycle(epoch, onSetup[i], app)
-					if (
-						result &&
-						typeof (result as Promise<unknown>).then === 'function'
-					)
+					if (isThenable(result))
 						(pendingSetups ??= []).push(Promise.resolve(result))
 				} catch (error) {
 					if (!pendingSetups) epoch.setup = false
-					stop(true, { error }).catch(() => {})
+					failStop(error).catch(() => {})
 					throw error
 				}
 			}
@@ -704,14 +685,17 @@ export const BunAdapter = createAdapter({
 			epoch.setup = false
 		}
 
+		const failStop = (error: unknown) => stop(true, { error })
+
 		const stop: LifecycleStop = (
 			closeActiveConnections?: boolean,
 			failure?: { error: unknown }
 		) => {
 			const reentrant = epoch.invoking
+			const forcing = closeActiveConnections === true
 
 			if (failure) startupFailure ??= failure
-			if (closeActiveConnections === true) {
+			if (forcing) {
 				force.resolve()
 				if (!failure) abandon.resolve()
 				if (!forceDone) forceRequested = true
@@ -722,9 +706,9 @@ export const BunAdapter = createAdapter({
 
 			let outcome: Promise<void>
 			if (shutdownAttempt) {
-				if (closeActiveConnections === true && !forceDone) {
+				if (forcing && !forceDone) {
 					abandoned = true
-					if (wsLifecycle) wsLifecycle.abandon = true
+					wsSession?.abandon()
 				}
 
 				outcome = shutdownAttempt
@@ -757,16 +741,14 @@ export const BunAdapter = createAdapter({
 							])
 
 							if (!setupResults) abandonedSetups = setupsSettled
-							else if (!startupFailure)
-								for (let i = 0; i < setupResults.length; i++) {
-									const result = setupResults[i]
-									if (result.status === 'rejected') {
-										startupFailure = {
-											error: result.reason
-										}
-										break
-									}
-								}
+							else if (!startupFailure) {
+								const failed = setupResults.find(
+									(r): r is PromiseRejectedResult =>
+										r.status === 'rejected'
+								)
+								if (failed)
+									startupFailure = { error: failed.reason }
+							}
 						}
 						epoch.setup = false
 
@@ -783,28 +765,18 @@ export const BunAdapter = createAdapter({
 						}
 
 						if (!cleanupCompleted) {
-							const persistentCleanup = ext.cleanup ?? []
-							const persistentCleanupLength =
-								persistentCleanup.length
+							const handlers = [
+								...(ext.cleanup ?? []),
+								...epochCleanup
+							]
+							if (startupFailure) handlers.reverse()
 
-							const length =
-								persistentCleanupLength + epochCleanup.length
-
-							for (let n = 0; n < length; n++) {
-								const i = startupFailure ? length - 1 - n : n
-
-								const handler =
-									i < persistentCleanupLength
-										? persistentCleanup[i]
-										: epochCleanup[
-												i - persistentCleanupLength
-											]
+							for (const handler of handlers)
 								try {
 									await runLifecycle(epoch, handler, app)
 								} catch (error) {
 									;(cleanupFailures ??= []).push(error)
 								}
-							}
 
 							cleanupCompleted = true
 							epochCleanup.length = 0
@@ -848,11 +820,11 @@ export const BunAdapter = createAdapter({
 		}
 		ext.stop = stop
 
+		const stale = () =>
+			app.server !== server ? (requestReady.resolve(), true) : false
+
 		const publish = () => {
-			if (app.server !== server) {
-				requestReady.resolve()
-				return
-			}
+			if (stale()) return
 
 			try {
 				const built = build()
@@ -868,10 +840,7 @@ export const BunAdapter = createAdapter({
 					if (!serve.routes) throw error
 
 					delete serve.routes
-					console.warn(
-						'[Elysia] Native static promotion was skipped:',
-						error
-					)
+					console.warn(SKIP_PROMOTION, error)
 
 					try {
 						server.reload(serve)
@@ -895,10 +864,7 @@ export const BunAdapter = createAdapter({
 
 		const start = () => {
 			modulesReady = undefined
-			if (app.server !== server) {
-				requestReady.resolve()
-				return
-			}
+			if (stale()) return
 
 			const setupReady = setup()
 			if (setupReady) return setupReady.then(publish)
@@ -913,13 +879,13 @@ export const BunAdapter = createAdapter({
 
 			;(preload ? Promise.all([modules, preload]) : modules)
 				.then(start)
-				.catch((error) => stop(true, { error }))
+				.catch(failStop)
 				.catch((error) => {
 					console.error('[Elysia] listen() failed:', error)
 					if (typeof process !== 'undefined') process.exitCode = 1
 				})
 		} catch (error) {
-			stop(true, { error }).catch(console.error)
+			failStop(error).catch(console.error)
 
 			throw error
 		}

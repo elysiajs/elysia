@@ -68,9 +68,9 @@ export function Cookie(
 		if (inner)
 			for (const key of COOKIE_OPTION_KEYS) {
 				const value = inner[key]
-				const own = config[key]
-
 				if (value === undefined) continue
+
+				const own = config[key]
 				if (own === undefined) config[key] = value
 				else if (key === 'sign')
 					config.sign =

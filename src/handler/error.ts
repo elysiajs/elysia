@@ -4,28 +4,23 @@ import {
 	NotFound,
 	type ValidationError,
 	ElysiaStatus,
-	HTTPError,
+	type HTTPError,
+	defineData,
+	isHTTPError,
 	isProduction,
 	internalServerErrorResponse,
 	internalServerErrorBodyString,
 	problemBody,
 	titleOf,
+	validationProblemBase,
 	PROBLEM_JSON
 } from '../error'
 import { StatusMap } from '../constants'
-import { EmptyObject, isNotEmpty, isPlainObject } from '../utils'
+import { EmptyObject, isNotEmpty, isPlainObject, isThenable } from '../utils'
 import { materializeSetHeaders } from '../adapter/utils'
 
 import type { Context } from '../context'
 import type { AppHook } from '../types'
-
-const defineQuery = (context: Context, value: unknown) =>
-	Object.defineProperty(context, 'query', {
-		value,
-		writable: true,
-		enumerable: true,
-		configurable: true
-	})
 
 // one descriptor for every error: per-error closures cost ~150 B a response
 // and drop the context to dictionary mode on V8
@@ -34,12 +29,12 @@ const lazyQuery = {
 	enumerable: true,
 	get(this: any) {
 		const value = parseQueryFromURL(this.request.url, this.qi)
-		defineQuery(this, value)
+		defineData(this, 'query', value)
 
 		return value
 	},
 	set(this: any, value: unknown) {
-		defineQuery(this, value)
+		defineData(this, 'query', value)
 	}
 }
 
@@ -99,7 +94,7 @@ export const claimsProblemType = (error: any, type: unknown) =>
 	typeof type === 'string'
 		? error?.['~verr'] !== true &&
 			error?.constructor?.name !== 'ValidationError'
-		: error instanceof HTTPError
+		: isHTTPError(error)
 
 export function adoptErrorType(result: any, error: any) {
 	const body = result?.response
@@ -126,6 +121,10 @@ export function adoptErrorType(result: any, error: any) {
 	)
 }
 
+const default500 = (set: Context['set']) => {
+	if (set.status === undefined || set.status === 200) set.status = 500
+}
+
 // Response served once every error hook has declined the error
 function fallbackResponse(
 	context: Context,
@@ -143,18 +142,13 @@ function fallbackResponse(
 			r = error.toResponse()
 		} catch {}
 
-	if (r instanceof Promise)
-		return r.then(
-			(resolved) =>
-				resolved instanceof Response
-					? mapResponse(resolved, context.set, context)
-					: fallbackErrorResponse(context, error, mapResponse),
-			() => fallbackErrorResponse(context, error, mapResponse)
-		)
+	const fallback = () => fallbackErrorResponse(context, error, mapResponse)
+	const respond = (v: unknown) =>
+		v instanceof Response
+			? mapResponse(v, context.set, context)
+			: fallback()
 
-	if (r instanceof Response) return mapResponse(r, context.set, context)
-
-	return fallbackErrorResponse(context, error, mapResponse)
+	return r instanceof Promise ? r.then(respond, fallback) : respond(r)
 }
 
 export const resolveStatus = (status: unknown) =>
@@ -287,8 +281,10 @@ export function fallbackErrorResponse(
 		context?: Context
 	) => unknown
 ): unknown {
+	const send = (value: unknown) => mapResponse(value, context.set, context)
+
 	if (error instanceof ElysiaStatus || error instanceof Response)
-		return mapResponse(error, context.set, context)
+		return send(error)
 
 	const self = (error ?? {}) as HTTPError & {
 		readonly value?: unknown
@@ -297,7 +293,7 @@ export function fallbackErrorResponse(
 	const status = self.status
 		? errorStatus(self.status)
 		: resolveStatus(self.status)
-	const owned = error instanceof HTTPError
+	const owned = isHTTPError(error)
 	// Read once: what the claim is checked on is what gets served
 	const type: unknown = self.type
 	const claimsProblem = claimsProblemType(error, type)
@@ -311,35 +307,27 @@ export function fallbackErrorResponse(
 	// Only this copy's HTTPError: another Error's `headers` may be an HTTP
 	// client's copy of an upstream response (openai v4's APIError), so it is
 	// not even read
-	function mergeHeaders() {
+	const mergeHeaders = () => {
 		const headers = owned && self.headers
 		if (headers) Object.assign(materializeSetHeaders(context.set), headers)
 	}
 
 	// Legacy lane: what an error that never self-described has always served
 	const legacy = (): unknown => {
-		if (error?.status)
-			return mapResponse(
-				statusFallbackBody(error, status),
-				context.set,
-				context
-			)
+		if (error?.status) return send(statusFallbackBody(error, status))
 
-		if (
-			error?.message != null &&
-			(context.set.status === undefined || context.set.status === 200)
-		)
-			context.set.status = 500
+		if (error?.message != null) default500(context.set)
 
-		return mapResponse(
-			internalServerErrorResponse(error),
-			context.set,
-			context
-		)
+		return send(internalServerErrorResponse(error))
 	}
 
 	// read past `value`: a response it served never runs `extension`
 	let members: Record<string, unknown> | undefined
+	const sendProblem = (
+		detail: unknown,
+		code = claimsProblem,
+		ext = members
+	) => send(problemOf(self, type, detail, served, code, ext))
 
 	const serveMessage = () => {
 		if (!claimsProblem) return legacy()
@@ -347,19 +335,10 @@ export function fallbackErrorResponse(
 		mergeHeaders()
 
 		// A masked 5xx `detail` names the status it serves, as `title` does
-		return mapResponse(
-			problemOf(
-				self,
-				type,
-				// an extension's `detail` wins over the message
-				members?.detail ??
-					statusFallbackBody(error, served, titleOf(served), true),
-				served,
-				claimsProblem,
-				members
-			),
-			context.set,
-			context
+		return sendProblem(
+			// an extension's `detail` wins over the message
+			members?.detail ??
+				statusFallbackBody(error, served, titleOf(served), true)
 		)
 	}
 
@@ -384,76 +363,42 @@ export function fallbackErrorResponse(
 
 				mergeHeaders()
 
-				return mapResponse(resolved, context.set, context)
+				return send(resolved)
 			}, failed)
 
 		mergeHeaders()
 
-		return mapResponse(
-			key === 'value'
-				? annotation
-				: problemOf(
-						self,
-						type,
-						annotation,
-						served,
-						claimsProblem,
-						members
-					),
-			context.set,
-			context
-		)
+		return key === 'value' ? send(annotation) : sendProblem(annotation)
 	}
 
 	// the error's own body failed to build (a throwing custom `error`
 	// callback): response validation stays a masked 500, reading nothing
 	// more from the error
 	if (error?.['~verr'] === true)
-		return mapResponse(
+		return send(
 			error.type === 'response'
 				? internalServerErrorResponse(undefined)
-				: new ElysiaStatus(
-						422,
-						problemBody({
-							type: 'validation',
-							code: 'validation',
-							title: 'Validation Error',
-							status: 422
-						}),
-						{ 'content-type': PROBLEM_JSON }
-					),
-			context.set,
-			context
+				: new ElysiaStatus(422, problemBody(validationProblemBase), {
+						'content-type': PROBLEM_JSON
+					})
 		)
 
+	const errorWithStatus = error instanceof Error && typeof status === 'number'
 	if (
 		owned ||
-		(error instanceof Error &&
-			typeof status === 'number' &&
-			status >= 100 &&
-			!(isProduction() && status >= 500))
+		(errorWithStatus && status >= 100 && !(isProduction() && status >= 500))
 	)
 		return serveAnnotation('value')
 
-	if (
-		claimsProblem &&
-		error instanceof Error &&
-		typeof status === 'number' &&
-		status >= 500
-	)
-		return mapResponse(
-			problemOf(self, type, titleOf(status), status, false),
-			context.set,
-			context
-		)
+	if (claimsProblem && errorWithStatus && status >= 500)
+		return sendProblem(titleOf(status), false, undefined)
 
 	return legacy()
 }
 
 export function applyErrorStatus(context: Context, error: any) {
 	if (error?.status) context.set.status = errorStatus(error.status)
-	else if (context.set.status === undefined || context.set.status === 200)
-		context.set.status = 500
+	else default500(context.set)
 }
 
 type Sign = ((set: Context['set']) => unknown) | undefined
@@ -497,10 +442,11 @@ export function createErrorHandler(
 		result: unknown,
 		sign: Sign
 	) => {
+		const mapper = map(sign)
 		if (result === undefined)
 			return cachedNotFound && !sign && isPristineNotFound(context, error)
 				? getNotFound()
-				: fallbackResponse(context, error, map(sign))
+				: fallbackResponse(context, error, mapper)
 
 		// a returned error is served as one no hook answers, at its own status
 		if (result instanceof Error) {
@@ -508,15 +454,14 @@ export function createErrorHandler(
 			context.error = result
 			context.set.status = errorStatus((result as any).status)
 
-			return fallbackResponse(context, result, map(sign))
+			return fallbackResponse(context, result, mapper)
 		}
 
 		if (result instanceof ElysiaStatus || result instanceof Response)
 			context.set.status = result.status
-		else if (context.set.status === undefined || context.set.status === 200)
-			context.set.status = 500
+		else default500(context.set)
 
-		return map(sign)(adoptErrorType(result, error), context.set, context)
+		return mapper(adoptErrorType(result, error), context.set, context)
 	}
 
 	const signed = (context: Context, response: unknown) =>
@@ -532,7 +477,7 @@ export function createErrorHandler(
 	) => {
 		const response = serve(context, error, result, sign) as any
 
-		return typeof response?.then === 'function'
+		return isThenable(response)
 			? Promise.resolve(response).then((response) =>
 					signed(context, response)
 				)
@@ -548,7 +493,7 @@ export function createErrorHandler(
 		for (; i < total; i++) {
 			const result = onErrors![i](context as any)
 
-			if (typeof (result as any)?.then === 'function')
+			if (isThenable(result))
 				// eslint-disable-next-line sonarjs/function-inside-loop -- continuation for the hook at index i
 				return Promise.resolve(result).then((result) =>
 					result === undefined

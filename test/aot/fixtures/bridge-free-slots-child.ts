@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 
 import { type CapturedValidator } from '../../../src/compile/aot'
 import { buildFrozenRouteValidator } from '../../../src/compile/handler/frozen-validator'
-import { hasTypes } from '../../../src/type/bridge'
+import { coercesForSlot } from '../../../src/type/bridge'
 import { claimManifest, materialise } from '../_manifest'
 
 // Leaf coercion imports avoid the type barrel that wires the bridge.
@@ -17,7 +17,7 @@ const out = (tag: string, data: unknown) =>
 
 // The bridge must remain unwired for this process to isolate frozen reconstruction.
 try {
-	hasTypes([], { '~kind': 'Object' } as any)
+	coercesForSlot('body', { '~kind': 'Object' } as any)
 	out('BRIDGE', 'wired')
 	process.exit(2)
 } catch {

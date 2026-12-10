@@ -16,15 +16,11 @@ import {
 
 import type { RouteCompileState } from './descriptor'
 
-import {
-	ElysiaStatus,
-	ParseError,
-	ValidationError,
-	isProduction
-} from '../../error'
+import { ElysiaStatus, ParseError, isProduction } from '../../error'
 import { StatusMap, traceEventIndex } from '../../constants'
 import { applyErrorStatus } from '../../handler/error'
 import {
+	drainDeferred,
 	drainDisposables,
 	emptyResponse,
 	finalizeRouteErrorOf,
@@ -41,7 +37,6 @@ import {
 	awaitSite,
 	cloneResponse,
 	cloneStaticValue,
-	getQueryParseChannels,
 	hasRequestBody,
 	mapAfterResponse,
 	mapBeforeHandle,
@@ -53,7 +48,6 @@ import {
 	asyncTail,
 	tailPlain,
 	tailStage,
-	traceName,
 	type AsyncMode,
 	type TailMode,
 	type TraceReporter
@@ -64,10 +58,20 @@ import {
 	observeStream,
 	tee
 } from '../../adapter/utils'
-import { ELYSIA_TYPES } from '../../type/constants'
+import {
+	getQueryParseChannels,
+	isMaybeEmptySchema,
+	schemaMediaKind
+} from '../../type/bridge'
 import type { TraceEvent } from '../../trace'
 import { Reconstruct } from './reconstruct'
-import { Capture, inAotBuild, warnAotDrift as warnDrift } from '../aot'
+import {
+	captureHandler,
+	getReconstruct,
+	inAotBuild,
+	isAotBuildEnv,
+	warnAotDrift as warnDrift
+} from '../aot'
 // through here: a live HTTP recompile reaches it only after the JIT compiled,
 // so the strip-mode JIT stub drops it with the compiler. A binding, not a
 // re-export, which the build would resolve past this module
@@ -80,6 +84,7 @@ import {
 	evictOldestHalf,
 	fnv1a,
 	isCompactBeforeHandleOnly,
+	isThenable,
 	requestId,
 	type ChainNode,
 	type CompactBeforeHandlePrefix
@@ -94,8 +99,163 @@ import type {
 	AnyLocalHook
 } from '../../types'
 
+interface TraceCodegen {
+	readonly needsSchedule: boolean
+	init(trVar: string, ridVar: string): string
+	begin(phase: TraceEvent, total: number, name?: string): string
+	end(phase: TraceEvent, errBinding?: string): string
+	report(phase: TraceEvent):
+		| {
+				resolveChild(name: string): {
+					begin: string
+					end: (errBinding?: string) => string
+				}
+		  }
+		| undefined
+	postDrain(): string
+	wrapHandle(handler: unknown, body: string): string
+	catchBegin(errorCount: number): string
+}
+
+function createTraceCodegen(
+	traceCount: number,
+	tracePhases: ReadonlySet<TraceEvent> | null,
+	hasAnyPhase: boolean,
+	traceHandleOn: boolean
+): TraceCodegen {
+	const phaseOn = (phase: TraceEvent) =>
+		tracePhases === null || tracePhases.has(phase)
+
+	const begin = (phase: TraceEvent, total: number, name: string = phase) => {
+		if (!phaseOn(phase)) return ''
+
+		const index = traceEventIndex[phase]
+
+		let s = ''
+		for (let i = 0; i < traceCount; i++)
+			s +=
+				`rp${i}=tr${i}.b(${index},${total}${name !== phase ? ',' + JSON.stringify(name) : ''})||` +
+				`tr${i}.begin(${index},{` +
+				`id:c.rid,event:'${phase}',name:${JSON.stringify(name)},` +
+				`begin:performance.now(),total:${total}` +
+				`})\n`
+
+		return s
+	}
+
+	const end = (phase: TraceEvent, errBinding?: string) => {
+		if (!phaseOn(phase)) return ''
+
+		let s = ''
+		for (let i = 0; i < traceCount; i++)
+			s += `tr${i}.r(rp${i}${errBinding ? ',' + errBinding : ''})\n`
+
+		return s
+	}
+
+	const report = (phase: TraceEvent) => {
+		if (!phaseOn(phase)) return
+
+		return {
+			resolveChild(name: string) {
+				let childBegin = ''
+				for (let i = 0; i < traceCount; i++)
+					childBegin +=
+						`rpc${i}=rp${i}.shift?.()?.({` +
+						`id:c.rid,event:'${phase}',name:${JSON.stringify(name)},` +
+						`begin:performance.now()` +
+						`})\n`
+
+				return {
+					begin: childBegin,
+					end(errBinding?: string) {
+						let close = ''
+
+						for (let i = 0; i < traceCount; i++)
+							if (errBinding)
+								close +=
+									`if(${errBinding} instanceof Error){` +
+									`if(rpc${i})rpc${i}(${errBinding});` +
+									`else tr${i}.gc(rp${i},${errBinding})` +
+									`}else{` +
+									`rpc${i}?.()` +
+									`}\n`
+							else close += `rpc${i}?.()\n`
+
+						return close
+					}
+				}
+			}
+		}
+	}
+
+	return {
+		needsSchedule: traceHandleOn || phaseOn('afterResponse'),
+		init(trVar: string, ridVar: string) {
+			let s = `c.rid??=${ridVar}()\n`
+			for (let i = 0; i < traceCount; i++)
+				s += `let rp${i},rpc${i},_hr${i};\n`
+
+			s += `c.trace??=[`
+			for (let i = 0; i < traceCount; i++)
+				s += (i ? ',' : '') + `${trVar}[${i}](c)`
+			s += `]\n`
+			for (let i = 0; i < traceCount; i++)
+				s += `const tr${i}=c.trace[${i}]\n`
+			s += `let _trs\n`
+
+			return s
+		},
+		begin,
+		end,
+		report,
+		postDrain() {
+			if (!traceHandleOn) return ''
+
+			let s = `let _ser\nif(_trs){try{for await(const v of _trs){}}catch(_te){_ser=_te}}\n`
+			// `r()` takes a fast-path token or a recorder, and `undefined` (`_hr` is
+			// only set when the response streamed)
+			for (let i = 0; i < traceCount; i++) s += `tr${i}.r(_hr${i},_ser)\n`
+
+			return s
+		},
+		wrapHandle(handler: unknown, body: string) {
+			const handleName =
+				(handler as any)?.name && typeof (handler as any).name === 'string'
+					? (handler as any).name
+					: 'anonymous'
+
+			const handleChild = report('handle')!.resolveChild(handleName)
+			let s =
+				begin('handle', 1, handleName) +
+				handleChild.begin +
+				body +
+				handleChild.end('_r') +
+				`if(_trs){\n`
+			for (let i = 0; i < traceCount; i++) s += `_hr${i}=rp${i};\n`
+			s += `}else{\n${end('handle')}}\n`
+
+			return s
+		},
+		catchBegin(errorCount: number) {
+			let s = ''
+			if (hasAnyPhase)
+				for (let i = 0; i < traceCount; i++)
+					s += `tr${i}.r(rp${i},e);rpc${i}?.(e)\n`
+			return s + begin('error', errorCount)
+		}
+	}
+}
+
+
 const awaitValue = (value: string, arm = '') =>
 	arm ? `await (_av=(${value}),${arm},_av)` : `await ${value}`
+
+const isThen = (v: string) => `typeof ${v}?.then==='function'`
+
+const emitTee = (guard: string, onIter: string, onStream: string) =>
+	`if(${guard}_r&&(_r[Symbol.iterator]||_r[Symbol.asyncIterator])&&typeof _r.next==='function'){const _s=tee(_r)\n${onIter}}\n` +
+	`else if(${guard}_r instanceof ReadableStream){const _o=obs(_r)\nif(_o){${onStream}}}\n`
 
 /**
  * @internal one factory per emitted source, each route calls it for its own
@@ -141,38 +301,25 @@ function builtinParser(
 	link: Link,
 	arm: string
 ) {
-	switch (parse) {
-		case 'formdata':
-		case 'multipart/form-data':
-			link(adapter.formData, 'pf')
-			return `c.body=${awaitValue('pf(c)', arm)}\n`
+	if (parse === 'none') return ''
 
-		case 'json':
-		case 'application/json':
-			link(adapter.json, 'pj')
-			return `c.body=${awaitValue('pj(c)', arm)}\n`
+	const alias =
+		parse === 'formdata' || parse === 'multipart/form-data'
+			? link(adapter.formData, 'pf')
+			: parse === 'json' || parse === 'application/json'
+				? link(adapter.json, 'pj')
+				: parse === 'urlencoded' ||
+					  parse === 'application/x-www-form-urlencoded'
+					? link(adapter.urlencoded, 'pu')
+					: parse === 'arrayBuffer' ||
+						  parse === 'application/octet-stream'
+						? link(adapter.arrayBuffer, 'pa')
+						: parse === 'text' || parse === 'text/plain'
+							? link(adapter.text, 'pt')
+							: undefined
+	if (!alias) throw new Error(`Unsupported content type: ${parse}`)
 
-		case 'urlencoded':
-		case 'application/x-www-form-urlencoded':
-			link(adapter.urlencoded, 'pu')
-			return `c.body=${awaitValue('pu(c)', arm)}\n`
-
-		case 'arrayBuffer':
-		case 'application/octet-stream':
-			link(adapter.arrayBuffer, 'pa')
-			return `c.body=${awaitValue('pa(c)', arm)}\n`
-
-		case 'text':
-		case 'text/plain':
-			link(adapter.text, 'pt')
-			return `c.body=${awaitValue('pt(c)', arm)}\n`
-
-		case 'none':
-			return ''
-
-		default:
-			throw new Error(`Unsupported content type: ${parse}`)
-	}
+	return `c.body=${awaitValue(`${alias}(c)`, arm)}\n`
 }
 
 function parse(
@@ -195,13 +342,11 @@ function parse(
 	) {
 		if (parsers.length === 1) parsers = parsers[0] as any
 
-		const builtinName = parsers as string
-		const child = report?.resolveChild(builtinName)
-		const begin = child ? child.begin : ''
-		const end = child ? child.end() : ''
-
+		const child = report?.resolveChild(parsers as string)
 		return (
-			begin + builtinParser(adapter, parsers as string, link, arm) + end
+			(child?.begin ?? '') +
+			builtinParser(adapter, parsers as string, link, arm) +
+			(child?.end() ?? '')
 		)
 	}
 
@@ -211,7 +356,9 @@ function parse(
 	// 1 structured/form, 2 scalar, 3 file
 	const bodyKind = hasFn
 		? undefined
-		: schemaMediaKind((bodyVali as any)?.schema)
+		: (schemaMediaKind ?? getReconstruct()?.schemaMediaKind)?.(
+				(bodyVali as any)?.schema
+			)
 
 	let code =
 		`let ct=((${hasHeaders ? "c.headers['content-type']" : "c.request.headers.get('content-type')"})||'')\n` +
@@ -222,40 +369,32 @@ function parse(
 	if (parsers)
 		for (let i = 0; i < parsers.length; i++) {
 			const parser = parsers[i]
+			const isFn = typeof parser === 'function'
+			const child = report?.resolveChild(
+				isFn ? (parser as any).name || 'anonymous' : (parser as string)
+			)
 
-			if (typeof parser === 'function') {
+			if (i) code += 'if(!hasBody){\n'
+			if (child) code += child.begin
+
+			if (isFn) {
 				link(hook, 'ho')
-
-				const child = report?.resolveChild(
-					(parser as any).name || 'anonymous'
-				)
-				if (i) code += 'if(!hasBody){'
-				if (child) code += child.begin
-
 				code +=
 					`_bp=ho.parse[${i}](c)\n` +
 					awaitGuard(parser as Function, true, '_bp', arm) +
-					`c.body=_bp\n`
-				code += 'hasBody=c.body!==undefined\n'
-				if (child) code += child.end()
-				if (i) code += '}\n'
+					'c.body=_bp\nhasBody=c.body!==undefined\n'
 			} else {
 				hasType = true
-
-				const child = report?.resolveChild(parser as string)
-				if (i) code += 'if(!hasBody){\n'
-				if (child) code += child.begin
 				code += builtinParser(adapter, parser as string, link, arm)
-				if (child) code += child.end()
-				if (i) code += '}\n'
-				break
 			}
+
+			if (child) code += child.end()
+			if (i) code += '}\n'
+			if (!isFn) break
 		}
 
 	if (!hasType) {
 		const child = report?.resolveChild('default')
-		const begin = child ? child.begin : ''
-		const end = child ? child.end() : ''
 		const guard = bodyVali ? 'ct' : 'ct&&hb(c.request)'
 		const mediaGuard =
 			bodyKind === 1
@@ -277,9 +416,7 @@ function parse(
 		}
 
 		const value = `c.body=cj?${awaitValue('pj(c)', arm)}:${awaitValue('pd(c,ce)', arm)}\n`
-		code += hasFn
-			? `if(!hasBody&&${guard}){${begin}${value}${end}}\n`
-			: `if(${guard}){${begin}${value}${end}}\n`
+		code += `if(${hasFn ? '!hasBody&&' : ''}${guard}){${child?.begin ?? ''}${value}${child?.end() ?? ''}}\n`
 
 		if (!bodyVali) link(hasRequestBody, 'hb')
 		link(adapter.json, 'pj')
@@ -289,106 +426,28 @@ function parse(
 	return hasFn ? 'let hasBody=false,_bp\n' + code : code
 }
 
-function schemaMediaKind(schema: any): number | undefined {
-	if (!schema || typeof schema !== 'object' || '~standard' in schema) return
-
-	const elyType = schema['~elyTyp']
-	if (elyType === ELYSIA_TYPES.File || elyType === ELYSIA_TYPES.Files)
-		return 3
-
-	if (elyType === ELYSIA_TYPES.Form) return 1
-
-	const kind = schema['~kind']
-	if (
-		kind === 'Object' ||
-		kind === 'Array' ||
-		kind === 'FormData' ||
-		schema.type === 'object' ||
-		schema.type === 'array'
-	)
-		return 1
-
-	if (kind === 'File') return 3
-
-	if (
-		kind === 'String' ||
-		kind === 'Number' ||
-		kind === 'Integer' ||
-		kind === 'Boolean' ||
-		kind === 'Null' ||
-		kind === 'Undefined' ||
-		kind === 'Literal' ||
-		(schema.type !== undefined &&
-			['string', 'number', 'integer', 'boolean', 'null'].includes(
-				schema.type
-			))
-	)
-		return 2
-
-	const branches = schema.anyOf ?? schema.oneOf ?? schema.allOf
-	if (!Array.isArray(branches) || !branches.length) return
-
-	let result: number | undefined
-	for (let i = 0; i < branches.length; i++) {
-		const branch = schemaMediaKind(branches[i])
-
-		if (branch === undefined || (result !== undefined && result !== branch))
-			return
-
-		result = branch
-	}
-
-	return result
-}
-
 const fromArgs = (type: string, isAsync: boolean) =>
 	`'${type}'${isAsync ? ',true' : ''}`
 
 const createInlineHandler = (
 	map: (value: unknown, ...rest: unknown[]) => unknown,
-	h: (context: Context) => unknown
+	h: (context: Context) => unknown,
+	mode?: 0 | 1 | 2
 ) =>
 	((c: Context) => {
+		if (mode === 2) materializeSetHeaders(c.set)
 		const r = h(c)
 		if (r instanceof Error) throw r
-		if (typeof (r as any)?.then === 'function')
+		if (isThenable(r))
 			return Promise.resolve(r).then((v) =>
-				map(forwardError(v), c.request, true)
+				mode
+					? map(forwardError(v), c.set, c.request, true)
+					: map(forwardError(v), c.request, true)
 			)
 
-		return map(r, c.request, true)
-	}) as CompiledHandler
-
-const createInlineSetHandler = (
-	map: (value: unknown, ...rest: unknown[]) => unknown,
-	h: (context: Context) => unknown
-) =>
-	((c: Context) => {
-		const r = h(c)
-		if (r instanceof Error) throw r
-		if (typeof (r as any)?.then === 'function')
-			return Promise.resolve(r).then((v) =>
-				map(forwardError(v), c.set, c.request, true)
-			)
-
-		return map(r, c.set, c.request, true)
-	}) as CompiledHandler
-
-const createInlineDefaultHeaderHandler = (
-	map: (value: unknown, ...rest: unknown[]) => unknown,
-	h: (context: Context) => unknown
-) =>
-	((c: Context) => {
-		materializeSetHeaders(c.set)
-		const r = h(c)
-
-		if (r instanceof Error) throw r
-		if (typeof (r as any)?.then === 'function')
-			return Promise.resolve(r).then((v) =>
-				map(forwardError(v), c.set, c.request, true)
-			)
-
-		return map(r, c.set, c.request, true)
+		return mode
+			? map(r, c.set, c.request, true)
+			: map(r, c.request, true)
 	}) as CompiledHandler
 
 const isBareArrow = /^(?:async\s*)?\(\s*\)\s*=>/
@@ -403,7 +462,7 @@ export function inlineBareRoute(
 	handler: Function,
 	adapter: ElysiaAdapter
 ): CompiledHandler | undefined {
-	if (Capture.isAotBuildEnv() || inAotBuild()) return
+	if (isAotBuildEnv() || inAotBuild()) return
 
 	// A forged own `toString` makes sucrose widen every channel
 	if (Object.hasOwn(handler, 'toString')) return
@@ -433,7 +492,7 @@ export function compactBeforeHandleLane(
 	if (
 		hasCallback ||
 		inAotBuild() ||
-		Capture.isAotBuildEnv() ||
+		isAotBuildEnv() ||
 		!isCompactBeforeHandleOnly(localHook as any) ||
 		!isCompactBeforeHandleOnly(flatAppHook as any)
 	)
@@ -565,6 +624,7 @@ export function compileHandlerJit(
 			paramValues.push(v)
 			aliasKeys.push(key)
 		}
+		return key
 	}
 
 	if (errorClasses) link(forwardErrorOf(errorClasses), 'ie')
@@ -591,75 +651,22 @@ export function compileHandlerJit(
 
 	const abortChainGuard = () => (abortOn ? abortPeek : undefined)
 
-	const phaseOn = (phase: TraceEvent) =>
-		hasTrace && (tracePhases === null || tracePhases.has(phase))
+	const tc = hasTrace
+		? createTraceCodegen(
+				traceCount,
+				tracePhases,
+				hasAnyPhase,
+				traceHandleOn
+			)
+		: undefined
 
-	const beginTrace = (
-		phase: TraceEvent,
-		total: number,
-		name: string = phase
-	) => {
-		if (!phaseOn(phase)) return ''
+	const beginTrace = (phase: TraceEvent, total: number) =>
+		tc?.begin(phase, total) ?? ''
 
-		const index = traceEventIndex[phase]
+	const endTrace = (phase: TraceEvent, errBinding?: string) =>
+		tc?.end(phase, errBinding) ?? ''
 
-		let s = ''
-		for (let i = 0; i < traceCount; i++)
-			s +=
-				`rp${i}=tr${i}.b(${index},${total}${name !== phase ? ',' + JSON.stringify(name) : ''})||` +
-				`tr${i}.begin(${index},{` +
-				`id:c.rid,event:'${phase}',name:${JSON.stringify(name)},` +
-				`begin:performance.now(),total:${total}` +
-				`})\n`
-
-		return s
-	}
-
-	const endTrace = (phase: TraceEvent, errBinding?: string) => {
-		if (!phaseOn(phase)) return ''
-
-		let s = ''
-		for (let i = 0; i < traceCount; i++)
-			s += `tr${i}.r(rp${i}${errBinding ? ',' + errBinding : ''})\n`
-
-		return s
-	}
-
-	const buildReport = (phase: TraceEvent): TraceReporter | undefined => {
-		if (!phaseOn(phase)) return
-
-		return {
-			resolveChild(name: string) {
-				let begin = ''
-				for (let i = 0; i < traceCount; i++)
-					begin +=
-						`rpc${i}=rp${i}.shift?.()?.({` +
-						`id:c.rid,event:'${phase}',name:${JSON.stringify(name)},` +
-						`begin:performance.now()` +
-						`})\n`
-
-				return {
-					begin,
-					end(errBinding?: string) {
-						let close = ''
-
-						for (let i = 0; i < traceCount; i++)
-							if (errBinding)
-								close +=
-									`if(${errBinding} instanceof Error){` +
-									`if(rpc${i})rpc${i}(${errBinding});` +
-									`else tr${i}.gc(rp${i},${errBinding})` +
-									`}else{` +
-									`rpc${i}?.()` +
-									`}\n`
-							else close += `rpc${i}?.()\n`
-
-						return close
-					}
-				}
-			}
-		}
-	}
+	const buildReport = (phase: TraceEvent) => tc?.report(phase)
 
 	const needsStaticClone =
 		!isHandleFunction &&
@@ -671,17 +678,19 @@ export function compileHandlerJit(
 
 	if (needsStaticClone) link(cloneStaticValue, 'scl')
 
+	const staticExpr = isStaticResponse
+		? 'cr(h)'
+		: isPromiseHandler
+			? 'h.then(cr)'
+			: needsStaticClone
+				? 'scl(h)'
+				: 'h'
+
 	// a function: in a sync-first route it numbers its await point on use
 	const callHandler = () =>
 		isHandleFunction
 			? awaitSite('h(c)', handler as Function, asyncMode, '_r', arm)
-			: isStaticResponse
-				? `_r=cr(h)\n`
-				: isPromiseHandler
-					? `_r=h.then(cr)\n`
-					: needsStaticClone
-						? `_r=scl(h)\n`
-						: `_r=h\n`
+			: `_r=${staticExpr}\n`
 
 	// an await point that is a stage of its own in the async tail
 	const stageSite = (call: string, target: string, fn?: Function, at = '') =>
@@ -711,17 +720,7 @@ export function compileHandlerJit(
 		link(tracers, 'tr')
 		link(requestId, 'rid')
 
-		code += `c.rid??=rid()\n`
-		for (let i = 0; i < traceCount; i++)
-			code += `let rp${i},rpc${i},_hr${i};\n`
-
-		code += `c.trace??=[`
-		for (let i = 0; i < traceCount; i++)
-			code += (i ? ',' : '') + `tr[${i}](c)`
-		code += `]\n`
-		for (let i = 0; i < traceCount; i++)
-			code += `const tr${i}=c.trace[${i}]\n`
-		code += `let _trs\n`
+		code += tc!.init('tr', 'rid')
 	}
 
 	// paramless handler
@@ -748,7 +747,9 @@ export function compileHandlerJit(
 	const hasHeaders = inference.headers || !!vali?.headers
 
 	if (inference.query || vali?.query) {
-		const channels = getQueryParseChannels((vali?.query as any)?.schema)
+		const channels = (
+			getQueryParseChannels ?? getReconstruct()?.getQueryParseChannels
+		)?.((vali?.query as any)?.schema)
 
 		let parseArgs = ''
 		if (channels?.array) {
@@ -766,16 +767,18 @@ export function compileHandlerJit(
 	}
 
 	if (hasHeaders) {
-		if (captureHeaderShorthand === undefined && inAotBuild())
-			code += plain(
-				`c.headers=c.request.headers.toJSON?.()??Object.fromEntries(c.request.headers)\n`
-			)
-		else {
-			const headerShorthand = captureHeaderShorthand ?? hasHeaderShorthand
-			code += plain(
-				`c.headers=${headerShorthand ? 'c.request.headers.toJSON()' : 'Object.fromEntries(c.request.headers)'}\n`
-			)
-		}
+		const h = 'c.request.headers'
+		const toJson = `${h}.toJSON`
+		const fromEntries = `Object.fromEntries(${h})`
+		code += plain(
+			`c.headers=${
+				captureHeaderShorthand === undefined && inAotBuild()
+					? `${toJson}?.()??${fromEntries}`
+					: (captureHeaderShorthand ?? hasHeaderShorthand)
+						? `${toJson}()`
+						: fromEntries
+			}\n`
+		)
 		inlineUnsafe = true
 	}
 
@@ -834,6 +837,22 @@ export function compileHandlerJit(
 			)
 		}
 
+	const pickCookieParser = (
+		lazy: boolean,
+		defer: boolean,
+		syncUnsigned: boolean,
+		syncSigned: boolean
+	): [key: string, jarArgs: string] =>
+		lazy
+			? [link(parseCookieRawLazy, 'pcrl'), ',1']
+			: defer
+				? [link(parseCookieRawDeferred, 'pcrd'), ',undefined,1']
+				: syncUnsigned
+					? [link(parseCookieRawSync, 'pcrs'), '']
+					: syncSigned
+						? [link(parseCookieRawSigned, 'pcrsg'), '']
+						: [link(parseCookieRaw, 'pcr'), '']
+
 	// without a jar the config is only the signer's, for `set.cookie` writes
 	if (cookieConfig && !needsCookie) link(cookieConfig, 'cc')
 	else if (cookieConfig) {
@@ -852,49 +871,40 @@ export function compileHandlerJit(
 				? "c.headers['cookie']"
 				: "c.request.headers.get('cookie')"
 
-		if (lazyCookieVerify) {
-			link(parseCookieRawLazy, 'pcrl')
-			code += `let _ck=pcrl(${cookieHeaderExpr},cc)\n`
-			code += `c.cookie=bcj(c.set,_ck,cc,1)\n`
-		} else {
-			// unsigned + unvalidated lane: defer per-cookie decode to first
-			// access in the jar (no validator/signing observes the raw record)
-			let deferDecode = false
-			if (!hasCookieSign && !cookieValiIsAsync) {
-				if (!vali?.cookie) {
-					link(parseCookieRawDeferred, 'pcrd')
-					code += `let _ck=pcrd(${cookieHeaderExpr},cc)\n`
-					deferDecode = true
-				} else {
-					link(parseCookieRawSync, 'pcrs')
-					code += `let _ck=pcrs(${cookieHeaderExpr},cc)\n`
-				}
-			} else if (syncCookieSign && !cookieValiIsAsync) {
-				link(parseCookieRawSigned, 'pcrsg')
-				code += `let _ck=pcrsg(${cookieHeaderExpr},cc)\n`
-			} else {
-				link(parseCookieRaw, 'pcr')
-				code += `let _ck=${awaitValue(`pcr(${cookieHeaderExpr},cc${asyncLazyVerify ? ',1' : ''})`, arm)}\n`
-			}
+		// unsigned + unvalidated lane: defer per-cookie decode to first
+		// access in the jar (no validator/signing observes the raw record)
+		const deferDecode =
+			!lazyCookieVerify &&
+			!hasCookieSign &&
+			!cookieValiIsAsync &&
+			!vali?.cookie
+		const [key, jarArgs] = pickCookieParser(
+			lazyCookieVerify,
+			deferDecode,
+			!hasCookieSign && !cookieValiIsAsync,
+			syncCookieSign && !cookieValiIsAsync
+		)
+		const raw = `${key}(${cookieHeaderExpr},cc${key === 'pcr' && asyncLazyVerify ? ',1' : ''})`
+		code += `let _ck=${key === 'pcr' ? awaitValue(raw, arm) : raw}\n`
 
-			if (vali?.cookie) {
-				link(vali, 'va')
+		if (!lazyCookieVerify && vali?.cookie) {
+			link(vali, 'va')
 
-				// t.MaybeEmpty is optional as a property only: an empty root jar is still validated
-				const cookieRoot = hook?.cookie as any
-				const cookieIsOptional =
-					!!cookieRoot?.['~optional'] &&
-					cookieRoot['~elyTyp'] !== ELYSIA_TYPES.MaybeEmpty
-				const value = `va.cookie.From(_ck,${fromArgs('cookie', cookieValiIsAsync)})`
-				const validateExpr = `_ck=${cookieValiIsAsync ? awaitValue(value, arm) : value}\n`
+			// t.MaybeEmpty is optional as a property only: an empty root jar is still validated
+			const cookieRoot = hook?.cookie as any
+			const isMaybeEmpty =
+				isMaybeEmptySchema ?? getReconstruct()?.isMaybeEmptySchema
+			const cookieIsOptional =
+				!!cookieRoot?.['~optional'] && !isMaybeEmpty?.(cookieRoot)
+			const value = `va.cookie.From(_ck,${fromArgs('cookie', cookieValiIsAsync)})`
+			const validateExpr = `_ck=${cookieValiIsAsync ? awaitValue(value, arm) : value}\n`
 
-				if (cookieIsOptional)
-					code += `if(Object.keys(_ck).length){${validateExpr}}\n`
-				else code += validateExpr
-			}
-
-			code += `c.cookie=bcj(c.set,_ck,cc${deferDecode ? ',undefined,1' : ''})\n`
+			if (cookieIsOptional)
+				code += `if(Object.keys(_ck).length){${validateExpr}}\n`
+			else code += validateExpr
 		}
+
+		code += `c.cookie=bcj(c.set,_ck,cc${jarArgs})\n`
 
 		code = code.slice(0, cookieStart) + plain(code.slice(cookieStart))
 	}
@@ -904,7 +914,7 @@ export function compileHandlerJit(
 	const responseMap = res.map
 	const responseCompact = compactEligible ? res.compact : undefined
 	const portableCompact =
-		compactEligible && (Capture.isAotBuildEnv() || inAotBuild())
+		compactEligible && (isAotBuildEnv() || inAotBuild())
 	const hasSet = !compactEligible || (!responseCompact && !portableCompact)
 
 	if (hasSet) link(responseMap, 'rm')
@@ -923,20 +933,15 @@ export function compileHandlerJit(
 
 	if (hasStaticAfterResponse) link(hook!.afterResponse!, 'ar')
 
-	const drainTraceStream = traceHandleOn
-		? `let _ser\nif(_trs){try{for await(const v of _trs){}}catch(_te){_ser=_te}}\n`
-		: ''
+	const tracePostDrain = tc ? tc.postDrain() : ''
 
-	let resolveHandlePostDrain = ''
-	// `r()` takes a fast-path token or a recorder, and `undefined` (`_hr` is
-	// only set when the response streamed)
-	if (traceHandleOn)
-		for (let i = 0; i < traceCount; i++)
-			resolveHandlePostDrain += `tr${i}.r(_hr${i},_ser)\n`
-
-	const traceNeedsSchedule = traceHandleOn || phaseOn('afterResponse')
+	const traceNeedsSchedule = !!tc?.needsSchedule
 
 	if (hasDeriveDispose) link(drainDisposables, 'dds')
+
+	const useDdf =
+		hasDynamicAfterResponse || (hasStaticAfterResponse && !hasTrace)
+	if (useDdf) link(drainDeferred, 'ddf')
 
 	const deriveDisposeOnly = hasDeriveDispose && !hasAfterResponse && !hasTrace
 	const disposeGuard = deriveDisposeOnly ? "c['~dispose']&&" : ''
@@ -947,23 +952,15 @@ export function compileHandlerJit(
 				`c._arf=true\n` +
 				`queueMicrotask(async()=>{` +
 				`if(_stl){try{for await(const v of _stl){}}catch{}}\n` +
-				drainTraceStream +
-				resolveHandlePostDrain +
+				tracePostDrain +
 				beginTrace('afterResponse', hook?.afterResponse?.length ?? 0) +
-				(hasStaticAfterResponse
+				(hasStaticAfterResponse && hasTrace
 					? mapAfterResponse(hook!.afterResponse!, [
 							buildReport('afterResponse')
 						])
 					: '') +
-				(hasDynamicAfterResponse
-					? `let _q=c['~afterResponse']\n` +
-						`if(_q){let _l=_q.length\n` +
-						// The response is already gone, so report deferred errors.
-						`for(let _i=0;_i<_l;_i++){try{await _q[_i](c)}catch(_e){console.error(_e)}}\n` +
-						(!isProduction()
-							? `if(_q.length!==_l)console.warn('[elysia] defer() called from inside the afterResponse drain is ignored')\n`
-							: '') +
-						`}\n`
+				(useDdf
+					? `await ddf(c,${hasDynamicAfterResponse && !isProduction() ? 1 : 0}${hasStaticAfterResponse && !hasTrace ? ',ar' : ''})\n`
 					: '') +
 				// derive values are released after the user's own callbacks
 				(hasDeriveDispose ? `await dds(c)\n` : '') +
@@ -1004,18 +1001,23 @@ export function compileHandlerJit(
 			: schedule
 		: ''
 
-	const freThenSchedule = (arg: string) =>
-		catchSchedule
-			? `if(c._arf)return fre(rt,c,${arg})\n` +
+	const freThenSchedule = (arg: string) => {
+		const call = `fre(rt,c,${arg})`
+		return catchSchedule
+			? `if(c._arf)return ${call}\n` +
 				`${deriveDisposeOnly ? `if(c['~dispose'])` : ''}c._arf=true\n` +
-				`const _fr=fre(rt,c,${arg})\n` +
-				`return typeof _fr?.then==='function'` +
+				`const _fr=${call}\n` +
+				`return ${isThen('_fr')}` +
 				`?_fr.then((_v)=>{${catchSchedule}return _v\n})` +
 				`:(${catchSchedule.trim()},_fr)\n`
-			: `return fre(rt,c,${arg})\n`
+			: `return ${call}\n`
+	}
+
+	const returnMapped = (onReject: string) =>
+		`return ${isThen('_m')}?Promise.resolve(_m).catch(${onReject}):_m\n`
 
 	const mapThenSchedule = (s: string, onReject: string) =>
-		`if(typeof _m?.then==='function')return Promise.resolve(_m).then((_v)=>{\n${s}return _v\n},${onReject})\n` +
+		`if(${isThen('_m')})return Promise.resolve(_m).then((_v)=>{\n${s}return _v\n},${onReject})\n` +
 		s +
 		`return _m\n`
 
@@ -1028,7 +1030,7 @@ export function compileHandlerJit(
 	// no cookie and a settled value: map at once, no Promise
 	const signMap = (value: string) =>
 		thenSign
-			? `(c.set.cookie||typeof _r?.then==='function'?_sgt(c,_r,(_r)=>${value}):${value})`
+			? `(c.set.cookie||${isThen('_r')}?_sgt(c,_r,(_r)=>${value}):${value})`
 			: value
 	// a sync route's handler may return a pending value that writes once it
 	// settles: `_sgt` signs once it has. A settled value signs and maps at
@@ -1045,7 +1047,7 @@ export function compileHandlerJit(
 		thenSign || settleSign
 			? // a pending value settles first: what it writes is signed too
 				`function _sgt(c,_r,m){\n` +
-				`if(typeof _r?.then==='function')return Promise.resolve(_r).then((_v)=>_sgt(c,_v,m))\n` +
+				`if(${isThen('_r')})return Promise.resolve(_r).then((_v)=>_sgt(c,_v,m))\n` +
 				streamSign +
 				`const _sg=scv(c.set.cookie,cc,c.set)\n` +
 				`return _sg?_sg.then(()=>m(_r)):m(_r)\n` +
@@ -1075,15 +1077,14 @@ export function compileHandlerJit(
 			if (hasBeforeHandle) {
 				if (beforeHandlePrefix) {
 					link(beforeHandlePrefix, 'bp')
-					const rbpAbort = abortOn ? ',1' : ''
-					if (isAsync) {
-						link(runBeforeHandlePrefixAsync, 'rbp')
-						code += `tmp=${awaitValue(`rbp(bp,c${rbpAbort})`, arm)}\n`
-					} else {
-						link(runBeforeHandlePrefix, 'rbp')
-						code += `tmp=rbp(bp,c${rbpAbort})\n`
-					}
-					code += `if(tmp!==undefined)_r=tmp\n`
+					const rbpCall = `rbp(bp,c${abortOn ? ',1' : ''})`
+					link(
+						isAsync
+							? runBeforeHandlePrefixAsync
+							: runBeforeHandlePrefix,
+						'rbp'
+					)
+					code += `tmp=${isAsync ? awaitValue(rbpCall, arm) : rbpCall}\nif(tmp!==undefined)_r=tmp\n`
 				}
 
 				if (hook?.beforeHandle?.length) {
@@ -1122,30 +1123,19 @@ export function compileHandlerJit(
 		const teeBlock =
 			(hasAfterResponse || traceHandleOn || hasDeriveDispose) &&
 			!syncAfterResponse
-				? `if(${disposeGuard}_r&&(_r[Symbol.iterator]||_r[Symbol.asyncIterator])&&typeof _r.next==='function'){\n` +
-					`const _s=tee(_r)\n` +
-					`_sv=_r=_s[0]\n` +
-					(traceHandleOn ? `_trs=_s[1]\n` : `_stl=_s[1]\n`) +
-					`}else if(${disposeGuard}_r instanceof ReadableStream){const _o=obs(_r)\nif(_o){_r=_o[0];_stl=_o[1];_sv=_o[2]}}\n`
+				? emitTee(
+						disposeGuard,
+						`_sv=_r=_s[0]\n${traceHandleOn ? '_trs' : '_stl'}=_s[1]\n`,
+						'_r=_o[0];_stl=_o[1];_sv=_o[2]'
+					)
 				: ''
 
 		if (traceHandleOn) {
-			const handleName = traceName(handler)
+			const handleBody = hasBeforeHandle
+				? `if(_r===undefined){\n${callHandler()}${teeBlock}}\n`
+				: callHandler() + teeBlock
 
-			code += beginTrace('handle', 1, handleName)
-			const handleChild = buildReport('handle')!.resolveChild(handleName)
-			code += handleChild.begin
-			if (hasBeforeHandle)
-				code += `if(_r===undefined){\n${callHandler()}${teeBlock}}\n`
-			else code += callHandler() + teeBlock
-
-			code += handleChild.end('_r')
-
-			code += `if(_trs){\n`
-			for (let i = 0; i < traceCount; i++) code += `_hr${i}=rp${i};\n`
-			code += `}else{\n`
-			code += endTrace('handle')
-			code += `}\n`
+			code += tc!.wrapHandle(handler, handleBody)
 		} else if (isHandleFunction && asyncTail(asyncMode))
 			// the handler's await point, a stage of its own in the async tail
 			code +=
@@ -1170,11 +1160,11 @@ export function compileHandlerJit(
 				syncScheduleDecl +
 				`function _fin(c,_r){\n` +
 				rethrow('_r') +
-				`if(_r&&(_r[Symbol.iterator]||_r[Symbol.asyncIterator])&&typeof _r.next==='function'){\n` +
-				`const _s=tee(_r)\n` +
-				`return _fin2(c,_s[0],_s[1],_s[0])\n` +
-				`}\n` +
-				`if(_r instanceof ReadableStream){const _o=obs(_r)\nif(_o)return _fin2(c,_o[0],_o[1],_o[2])}\n` +
+				emitTee(
+					'',
+					`return _fin2(c,_s[0],_s[1],_s[0])\n`,
+					`return _fin2(c,_o[0],_o[1],_o[2])`
+				) +
 				`return _fin2(c,_r)\n` +
 				`}\n` +
 				`function _fin2(c,_r,_stl,_sv){try{\n` +
@@ -1191,14 +1181,14 @@ export function compileHandlerJit(
 			// Reject promise runs afterResponse like normal throw
 			// `_arf` stops a second schedule when `_fin2` already queued it
 			code +=
-				`if(typeof _r?.then==='function')return Promise.resolve(_r).then(${fwd}).then((_v)=>_fin(c,_v)).catch((_e)=>{${freThenSchedule('_e')}})\n` +
+				`if(${isThen('_r')})return Promise.resolve(_r).then(${fwd}).then((_v)=>_fin(c,_v)).catch((_e)=>{${freThenSchedule('_e')}})\n` +
 				`return _fin(c,_r)\n`
 		} else {
 			code += plain(rethrow('_r'))
 			if (!isAsync) {
 				if (!errorClasses) link(forwardError, 'fe')
 				// `ie(_r)` is a statement, no `if` to chain an `else` to
-				code += `${errorClasses ? '' : 'else '}if(typeof _r?.then==='function')_r=Promise.resolve(_r).then(${fwd})\n`
+				code += `${errorClasses ? '' : 'else '}if(${isThen('_r')})_r=Promise.resolve(_r).then(${fwd})\n`
 			}
 
 			if (
@@ -1209,42 +1199,45 @@ export function compileHandlerJit(
 			)
 				code += plain(`c.responseValue=_r\n`)
 
-			if (hasAfterHandle || hasTrace) {
-				const afLen = hook?.afterHandle?.length ?? 0
-				code += beginTrace('afterHandle', afLen)
-				if (hasAfterHandle) {
-					link(hook!.afterHandle!, 'af')
-					code += mapChainHook(
-						hook!.afterHandle!,
-						'af',
-						asyncMode,
-						buildReport('afterHandle'),
-						abortChainGuard(),
-						arm
-					)
-				}
-				code += endTrace('afterHandle')
-				// a returned error is forwarded as the handler's is
-				if (hasAfterHandle) code += abortCheck() + plain(rethrow('_r'))
+			const emitChainHook = (
+				name: 'afterHandle' | 'mapResponse',
+				alias: string,
+				has: boolean
+			) => {
+				if (!has && !hasTrace) return ''
+				const list = hook?.[name]
+				return (
+					beginTrace(name, list?.length ?? 0) +
+					(has
+						? mapChainHook(
+								list!,
+								alias,
+								asyncMode,
+								buildReport(name),
+								abortChainGuard(),
+								arm
+							)
+						: '') +
+					endTrace(name) +
+					(has
+						? abortCheck() +
+							// a returned error is forwarded as the handler's is
+							(name === 'afterHandle' ? plain(rethrow('_r')) : '')
+						: '')
+				)
 			}
 
-			if (hasMapResponse || hasTrace) {
-				const mrLen = hook?.mapResponse?.length ?? 0
-				code += beginTrace('mapResponse', mrLen)
-				if (hasMapResponse) {
-					link(hook!.mapResponse!, 'mr')
-					code += mapChainHook(
-						hook!.mapResponse!,
-						'mr',
-						asyncMode,
-						buildReport('mapResponse'),
-						abortChainGuard(),
-						arm
-					)
-				}
-				code += endTrace('mapResponse')
-				if (hasMapResponse) code += abortCheck()
-			}
+			code +=
+				emitChainHook(
+					'afterHandle',
+					hasAfterHandle ? link(hook!.afterHandle!, 'af') : '',
+					hasAfterHandle
+				) +
+				emitChainHook(
+					'mapResponse',
+					hasMapResponse ? link(hook!.mapResponse!, 'mr') : '',
+					hasMapResponse
+				)
 
 			if (hasResponseValidator) {
 				link(ElysiaStatus, 'es')
@@ -1260,16 +1253,21 @@ export function compileHandlerJit(
 				}
 				pick += 'undefined'
 
-				const encodeStatus = responseValiAsync
-					? `(_vr.mayReturnPromise?_vr.From(_r.response,'response',true):_vr.EncodeFrom(_r.response,'response'))`
-					: `_vr.EncodeFrom(_r.response,'response')`
-				const encodeBody = responseValiAsync
-					? `(_vr.mayReturnPromise?_vr.From(_r,'response',true):_vr.EncodeFrom(_r,'response'))`
-					: `_vr.EncodeFrom(_r,'response')`
+				const encodeResponse = (expr: string) => {
+					const sync = `_vr.EncodeFrom(${expr},'response')`
+					return responseValiAsync
+						? awaitValue(
+								`(_vr.mayReturnPromise?_vr.From(${expr},'response',true):${sync})`,
+								arm
+							)
+						: sync
+				}
 
 				// a generator's chunks are cleaned by the stream handler, once
 				// the status it sends them with is known
 				const streamClean = `c.set['~chunk']=_st=>${pick}\n`
+				const validateTarget = (target: string) =>
+					`{\nc['~validated']=_st\n${target}=${encodeResponse(target)}\n}\n`
 
 				code += plain(
 					`if(_r instanceof es){\n` +
@@ -1279,19 +1277,13 @@ export function compileHandlerJit(
 							? `if(_vr&&_r.response instanceof Promise)_r.response=${awaitValue('_r.response', arm)}\n`
 							: '') +
 						`if(typeof _r.response?.next==='function')${streamClean}` +
-						`else if(_vr){\n` +
-						`c['~validated']=_st\n` +
-						`_r.response=${responseValiAsync ? awaitValue(encodeStatus, arm) : encodeStatus}\n` +
-						`}\n` +
+						`else if(_vr)${validateTarget('_r.response')}` +
 						`}else if(typeof _r?.next==='function')${streamClean}` +
 						`else if(!(_r instanceof Response)` +
 						`&&!(_r instanceof ReadableStream)){\n` +
 						// a named status ('Created') validates as the code it is sent with
 						`const _sr=c.set.status??200,_st=typeof _sr==='string'?(sm[_sr]??_sr):_sr,_vr=${pick}\n` +
-						`if(_vr){\n` +
-						`c['~validated']=_st\n` +
-						`_r=${responseValiAsync ? awaitValue(encodeBody, arm) : encodeBody}\n` +
-						`}\n` +
+						`if(_vr)${validateTarget('_r')}` +
 						`}\n`
 				)
 				code += abortCheck()
@@ -1305,7 +1297,7 @@ export function compileHandlerJit(
 			code += plain((settleSign ? '' : signPrefix) + streamSign)
 			const mapped = mapValue('_r')
 			const finalMap = settleSign
-				? `(typeof _r?.then==='function'?_sgt(c,_r,(_r)=>${mapped}):(${signPrefix.trim()},${mapped}))`
+				? `(${isThen('_r')}?_sgt(c,_r,(_r)=>${mapped}):(${signPrefix.trim()},${mapped}))`
 				: signMap(mapped)
 			const onMapReject = syncErrorHook
 				? `(_e)=>_ce(_e,c)`
@@ -1327,7 +1319,7 @@ export function compileHandlerJit(
 				code += `const _m=${finalMap}\n`
 				code += deferSchedule
 					? mapThenSchedule(schedule, onMapReject)
-					: `return typeof _m?.then==='function'?Promise.resolve(_m).catch(${onMapReject}):_m\n`
+					: returnMapped(onMapReject)
 			}
 		}
 	} else if (isHandleFunction) {
@@ -1347,23 +1339,22 @@ export function compileHandlerJit(
 				? `let _m\n${stageSite(finalMap, '_m')}return _m\n`
 				: isAsync
 					? `return await ${finalMap}\n`
-					: `if(typeof _r?.then==='function')_r=Promise.resolve(_r).then(${fwd})\nconst _m=${finalMap}\nreturn typeof _m?.then==='function'?Promise.resolve(_m).catch((_e)=>${syncErrorHook ? '_ce(_e,c)' : 'fre(rt,c,_e)'}):_m\n`)
+					: `if(${isThen('_r')})_r=Promise.resolve(_r).then(${fwd})\nconst _m=${finalMap}\n` +
+						returnMapped(
+							`(_e)=>${syncErrorHook ? '_ce(_e,c)' : 'fre(rt,c,_e)'}`
+						))
 	} else {
 		code += plain(
-			`const _m=${mapValue(isStaticResponse ? 'cr(h)' : isPromiseHandler ? 'h.then(cr)' : 'h')}\n` +
-				`return typeof _m?.then==='function'?Promise.resolve(_m).catch((_e)=>fre(rt,c,_e)):_m\n`
+			`const _m=${mapValue(staticExpr)}\n` +
+				returnMapped('(_e)=>fre(rt,c,_e)')
 		)
 	}
 
 	if (hasErrorHook || hasTrace) {
+		const endErr = endTrace('error')
 		let body = ''
 
-		if (hasTrace) {
-			if (hasAnyPhase)
-				for (let i = 0; i < traceCount; i++)
-					body += `tr${i}.r(rp${i},e);rpc${i}?.(e)\n`
-			body += beginTrace('error', hook?.error?.length ?? 0)
-		}
+		if (hasTrace) body += tc!.catchBegin(hook?.error?.length ?? 0)
 
 		if (hasErrorHook) {
 			link(hook!.error!, 'er')
@@ -1372,17 +1363,14 @@ export function compileHandlerJit(
 			const allowUnsafeDetail =
 				!!root['~config']?.allowUnsafeValidationDetails
 
-			if (allowUnsafeDetail) link(ValidationError, 'verr')
-
 			let errorJar = ''
 			if (cookieConfig && needsCookie) {
-				const [parseRaw, key, jarArgs] = !hasCookieSign
-					? [parseCookieRawDeferred, 'pcrd', ',undefined,1']
-					: syncCookieSign
-						? [parseCookieRawLazy, 'pcrl', ',1']
-						: [parseCookieRaw, 'pcr', '']
-
-				link(parseRaw, key)
+				const [key, jarArgs] = pickCookieParser(
+					hasCookieSign && syncCookieSign,
+					!hasCookieSign,
+					false,
+					false
+				)
 
 				const raw = `${key}(c.request.headers.get('cookie'),cc${asyncCookieSign ? ',1' : ''})`
 				errorJar =
@@ -1394,7 +1382,7 @@ export function compileHandlerJit(
 			const errorHead = plain(
 				`c.error=e\n` +
 					(allowUnsafeDetail
-						? `if(e instanceof verr)e.allowUnsafeValidationDetails=true\n`
+						? `if(e?.['~verr']===true)e.allowUnsafeValidationDetails=true\n`
 						: ``) +
 					`aes(c,e)\n` +
 					errorJar
@@ -1409,7 +1397,7 @@ export function compileHandlerJit(
 			// the hooks ran here: `fre` settles what they decided, see
 			// `createErrorHandler`. An aborted request ends before it
 			const beforeSettle =
-				endTrace('error') +
+				endErr +
 				(abortOn
 					? `if((${arm}).aborted){${hasDeriveDispose ? schedule : ''}return emp.clone()}\n`
 					: '')
@@ -1429,10 +1417,10 @@ export function compileHandlerJit(
 					asyncTail(asyncMode)
 				) +
 				settle('undefined')
-		} else body += endTrace('error') + freThenSchedule('e')
+		} else body += endErr + freThenSchedule('e')
 
 		// a hook that throws, or the head before them: MASKED, no hook runs again
-		const hookThrew = `catch(_ee){${endTrace('error')}${freThenSchedule(
+		const hookThrew = `catch(_ee){${endErr}${freThenSchedule(
 			hasErrorHook ? '_ee,undefined,undefined,2' : '_ee'
 		).trimEnd()}}}\n`
 		// a sync-first route hoists its error hooks too: JSC compiles a catch
@@ -1454,10 +1442,12 @@ export function compileHandlerJit(
 
 	code += '}'
 
+	const decl = (n: string, s: string) =>
+		abortOn && s.includes(n) ? `let ${n}\n` : ''
 	code =
 		head +
-		(abortOn && code.includes('_as') ? 'let _as\n' : '') +
-		(abortOn && code.includes('_av') ? 'let _av\n' : '') +
+		decl('_as', code) +
+		decl('_av', code) +
 		(tail ? '' : scheduleDecl) +
 		code
 
@@ -1475,7 +1465,7 @@ export function compileHandlerJit(
 		factoryHelpers +=
 			scheduleDecl +
 			`async function _t(c,_rk,_y,_lr,_le${live}){\n` +
-			(abortOn && pipeline.includes('_as') ? 'let _as\n' : '') +
+			decl('_as', pipeline) +
 			'try{\n' +
 			// resuming inside the error hooks: enter the catch with the error
 			(tailCatch !== -1 && tailCatch < n
@@ -1486,9 +1476,10 @@ export function compileHandlerJit(
 	}
 
 	if (syncCookieSign || asyncCookieSign) {
-		code = code.replaceAll('fre(rt,c,', '_sfre(rt,c,')
+		const wrapFre = (s: string) => s.replaceAll('fre(rt,c,', '_sfre(rt,c,')
+		code = wrapFre(code)
 		factoryHelpers =
-			factoryHelpers.replaceAll('fre(rt,c,', '_sfre(rt,c,') +
+			wrapFre(factoryHelpers) +
 			`function _sgn(s){return scv(s.cookie,cc,s)}\nfunction _sfre(rt,c,e,_s,r,p){return fre(rt,c,e,_sgn,r,p)}\n`
 	}
 
@@ -1497,7 +1488,7 @@ export function compileHandlerJit(
 
 	const alias = aliasKeys.join(',')
 	const fullAlias = alias ? `rt,fre,${alias}` : 'rt,fre'
-	Capture.handler({
+	captureHandler({
 		method,
 		path,
 		alias: fullAlias,
@@ -1511,21 +1502,21 @@ export function compileHandlerJit(
 		(handler as Function).constructor.name.endsWith('GeneratorFunction')
 
 	if (!hasTrace && isHandleFunction && !isGeneratorHandler && !inlineUnsafe) {
-		if (alias === 'rc' || (!isAsync && !syncErrorHook && alias === 'rc,fe'))
+		const syncPlain = !isAsync && !syncErrorHook
+		if (alias === 'rc' || (syncPlain && alias === 'rc,fe'))
 			return createInlineHandler(responseCompact!, handler as any)
-		else if (
+		if (
 			alias === 'rm' ||
 			alias === 'msh,rm' ||
-			(!isAsync &&
-				!syncErrorHook &&
-				(alias === 'rm,fe' || alias === 'msh,rm,fe'))
+			(syncPlain && (alias === 'rm,fe' || alias === 'msh,rm,fe'))
 		)
-			return responseMode === 'set-with-default-headers' && inference.set
-				? createInlineDefaultHeaderHandler(
-						responseMap as any,
-						handler as any
-					)
-				: createInlineSetHandler(responseMap as any, handler as any)
+			return createInlineHandler(
+				responseMap as any,
+				handler as any,
+				responseMode === 'set-with-default-headers' && inference.set
+					? 2
+					: 1
+			)
 	}
 
 	// per route, hit or miss: a fresh isolate still needs `new Function`

@@ -3,23 +3,26 @@ import { describe, it, expect } from 'bun:test'
 /** The statically wired bridge must match a bridge initialized at runtime. */
 describe('statically wired TypeBox bridge', () => {
 	const MEMBERS = [
-		'applyCoercions',
-		'TypeBoxValidator',
-		'TypeBoxValidatorCache',
-		'coerceFormData',
-		'coerceQuery',
-		'coerceRoot',
-		'coerceStringToStructure',
-		'coerceBody',
-		'hasTypes',
-		'Intersect'
+		'createTypeBoxValidator',
+		'coercesForSlot',
+		'compileMultiTypeBoxMember',
+		'expectedForSchema',
+		'gatherCookieConfig',
+		'findSchemaError',
+		'collapseCoercionErrors',
+		'snapshotSchema',
+		'snapshotHookSchemas',
+		'getQueryParseChannels',
+		'schemaMediaKind',
+		'isMaybeEmptySchema',
+		'clearTypeboxCaches'
 	] as const
 
 	// Deferred through `type/typebox-value`: the runtime bridge is wired at import
 	// time, so it holds the pre-load stubs and cannot be identity-compared.
 	// `typebox-value` is the seam the stubs resolve to, so the mirror must match
 	// THAT, otherwise a statically wired build calls a different function
-	const DEFERRED = ['Compile', 'Decode', 'HasCodec', 'Clone'] as const
+	const DEFERRED = ['Compile', 'Decode', 'Check', 'Errors'] as const
 
 	// Same, one seam over: `Ref` is a `typebox/type` builder, deferred behind
 	// the separate `typebox-type` latch
@@ -37,6 +40,8 @@ describe('statically wired TypeBox bridge', () => {
 			string,
 			unknown
 		>
+
+		expect(Object.keys(live).sort()).toEqual(Object.keys(bridge).sort())
 
 		for (const member of MEMBERS) {
 			expect(live[member]).toBe(bridge[member])

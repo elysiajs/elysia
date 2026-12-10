@@ -28,15 +28,14 @@ describe('typebox-value', () => {
 		// force the lazy load, then read the healed binding
 		ops.Check(t.String(), 'ok')
 
-		const value = await import('typebox/value')
+		const valueOps = await import('../../src/type/typebox-value-ops')
 		const schema = await import('typebox/schema')
-		const compile = await import('typebox/compile')
 
-		expect(ops.Check).toBe(value.Check)
-		expect(ops.HasCodec).toBe(value.HasCodec)
+		expect(ops.Check).toBe(valueOps.Check)
+		expect(ops.HasCodec).toBe(valueOps.HasCodec)
 		expect(ops.SchemaCompile).toBe(schema.Compile)
 		expect(ops.Build).toBe(schema.Build)
-		expect(ops.Compile).toBe(compile.Compile)
+		expect(ops.Compile).toBe(valueOps.Compile)
 	})
 
 	/**
@@ -48,6 +47,7 @@ describe('typebox-value', () => {
 		const value = await import('typebox/value')
 		const schema = await import('typebox/schema')
 		const compile = await import('typebox/compile')
+		const valueOps = await import('../../src/type/typebox-value-ops')
 
 		const Check = ((...args: Parameters<typeof value.Check>) =>
 			value.Check(...args)) as typeof value.Check
@@ -64,7 +64,14 @@ describe('typebox-value', () => {
 			setupTypebox({ typebox: { value, schema, compile } })
 			expect(ops.Check).toBe(value.Check)
 		} finally {
-			ops.injectTypebox({ value, schema, compile })
+			ops.injectTypebox({
+				value: valueOps,
+				schema: {
+					Compile: valueOps.SchemaCompile,
+					Build: valueOps.Build
+				},
+				compile: { Compile: valueOps.Compile }
+			})
 		}
 	})
 
@@ -80,6 +87,7 @@ describe('typebox-value', () => {
 		const compile = await import('typebox/compile')
 		const type = await import('typebox/type')
 		const system = await import('typebox/system')
+		const valueOps = await import('../../src/type/typebox-value-ops')
 
 		expect(() => setupTypebox({ typebox: { value } })).toThrow()
 		expect(() => setupTypebox({ typebox: { value, schema } })).toThrow()
@@ -95,7 +103,14 @@ describe('typebox-value', () => {
 				setupTypebox({ typebox: { type, system } })
 			).not.toThrow()
 		} finally {
-			ops.injectTypebox({ value, schema, compile })
+			ops.injectTypebox({
+				value: valueOps,
+				schema: {
+					Compile: valueOps.SchemaCompile,
+					Build: valueOps.Build
+				},
+				compile: { Compile: valueOps.Compile }
+			})
 		}
 	})
 
@@ -106,11 +121,12 @@ describe('typebox-value', () => {
 	 */
 	it('typebox-value-live mirrors every post-load binding', async () => {
 		const live = await import('../../src/type/typebox-value-live')
+		const valueOps = await import('../../src/type/typebox-value-ops')
 
 		ops.injectTypebox({
-			value: await import('typebox/value'),
-			schema: await import('typebox/schema'),
-			compile: await import('typebox/compile')
+			value: valueOps,
+			schema: { Compile: valueOps.SchemaCompile, Build: valueOps.Build },
+			compile: { Compile: valueOps.Compile }
 		})
 
 		expect(Object.keys(live).sort()).toEqual(Object.keys(ops).sort())

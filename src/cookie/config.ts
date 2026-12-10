@@ -1,6 +1,9 @@
-import { compositionKeys, nullObject, refTargets } from '../utils'
+import { nullObject } from '../utils'
+import { getReconstruct } from '../compile/aot'
+import { gatherCookieConfig } from '../type/bridge'
 import type { AnySchema } from '../type'
 import type { BaseCookie, CookieOptions } from './types'
+import { COOKIE_ATTRIBUTE_KEYS } from './cookie'
 import { InvalidCookie } from './error'
 
 export interface AppCookieConfig extends CookieOptions {
@@ -28,26 +31,13 @@ export interface CompiledCookieConfig {
 	legacySignature: boolean
 }
 
-const ATTRIBUTE_KEYS = new Set<string>([
-	'domain',
-	'expires',
-	'httpOnly',
-	'maxAge',
-	'path',
-	'priority',
-	'sameSite',
-	'secure',
-	'partitioned'
-])
-
 function getAttributes(source: Partial<BaseCookie> | undefined) {
 	if (!source) return
 
 	let out: Record<string, unknown> | undefined
 
-	for (const key of Object.keys(source))
-		if (ATTRIBUTE_KEYS.has(key))
-			(out ??= nullObject())[key] = source[key as keyof BaseCookie]
+	for (const key of COOKIE_ATTRIBUTE_KEYS)
+		if (Object.hasOwn(source, key)) (out ??= nullObject())[key] = source[key]
 
 	return out as Partial<BaseCookie> | undefined
 }
@@ -61,91 +51,6 @@ const hasUsableSecret = (
 		? secrets.some((s) => !!s?.trim())
 		: !!secrets?.trim()
 
-// cookie config, object-level and per field
-interface Gathered {
-	config: AppCookieConfig
-	fields: Record<string, AppCookieConfig>
-	// each field's schema, past any `$ref`
-	schemas?: Record<string, any>
-}
-
-const emptyGathered = (): Gathered => ({
-	config: nullObject(),
-	fields: nullObject()
-})
-
-// without `sign` and `~unset` (a field's other way to ask for signing),
-// sorted keys, `secrets` as a list
-function comparableConfig(config: Record<string, any>) {
-	const out: Record<string, unknown> = nullObject()
-
-	for (const key of Object.keys(config).sort())
-		if (key !== 'sign' && key !== '~unset')
-			out[key] = key === 'secrets' ? listKey(config[key]) : config[key]
-
-	return out
-}
-
-// string key of a candidate's config ignoring `sign`, for equality
-const signlessKey = (from: Gathered) => {
-	const fields: Record<string, unknown> = nullObject()
-	for (const name of Object.keys(from.fields).sort()) {
-		const field = comparableConfig(from.fields[name])
-		if (Object.keys(field).length) fields[name] = field
-	}
-
-	return JSON.stringify([comparableConfig(from.config), fields])
-}
-
-const badRefError = () =>
-	new Error(
-		'[Elysia] Cookie schema `$ref` is unresolvable or ambiguous; use a model name or `$id` instead'
-	)
-
-// a string and a one-item list compare equal
-const listKey = (value: unknown) =>
-	JSON.stringify(typeof value === 'string' ? [value] : value)
-
-function foldConfig(into: Record<string, any>, config: any) {
-	for (const key in config) {
-		const value = config[key]
-		const prev = into[key]
-
-		if (value === undefined) continue
-		if (prev === undefined) into[key] = value
-		else if (key === 'sign')
-			into.sign =
-				prev === true ||
-				value === true ||
-				([] as unknown[]).concat(prev, value)
-		else if (
-			(key === 'secrets' || key === 'legacySignature') &&
-			listKey(prev) !== listKey(value)
-		)
-			throw new Error(
-				`[Elysia] Merged cookie schemas disagree on \`${key}\``
-			)
-	}
-}
-
-function fieldCodec(schema: any): ((value: unknown) => unknown) | undefined {
-	// a TypeBox codec always carries both directions
-	const encode = schema?.['~codec']?.encode
-	if (encode) return encode
-
-	let found: ((value: unknown) => unknown) | undefined
-	for (const member of schema?.anyOf ?? []) {
-		const kind = member?.['~kind']
-		if (kind === 'Null' || kind === 'Undefined') continue
-
-		const codec = fieldCodec(member)
-		if (!codec || found) return
-		found = codec
-	}
-
-	return found
-}
-
 export function compileCookieConfig(
 	routeSchema: AnySchema | string | undefined,
 	appConfig: AppCookieConfig | undefined,
@@ -153,86 +58,28 @@ export function compileCookieConfig(
 	// merge guard and macro entries, outermost first
 	schemas?: { cookie?: unknown }[]
 ): CompiledCookieConfig {
-	const roots = [
-		routeSchema,
-		...(schemas ?? []).map((schema) => schema?.cookie).reverse()
-	].map((schema) => (typeof schema === 'string' ? models?.[schema] : schema))
+	const walk = gatherCookieConfig ?? getReconstruct()?.gatherCookieConfig
+	let routeConfig: AppCookieConfig
+	let fieldConfigs: Record<string, AppCookieConfig>
+	let encode: CompiledCookieConfig['encode']
 
-	let findTargets: ReturnType<typeof refTargets> | undefined
-	const resolve = (name: string) =>
-		(findTargets ??= refTargets(roots, models))(name)
-
-	const gather = (
-		schema: any,
-		into: Gathered,
-		// field name, undefined at the cookie object
-		field: string | undefined,
-		path: Set<unknown>
-	): void => {
-		if (!schema || path.has(schema)) return
-		path.add(schema)
-
-		const ref = schema.$ref
-		const targets = typeof ref === 'string' ? [...resolve(ref)] : [ref]
-
-		if (
-			(typeof ref === 'string' && !targets.length) ||
-			schema.$dynamicRef !== undefined ||
-			schema.$recursiveRef !== undefined
-		)
-			throw badRefError()
-
-		if (field === undefined) {
-			foldConfig(into.config, schema.config)
-			for (const name in schema.properties)
-				gather(schema.properties[name], into, name, new Set())
-		} else {
-			if (typeof ref !== 'string')
-				(into.schemas ??= nullObject())[field] ??= schema
-
-			if (schema.config)
-				foldConfig((into.fields[field] ??= nullObject()), schema.config)
-		}
-
-		if (targets.length > 1) {
-			// ambiguous name: candidates must agree but `sign`
-			let first: string | undefined
-			for (const target of targets) {
-				const from = emptyGathered()
-				gather(target, from, field, path)
-
-				if ((first ??= signlessKey(from)) !== signlessKey(from))
-					throw badRefError()
-
-				foldConfig(into.config, from.config)
-				for (const name in from.schemas)
-					(into.schemas ??= nullObject())[name] ??= from.schemas[name]
-				for (const name in from.fields)
-					foldConfig(
-						(into.fields[name] ??= nullObject()),
-						from.fields[name]
-					)
+	if (walk) {
+		const gathered = walk(routeSchema, models, schemas)
+		routeConfig = gathered.config
+		fieldConfigs = gathered.fields
+		encode = gathered.encode
+	} else {
+		const schema = (
+			typeof routeSchema === 'string' ? models?.[routeSchema] : routeSchema
+		) as any
+		routeConfig = schema?.config ?? nullObject()
+		fieldConfigs = nullObject()
+		if (schema?.properties)
+			for (const name in schema.properties) {
+				const config = schema.properties[name]?.config
+				if (config) fieldConfigs[name] = config
 			}
-		} else gather(targets[0], into, field, path)
-
-		for (const key of compositionKeys)
-			if (Array.isArray(schema[key]))
-				for (const member of schema[key])
-					gather(member, into, field, path)
-
-		// deferred action: its operand, not t.Pick / t.Omit keys
-		if (schema['~kind'] === 'Deferred')
-			for (const operand of [].concat(schema.parameters?.[0]))
-				gather(operand, into, field, path)
-
-		path.delete(schema)
 	}
-
-	const route = emptyGathered()
-	for (const root of roots) gather(root, route, undefined, new Set())
-
-	const routeConfig = route.config
-	const fieldConfigs = route.fields
 
 	const appAttributes = getAttributes(appConfig)
 	const routeAttributes = getAttributes(routeConfig)
@@ -248,13 +95,14 @@ export function compileCookieConfig(
 	if (!defaults.path) defaults.path = '/'
 
 	const rawSign = routeConfig.sign ?? appConfig?.sign
-	let globalSign: true | string[] | undefined
-
-	if (rawSign === undefined) globalSign = undefined
-	else if (rawSign === true) globalSign = true
-	else if (Array.isArray(rawSign))
-		globalSign = rawSign.length ? rawSign : undefined
-	else globalSign = [rawSign]
+	const globalSign: true | string[] | undefined =
+		rawSign === undefined || rawSign === true
+			? rawSign
+			: Array.isArray(rawSign)
+				? rawSign.length
+					? rawSign
+					: undefined
+				: [rawSign]
 
 	const globalSecrets =
 		routeConfig.secrets !== undefined
@@ -287,36 +135,25 @@ export function compileCookieConfig(
 	if (globalSign !== undefined) hasSign = true
 
 	if (hasSign) {
-		if (globalSign !== undefined && !hasUsableSecret(globalSecrets)) {
-			const fieldsWithOwnSecrets = new Set<string>()
+		const hasGlobal = hasUsableSecret(globalSecrets)
+		if (globalSign !== undefined && !hasGlobal) {
+			const owned = new Set<string>()
 			for (const name in fields)
-				if (hasUsableSecret(fields[name].secrets))
-					fieldsWithOwnSecrets.add(name)
+				if (hasUsableSecret(fields[name].secrets)) owned.add(name)
 
-			const fieldKeys = Object.keys(fields)
-
-			const uncovered =
-				globalSign === true
-					? fieldKeys.length === 0 ||
-						fieldKeys.some((n) => !fieldsWithOwnSecrets.has(n))
-					: globalSign.some((n) => !fieldsWithOwnSecrets.has(n))
-
-			if (uncovered) throw InvalidCookie.secret()
+			const targets =
+				globalSign === true ? Object.keys(fields) : globalSign
+			if (
+				(globalSign === true && !targets.length) ||
+				targets.some((n) => !owned.has(n))
+			)
+				throw InvalidCookie.secret()
 		}
 
-		for (const name in fields)
-			if (
-				fields[name].sign &&
-				!hasUsableSecret(fields[name].secrets) &&
-				!hasUsableSecret(globalSecrets)
-			)
-				throw InvalidCookie.secret(name)
-	}
-
-	let encode: CompiledCookieConfig['encode']
-	for (const name in route.schemas) {
-		const codec = fieldCodec(route.schemas[name])
-		if (codec) (encode ??= nullObject())[name] = codec
+		if (!hasGlobal)
+			for (const name in fields)
+				if (fields[name].sign && !hasUsableSecret(fields[name].secrets))
+					throw InvalidCookie.secret(name)
 	}
 
 	return {
@@ -341,15 +178,21 @@ export const acceptsLegacySignature = (
 	config: CompiledCookieConfig
 ) => config.fields[name]?.legacySignature ?? config.legacySignature
 
+export const isDeclaredSigned = (name: string, config: CompiledCookieConfig) =>
+	!!(
+		config.fields[name]?.sign ||
+		config.globalSign === true ||
+		config.globalSignSet?.has(name)
+	)
+
 export function resolveSignSecrets(
 	name: string,
 	config: CompiledCookieConfig
 ): CompiledCookieConfig['globalSecrets'] | undefined {
 	const field = config.fields[name]
-
 	if (field?.sign) return field.secrets ?? config.globalSecrets
 
-	if (config.globalSign === true || config.globalSignSet?.has(name) === true)
+	if (config.globalSign === true || config.globalSignSet?.has(name))
 		// declared signed with no usable secret: an empty one verifies nothing,
 		// so a read rejects where an unset secret (reads as unsigned) or a
 		// `null`-only rotation (accepts unsigned) would pass the client's value
@@ -371,12 +214,7 @@ export function isCookieSigned(
 	)
 		return { signed: true, secrets }
 
-	if (
-		config.fields[name]?.sign ||
-		config.globalSign === true ||
-		config.globalSignSet?.has(name) === true
-	)
-		throw InvalidCookie.secret()
+	if (isDeclaredSigned(name, config)) throw InvalidCookie.secret()
 
 	return { signed: false }
 }

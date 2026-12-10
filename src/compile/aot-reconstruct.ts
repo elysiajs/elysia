@@ -12,7 +12,18 @@
  * The build-only source emitters/verifiers live in `aot-emit.ts`.
  */
 import { ELYSIA_TYPES } from '../type/constants'
+import { gatherCookieConfig } from '../type/cookie-config'
 import { originalFunction, replaceFunction } from '../type/shared'
+import {
+	collapseCoercionErrors,
+	findSchemaError
+} from '../type/validation-error'
+import { snapshotHookSchemas, snapshotSchema } from '../schema-snapshot'
+import {
+	getQueryParseChannels,
+	isMaybeEmptySchema,
+	schemaMediaKind
+} from '../type/jit-schema'
 import {
 	EMPTY_EXTERNALS,
 	type FrozenCheckFactory,
@@ -288,5 +299,13 @@ export const Reconstruct: ReconstructImpl = {
 	instantiateFrozenMirror,
 	instantiateFrozenDecodeMirror,
 	instantiateFrozenBoth,
-	reconstructInnerCodecs
+	reconstructInnerCodecs,
+	gatherCookieConfig,
+	findSchemaError,
+	collapseCoercionErrors,
+	snapshotSchema,
+	snapshotHookSchemas,
+	getQueryParseChannels,
+	schemaMediaKind,
+	isMaybeEmptySchema
 }

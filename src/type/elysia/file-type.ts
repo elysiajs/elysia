@@ -100,6 +100,9 @@ export function takeFileTypeChecks() {
 	return pending
 }
 
+const queueFileTypeCheck = (file: File, check: Promise<true | string>) =>
+	(pendingFileTypeChecks ??= []).push({ file, check })
+
 export function maybeQueueFileTypeCheck(
 	value: File,
 	types: FileType[],
@@ -115,34 +118,31 @@ export function maybeQueueFileTypeCheck(
 
 	if (budget.count++ >= budget.limit) {
 		if (budget.count === budget.limit + 1)
-			(pendingFileTypeChecks ??= []).push({
-				file: value,
-				check: Promise.resolve(`Expect at most ${budget.limit} files`)
-			})
+			queueFileTypeCheck(
+				value,
+				Promise.resolve(`Expect at most ${budget.limit} files`)
+			)
 
 		return
 	}
 
 	if (!fileTypeDetectors) {
 		warnMissingFileTypeDetector()
-		;(pendingFileTypeChecks ??= []).push({
-			file: value,
-			check: Promise.resolve(message)
-		})
+		queueFileTypeCheck(value, Promise.resolve(message))
 
 		return
 	}
 
-	;(pendingFileTypeChecks ??= []).push({
-		file: value,
-		check: detectFileType(value).then(
+	queueFileTypeCheck(
+		value,
+		detectFileType(value).then(
 			(mime) =>
 				mime && matchesAnyFileType(mime, types)
 					? (true as const)
 					: message,
 			() => message
 		)
-	})
+	)
 }
 
 // does `mime` match any of the accepted file types?
@@ -171,14 +171,7 @@ export function checkFileExtension(type: string, extension: string) {
 export function parseFileUnit(size: FileUnit) {
 	if (typeof size !== 'string') return size
 
-	switch (size.slice(-1)) {
-		case 'k':
-			return +size.slice(0, size.length - 1) * 1024
-
-		case 'm':
-			return +size.slice(0, size.length - 1) * 1048576
-
-		default:
-			return +size
-	}
+	const unit = size.slice(-1)
+	const mult = unit === 'k' ? 1024 : unit === 'm' ? 1048576 : 0
+	return mult ? +size.slice(0, -1) * mult : +size
 }

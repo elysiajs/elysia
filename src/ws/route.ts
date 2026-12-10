@@ -1,6 +1,9 @@
 import { RouteValidator } from '../validator/route'
-import { isBridgeLive } from '../type/bridge'
-import { ELYSIA_TYPES } from '../type/constants'
+import {
+	getQueryParseChannels,
+	isBridgeLive,
+	isMaybeEmptySchema
+} from '../type/bridge'
 import { EmptyObject, isSocketQuiet, nullObject } from '../utils'
 import { frozenRootOf } from '../generation'
 import { sucrose } from '../sucrose'
@@ -16,7 +19,6 @@ import {
 } from '../cookie/utils'
 import {
 	deriveModes,
-	getQueryParseChannels,
 	joinDeriveEntries,
 	replaceDeriveContext,
 	mergeDerive
@@ -33,6 +35,7 @@ import {
 	Compiled,
 	aotDriftMessage,
 	frozenRouteValidator,
+	getReconstruct,
 	isBridgeNotInitialized,
 	warnAotDrift,
 	type CapturedHandler
@@ -466,13 +469,14 @@ export function buildWSRoute(
 
 	const cookieRoot = composed.cookie as any
 	// t.MaybeEmpty is optional as a property only: an empty root jar is still validated
+	const isMaybeEmpty =
+		isMaybeEmptySchema ?? getReconstruct()?.isMaybeEmptySchema
 	const cookieIsOptional =
-		!!cookieRoot?.['~optional'] &&
-		cookieRoot['~elyTyp'] !== ELYSIA_TYPES.MaybeEmpty
+		!!cookieRoot?.['~optional'] && !isMaybeEmpty?.(cookieRoot)
 
-	const queryChannels = getQueryParseChannels(
-		(validators.query as any)?.schema
-	)
+	const queryChannels = (
+		getQueryParseChannels ?? getReconstruct()?.getQueryParseChannels
+	)?.((validators.query as any)?.schema)
 	const queryArray = queryChannels?.array
 	const queryObject = queryChannels?.object
 

@@ -17,6 +17,8 @@ const HAS_FILE = typeof File !== 'undefined'
 const HAS_NESTING = /[.[]/
 const MAX_NESTING = 64
 const MAX_NESTED_NODES = 100_000
+const { isArray } = Array
+const isDigit = (c: number) => c >= ZERO && c <= NINE
 
 function tryParseJson(
 	val: string
@@ -49,7 +51,7 @@ function resolveValue(entries: FormDataEntryValue[]): unknown {
 		const e = entries[i]
 		if (typeof e === 'string') {
 			const parsed = tryParseJson(e)
-			if (jsonObj === undefined && parsed && !Array.isArray(parsed))
+			if (jsonObj === undefined && parsed && !isArray(parsed))
 				jsonObj = parsed as Record<string, unknown>
 			result[i] = parsed ?? e
 		} else {
@@ -77,26 +79,25 @@ function setNested(
 	let i = 0
 	let depth = 0
 	const len = path.length
+	const cc = (p: number) => path.charCodeAt(p)
 
 	while (i < len) {
 		if (++depth > MAX_NESTING) return
 		let key: string | number
-		let nextIsArrayIdx = false
 
-		if (path.charCodeAt(i) === BRACKET_O) {
-			const ch2 = path.charCodeAt(++i)
+		if (cc(i) === BRACKET_O) {
+			const ch2 = cc(++i)
 
 			if (ch2 === QUOTE_1 || ch2 === QUOTE_2) {
 				const start = ++i
-				while (i < len && path.charCodeAt(i) !== ch2) i++
+				while (i < len && cc(i) !== ch2) i++
 				key = path.slice(start, i)
 				i += 2 // skip quote + ]
 			} else {
 				const start = i
 				let allDigits = i < len
-				while (i < len && path.charCodeAt(i) !== BRACKET_C) {
-					const c = path.charCodeAt(i)
-					if (c < ZERO || c > NINE) allDigits = false
+				while (i < len && cc(i) !== BRACKET_C) {
+					if (!isDigit(cc(i))) allDigits = false
 					i++
 				}
 
@@ -107,20 +108,20 @@ function setNested(
 		} else {
 			const start = i
 			while (i < len) {
-				const c = path.charCodeAt(i)
+				const c = cc(i)
 				if (c === DOT || c === BRACKET_O) break
 				i++
 			}
 			key = path.slice(start, i)
 		}
 
-		if (path.charCodeAt(i) === DOT) i++
+		if (cc(i) === DOT) i++
 
 		if (typeof key === 'string' && dangerousKeys.has(key)) return
 
 		// skip any out-of-order/sparse index
 		if (
-			Array.isArray(current) &&
+			isArray(current) &&
 			!(
 				typeof key === 'number' &&
 				Number.isInteger(key) &&
@@ -135,18 +136,9 @@ function setNested(
 			return
 		}
 
-		if (path.charCodeAt(i) === BRACKET_O) {
-			const code = path.charCodeAt(i + 1)
-			nextIsArrayIdx = code >= ZERO && code <= NINE
-		}
-
 		const existing = current[key]
-		if (existing === undefined) {
-			if (--budget.left < 0) return
-			current = current[key] = nextIsArrayIdx ? [] : new EmptyObject()
-			continue
-		}
 		if (
+			existing &&
 			typeof existing === 'object' &&
 			(!HAS_FILE || !(existing instanceof File))
 		) {
@@ -155,13 +147,14 @@ function setNested(
 		}
 		if (typeof existing === 'string') {
 			const parsed = tryParseJson(existing)
-			if (parsed && !Array.isArray(parsed)) {
+			if (parsed && !isArray(parsed)) {
 				current = current[key] = parsed
 				continue
 			}
 		}
 		if (--budget.left < 0) return
-		current = current[key] = nextIsArrayIdx ? [] : new EmptyObject()
+		current = current[key] =
+			cc(i) === BRACKET_O && isDigit(cc(i + 1)) ? [] : new EmptyObject()
 	}
 }
 

@@ -15,9 +15,9 @@ import {
 	acceptsEmpty,
 	carryCodec,
 	carryRefine,
-	COERCE_LEAF_CTOR,
 	constString,
 	emptyAsUndefined,
+	getCoerceLeafCtor,
 	buildCoercedFromPlan as buildCoercedFromScalarPlan,
 	type CoerceLeaf,
 	type CoerceNode,
@@ -134,74 +134,54 @@ export function coerce(
 		}
 
 		let out: any = node
-
-		// Combinators
-		for (const key of ['anyOf', 'oneOf', 'allOf'] as const) {
-			const arr = node[key]
-			if (!Array.isArray(arr)) continue
-
-			let newArr: BaseSchema[] | undefined
-			for (let i = 0, len = arr.length; i < len; i++) {
-				const item = arr[i]!
-				// a root union / intersect member is a root as well
-				const r = walk(item, isRoot, isRootProperty)
-
-				if (r !== item) {
-					newArr ??= arr.slice()
-					newArr[i] = r
-				}
-			}
-
-			if (newArr) {
-				out = cloneNode(node, out)
-				out[key] = newArr
-			}
+		const set = (k: string, v: unknown) => {
+			out = cloneNode(node, out)
+			out[k] = v
 		}
+		const walkArr = (key: string, childRoot: boolean) => {
+			const arr = (node as any)[key]
+			if (!Array.isArray(arr)) return
+			let next: BaseSchema[] | undefined
+			for (let i = 0; i < arr.length; i++) {
+				const r = walk(arr[i]!, childRoot, isRootProperty)
+				if (r !== arr[i]) (next ??= arr.slice())[i] = r
+			}
+			if (next) set(key, next)
+		}
+		const walkRec = (key: string, childRootProp: boolean) => {
+			const rec = (node as any)[key]
+			if (!rec) return
+			let next: Record<string, BaseSchema> | undefined
+			for (const k in rec) {
+				const r = walk(rec[k]!, false, childRootProp)
+				if (r !== rec[k]) (next ??= { ...rec })[k] = r
+			}
+			if (next) set(key, next)
+		}
+
+		// Combinators (a root union / intersect member is a root as well)
+		for (const key of ['anyOf', 'oneOf', 'allOf']) walkArr(key, isRoot)
 
 		if (
 			options?.emptyString &&
 			node['~elyTyp'] === ELYSIA_TYPES.MaybeEmpty &&
 			!(node.anyOf as any)?.some(acceptsEmpty)
-		) {
-			out = cloneNode(node, out)
-			out.anyOf = [...out.anyOf, emptyAsUndefined()]
-		}
+		)
+			set('anyOf', [...out.anyOf, emptyAsUndefined()])
 
 		// Not
 		if (node.not && !isRootProperty) {
 			const r = walk(node.not, false)
-			if (r !== node.not) {
-				out = cloneNode(node, out)
-				out.not = r
-			}
+			if (r !== node.not) set('not', r)
 		}
 
 		// Items (array or tuple)
-		if (node.items) {
-			const items = node.items
-			if (Array.isArray(items)) {
-				let newItems: BaseSchema[] | undefined
-				for (let i = 0, len = items.length; i < len; i++) {
-					const item = items[i]!
-					const r = walk(item, false, isRootProperty)
-					if (r !== item) {
-						newItems ??= items.slice()
-						newItems[i] = r
-					}
-				}
-
-				if (newItems) {
-					out = cloneNode(node, out)
-					out.items = newItems
-				}
-			} else {
-				const r = walk(items, false, isRootProperty)
-				if (r !== items) {
-					out = cloneNode(node, out)
-					out.items = r
-				}
+		if (node.items)
+			if (Array.isArray(node.items)) walkArr('items', false)
+			else {
+				const r = walk(node.items, false, isRootProperty)
+				if (r !== node.items) set('items', r)
 			}
-		}
 
 		// a rootPropertiesOnly root property only reaches its combinators and items
 		if (isRootProperty) {
@@ -209,53 +189,15 @@ export function coerce(
 			return out
 		}
 
-		if (node.properties) {
-			let newProps: Record<string, BaseSchema> | undefined
-			const props = node.properties
-			const childIsRootProp = options?.rootPropertiesOnly && isRoot
-
-			for (const k in props) {
-				const v = props[k]!
-				const r = walk(v, false, childIsRootProp)
-				if (r !== v) {
-					newProps ??= { ...props }
-					newProps[k] = r
-				}
-			}
-
-			if (newProps) {
-				out = cloneNode(node, out)
-				out.properties = newProps
-			}
-		}
+		walkRec('properties', !!(options?.rootPropertiesOnly && isRoot))
 
 		if (typeof node.additionalProperties === 'object') {
 			const r = walk(node.additionalProperties, false)
-			if (r !== node.additionalProperties) {
-				out = cloneNode(node, out)
-				out.additionalProperties = r
-			}
+			if (r !== node.additionalProperties) set('additionalProperties', r)
 		}
 
 		// Record (patternProperties)
-		if (node.patternProperties) {
-			let newPP: Record<string, BaseSchema> | undefined
-			const patternProps = node.patternProperties
-
-			for (const k in patternProps) {
-				const v = patternProps[k]!
-				const r = walk(v, false)
-				if (r !== v) {
-					newPP ??= { ...patternProps }
-					newPP[k] = r
-				}
-			}
-
-			if (newPP) {
-				out = cloneNode(node, out)
-				out.patternProperties = newPP
-			}
-		}
+		walkRec('patternProperties', false)
 
 		if (kind === 'Cyclic') {
 			const def = node.$defs![
@@ -265,10 +207,7 @@ export function coerce(
 			// a Cyclic root is a wrapper, its target def is the actual root
 			if (def) {
 				const r = walk(def, isRoot)
-				if (r !== def) {
-					out = cloneNode(node, out)
-					out.$defs = { ...node.$defs, [node.$ref!]: r }
-				}
+				if (r !== def) set('$defs', { ...node.$defs, [node.$ref!]: r })
 			}
 		}
 
@@ -284,9 +223,12 @@ export type CoerceOption =
 	| [CoerceParameters[1]]
 	| [CoerceParameters[1], CoerceParameters[2]]
 
-let _coerceRoot: CoerceOption[] | undefined
+let _coercions: (CoerceOption[] | undefined)[] = []
+const cached = (i: number, build: () => CoerceOption[]) =>
+	(_coercions[i] ??= build())
+
 export const coerceRoot = (): CoerceOption[] =>
-	(_coerceRoot ??= [
+	cached(0, () => [
 		[
 			[
 				['Number', Numeric],
@@ -318,24 +260,20 @@ const toObjectString = (x: BaseSchema & TSchemaOptions, node: BaseSchema) =>
 const toArrayString = (x: BaseSchema & TSchemaOptions, node: BaseSchema) =>
 	keepHidden(node, ArrayString((x.items ?? {}) as any, x))
 
-let _coerceQuery: CoerceOption[] | undefined
 export const coerceQuery = (): CoerceOption[] =>
-	(_coerceQuery ??= [
+	cached(1, () => [
 		[
 			[
 				['Object', toObjectString],
 				['Array', toArrayString]
 			],
-			{
-				root: false
-			}
+			{ root: false }
 		],
 		...coerceRoot()
 	])
 
-let _coerceBody: CoerceOption[] | undefined
 export const coerceBody = (): CoerceOption[] =>
-	(_coerceBody ??= [
+	cached(2, () => [
 		[
 			[
 				['Number', Numeric],
@@ -347,37 +285,23 @@ export const coerceBody = (): CoerceOption[] =>
 		[[['Integer', IntegerString]]]
 	])
 
-let _coerceFormData: CoerceOption[] | undefined
 export const coerceFormData = (): CoerceOption[] =>
-	(_coerceFormData ??= [
+	cached(3, () => [
 		[[['Integer', IntegerString]]],
 		...coerceRoot(),
-		[
-			[['Object', toObjectString]],
-			{
-				rootPropertiesOnly: true
-			}
-		],
-		[
-			[['Array', toArrayString]],
-			{
-				root: false
-			}
-		]
+		[[['Object', toObjectString]], { rootPropertiesOnly: true }],
+		[[['Array', toArrayString]], { root: false }]
 	])
 
 // headers, params
-let _coerceStringToStructure: CoerceOption[] | undefined
 export const coerceStringToStructure = (): CoerceOption[] =>
-	(_coerceStringToStructure ??= [
+	cached(4, () => [
 		[
 			[
 				['Object', toObjectString],
 				['Array', toArrayString]
 			],
-			{
-				rootPropertiesOnly: true
-			}
+			{ rootPropertiesOnly: true }
 		],
 		...coerceRoot()
 	])
@@ -416,8 +340,7 @@ export function captureCoercePlan(
 			return site
 		}
 
-		// @ts-expect-error
-		if (ely && COERCE_LEAF_CTOR[ely] && (!o || o['~elyTyp'] !== ely)) {
+		if (ely && getCoerceLeafCtor(ely) && (!o || o['~elyTyp'] !== ely)) {
 			any = true
 
 			const leaf: CoerceLeaf = { e: ely }
@@ -576,9 +499,5 @@ export const buildCoercedFromPlan = (
 ) => buildCoercedFromScalarPlan(original, plan, seen, rebuildObjStr)
 
 export function deferCoercions() {
-	_coerceRoot = undefined
-	_coerceQuery = undefined
-	_coerceFormData = undefined
-	_coerceStringToStructure = undefined
-	_coerceBody = undefined
+	_coercions = []
 }

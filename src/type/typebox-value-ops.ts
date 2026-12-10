@@ -1,13 +1,15 @@
 /**
- * Named re-exports of the TypeBox value side Elysia uses, so bundlers can
- * tree-shake the rest when it is loaded through a literal `require`
+ * Named re-exports of the value-side ops Elysia uses, backed by `typebox/schema`
+ * and `typebox/system` (without pulling in `typebox/value` or `typebox/compile`)
  *
  * Side-effect free: it loads lazily, possibly after a user's `Settings.Set`
  */
 export {
+	Build,
 	Check,
 	Clean,
 	Clone,
+	Compile,
 	Create,
 	Decode,
 	DecodeUnsafe,
@@ -15,7 +17,6 @@ export {
 	Encode,
 	EncodeUnsafe,
 	Errors,
-	HasCodec
-} from 'typebox/value'
-export { Build, Compile as SchemaCompile } from 'typebox/schema'
-export { Compile } from 'typebox/compile'
+	HasCodec,
+	SchemaCompile
+} from './value-ops'

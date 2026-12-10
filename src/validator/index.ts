@@ -1,37 +1,22 @@
 import type { TSchema } from 'typebox/type'
 import type { TLocalizedValidationError } from 'typebox/error'
-import type { Validator as CompiledTypeBoxValidator } from 'typebox/compile'
 
 import { ValidationError } from '../error'
 import { type AnySchema, type StandardSchemaV1Like } from '../type'
 
 import type { ElysiaConfig, MaybePromise } from '../types'
 import type { CoerceOption } from '../type/coerce'
-import {
-	clearCoerceLeafCache,
-	clearSharedReferenceCaches,
-	nonAdditionalProperties
-} from '../type/shared'
-import {
-	Compiled,
-	inAotBuild,
-	type ProgramId,
-	type ValidatorSlot
-} from '../compile/aot'
+import type { ProgramId, ValidatorSlot } from '../compile/aot'
+import type { TypeBoxValidator } from '../type/validator'
 
 import {
-	Clone,
-	Compile,
-	applyCoercions,
-	TypeBoxValidator,
-	TypeBoxValidatorCache,
-	Intersect,
-	HasCodec
+	createTypeBoxValidator,
+	clearTypeboxCaches,
+	compileMultiTypeBoxMember,
+	type CompiledMultiTypeBoxMember
 } from '../type/bridge'
 import { assignOwn } from '../utils'
 import { isAsyncFunction, isSingleSchema } from '../compile/utils'
-import { hasProperty } from '../type/utils'
-import { hasClosedObject, stripRejected } from '../type/validator/clean-safe'
 
 export interface ValidatorOptions {
 	app?: { ['~programId']?: ProgramId }
@@ -58,6 +43,21 @@ export type ToSubTypeValidator<T> = T extends AnySchema
 		? TypeBoxValidator<T>
 		: StandardValidator
 	: never
+
+const UNSUPPORTED_SCHEMA =
+	'Elysia Validator support only TypeBox and Standard Schema'
+
+function shiftSchema<T, O extends { schemas?: any[] }>(
+	schema: T | undefined | null,
+	options?: O
+): [T, O | undefined] | undefined {
+	if (schema != null) return [schema, options]
+	if (!options?.schemas?.length) return
+	return [
+		options.schemas[0],
+		{ ...options, schemas: options.schemas.slice(1) }
+	]
+}
 
 export abstract class Validator {
 	isAsync: boolean = true
@@ -103,12 +103,9 @@ export abstract class Validator {
 		name: AnySchema | string | undefined | null,
 		options?: ValidatorOptions
 	) {
-		if (name == null) {
-			if (!options?.schemas?.length) return
-
-			name = options.schemas[0]
-			options = { ...options, schemas: options.schemas.slice(1) }
-		}
+		const shifted = shiftSchema(name, options)
+		if (!shifted) return
+		;[name, options] = shifted
 
 		const schema = Validator.reference(name, options?.models)
 
@@ -132,92 +129,26 @@ export abstract class Validator {
 				'[Elysia] Compiled schema detected. Please pass t.Schema instead.'
 			)
 
+		const isTB = (s: object) => '~kind' in s || '~elyAcl' in s
 		let isIntersectable = false
 
 		if (options?.schemas?.length) {
-			if (
-				'~kind' in schema &&
-				options.schemas.every((v) => '~kind' in v || '~elyAcl' in v)
-			)
+			if ('~kind' in schema && options.schemas.every(isTB))
 				isIntersectable = true
 			else return new MultiValidator(schema, options) as any
 		}
 
-		if ('~kind' in schema || '~elyAcl' in schema) {
-			const skipCache =
-				options?.normalize === false || !!options?.sanitize
-			const aot = options?.aot
-			const slot = options?.slot
-
-			const normalizeKey =
-				(options?.normalize === 'typebox' ? 'typebox' : '') +
-				(slot?.startsWith('response') ? '\0r' : '') +
-				(options?.eager ? '\0e' : '')
-
-			const appHasFrozen =
-				!!aot &&
-				!!slot &&
-				Compiled.hasValidator(
-					aot.method,
-					aot.path,
-					slot,
-					options?.app?.['~programId']
-				)
-
-			const appSpecific = appHasFrozen || inAotBuild()
-			const app = options?.app
-
-			const bypassCache =
-				(!!aot && !!slot && inAotBuild()) ||
-				(appHasFrozen && options?.normalize !== 'typebox') ||
-				(appSpecific && !app)
-
-			let cache = appSpecific
-				? app
-					? tbCaches.get(app)
-					: undefined
-				: tbCache
-
-			if (!isIntersectable && !skipCache && !bypassCache && cache) {
-				const cached = cache.get(
-					schema,
-					options?.coerces,
-					normalizeKey,
-					options?.models
-				)
-				if (cached) return cached
-			} else if (!cache && !bypassCache) {
-				const created = new TypeBoxValidatorCache()
-				cache = created
-				if (appSpecific && app) tbCaches.set(app, created)
-				else tbCache = created
-			}
-
-			const validator = new TypeBoxValidator(
-				schema,
+		if (isTB(schema))
+			return createTypeBoxValidator(
+				schema as TSchema,
 				options,
 				typeof name === 'string' ? name : undefined,
 				isIntersectable
 			) as any
 
-			if (!isIntersectable && !skipCache && !bypassCache)
-				cache!.set(
-					schema,
-					options?.coerces,
-					validator,
-					normalizeKey,
-					options?.models
-				)
-			return validator
-		}
+		if ('~standard' in schema) return new StandardValidator(schema) as any
 
-		if ('~standard' in schema) {
-			return new StandardValidator(schema) as any
-		}
-
-		throw new Error(
-			'Elysia Validator support only TypeBox and Standard Schema'
-		)
+		throw new Error(UNSUPPORTED_SCHEMA)
 	}
 
 	static response(
@@ -229,56 +160,35 @@ export abstract class Validator {
 			| null,
 		options?: ResponseValidatorOptions
 	): Map<number, Validator> | undefined {
-		if (schema == null) {
-			if (!options?.schemas?.length) return
+		const shifted = shiftSchema(schema as any, options)
+		if (!shifted) return
+		;[schema, options] = shifted
 
-			schema = options.schemas[0]
-			options = { ...options, schemas: options.schemas.slice(1) }
-		}
-
-		schema = Validator.reference(schema, options?.models)
-
-		const responseSlot = (status: number | string) =>
-			options?.aot ? (`response:${status}` as ValidatorSlot) : undefined
+		schema = Validator.reference(schema as any, options?.models)
 
 		// a `Map`: a numeric key on an object allocates storage sized to it
-		if (isSingleSchema(schema))
-			return new Map([
-				[
-					200,
-					Validator.create(schema as TSchema | StandardSchemaV1Like, {
-						...options,
-						slot: responseSlot(200),
-						schemas: options?.schemas
-							?.map((s) => toStatusBased(s)[200])
-							?.filter(Boolean)
-					})
-				]
-			])
-
-		const entries = Object.entries(schema)
-
 		return new Map(
-			entries.map(([k, v]): [number, Validator] => [
-				+k,
-				v instanceof Validator
-					? v
-					: Validator.create(v, {
-							...options,
-							slot: responseSlot(k),
-							schemas: options?.schemas
-								?.map((s) => toStatusBased(s)[k as any])
-								?.filter(Boolean)
-						})
-			])
+			Object.entries(toStatusBased(schema as any)).map(
+				([k, v]): [number, Validator] => [
+					+k,
+					v instanceof Validator
+						? v
+						: Validator.create(v as any, {
+								...options,
+								slot: options?.aot
+									? (`response:${k}` as ValidatorSlot)
+									: undefined,
+								schemas: options?.schemas
+									?.map((s) => toStatusBased(s)[k as any])
+									?.filter(Boolean)
+							})
+				]
+			)
 		)
 	}
 
 	static clear() {
-		tbCache?.clear()
-		tbCaches = new WeakMap()
-		clearCoerceLeafCache()
-		clearSharedReferenceCaches()
+		clearTypeboxCaches()
 	}
 }
 
@@ -301,15 +211,46 @@ const asyncStandardSchemaError = () =>
 		'[Elysia] An asynchronous Standard Schema was used where only synchronous validation is supported.'
 	)
 
+type StandardValidate = (
+	value: unknown
+) =>
+	| { value: unknown }
+	| { issues: unknown[] }
+	| Promise<{ value: unknown } | { issues: unknown[] }>
+
+function syncStandard(validate: StandardValidate, value: unknown): any {
+	const q = validate(value)
+	if (typeof (q as any)?.then === 'function') throw asyncStandardSchemaError()
+
+	return q
+}
+
+const unwrapStandard = (r: any, type: string | undefined, value: unknown) => {
+	if (r.issues) throw new ValidationError(type, value, r.issues)
+
+	return r.value
+}
+
+function runStandard(
+	validate: StandardValidate,
+	value: unknown,
+	type: string | undefined,
+	allowAsync: boolean
+): unknown {
+	const q = validate(value)
+	if (typeof (q as any)?.then === 'function') {
+		if (!allowAsync) throw asyncStandardSchemaError()
+
+		return Promise.resolve(q).then((r) => unwrapStandard(r, type, value))
+	}
+
+	return unwrapStandard(q, type, value)
+}
+
 export class StandardValidator extends Validator {
 	override mayReturnPromise = true
 
-	#validate: (
-		value: unknown
-	) =>
-		| { value: unknown }
-		| { issues: unknown[] }
-		| Promise<{ value: unknown } | { issues: unknown[] }>
+	#validate: StandardValidate
 
 	constructor(schema: StandardSchemaV1Like) {
 		super()
@@ -319,22 +260,12 @@ export class StandardValidator extends Validator {
 		this.isAsync = isAsyncStandardSchema(schema)
 	}
 
-	#sync(value: unknown) {
-		const q = this.#validate(value)
-
-		if (typeof (q as any)?.then === 'function')
-			throw asyncStandardSchemaError()
-
-		return q
-	}
-
 	Check(value: unknown): boolean {
-		return 'value' in this.#sync(value)
+		return 'value' in syncStandard(this.#validate, value)
 	}
 
 	Errors(value: unknown): TLocalizedValidationError[] {
-		// @ts-expect-error
-		return this.#sync(value).issues ?? []
+		return syncStandard(this.#validate, value).issues ?? []
 	}
 
 	EncodeFrom(value: unknown) {
@@ -342,35 +273,14 @@ export class StandardValidator extends Validator {
 	}
 
 	From(value: unknown, type?: string, allowAsync = this.isAsync): unknown {
-		const q = this.#validate(value)
-
-		if (typeof (q as any)?.then === 'function') {
-			if (!allowAsync) throw asyncStandardSchemaError()
-
-			return Promise.resolve(q).then((resolved) => {
-				if ('issues' in resolved)
-					throw new ValidationError(type, value, resolved.issues)
-
-				return resolved.value
-			})
-		}
-
-		// @ts-expect-error
-		if (q.issues) throw new ValidationError(type, value, q.issues)
-
-		// @ts-expect-error
-		return q.value
+		return runStandard(this.#validate, value, type, allowAsync)
 	}
 }
 
 export class MultiValidator extends Validator {
 	override isAsync = false
 
-	#schemas: (CompiledTypeBoxValidator | StandardSchemaV1Like)[]
-	#codecs: boolean[]
-	#hasDefaults: boolean[]
-	#stripsRejected: boolean[]
-	#asyncMembers: (TypeBoxValidator | null)[]
+	#schemas: (CompiledMultiTypeBoxMember | StandardSchemaV1Like)[]
 
 	constructor(
 		schema: TSchema | StandardSchemaV1Like,
@@ -382,95 +292,42 @@ export class MultiValidator extends Validator {
 		const schemas = [schema].concat(options.schemas!) as (
 			| TSchema
 			| StandardSchemaV1Like
-			| CompiledTypeBoxValidator
+			| CompiledMultiTypeBoxMember
 		)[]
 
-		const codecs: boolean[] = []
-		const hasDefaults: boolean[] = []
-		const stripsRejected: boolean[] = []
-		const asyncMembers: (TypeBoxValidator | null)[] = []
-
-		const shouldClose = options?.normalize === false
-
-		const compileMember = (rawSchema: TSchema, hd: boolean) => {
-			// through the bridge: a direct schema-snapshot import pulls it into the core bundle (~+300 B)
-			rawSchema = (TypeBoxValidator as any).own(rawSchema)
-			let coercedSchema = applyCoercions(rawSchema, options?.coerces)
-			if (shouldClose)
-				coercedSchema = nonAdditionalProperties(
-					coercedSchema as any
-				) as TSchema
-
-			const compiled = Compile(coercedSchema)
-
-			codecs.push(HasCodec(coercedSchema))
-			hasDefaults.push(hd)
-			stripsRejected.push(!shouldClose && hasClosedObject(coercedSchema))
-
-			if (
-				(TypeBoxValidator as any).isAsyncMember(coercedSchema, compiled)
-			) {
-				this.isAsync = true
-
-				asyncMembers.push(
-					Validator.create(rawSchema, {
-						coerces: options?.coerces,
-						normalize: options?.normalize,
-						models: options?.models,
-						sanitize: options?.sanitize
-					})! as unknown as TypeBoxValidator
-				)
-			} else asyncMembers.push(null)
-
-			return compiled
+		const compile = (target: TSchema | TSchema[]) => {
+			const member = compileMultiTypeBoxMember(target, options, (s, o) =>
+				Validator.create(s, o)
+			)
+			if (member.isAsync) this.isAsync = true
+			return member
 		}
 
 		for (let i = 0; i < schemas.length; i++) {
-			const schema = schemas[i]
-			const isTypeBox = '~kind' in schema
+			const current = schemas[i]
+			const isTypeBox = '~kind' in current
 
-			if (!isTypeBox && !('~standard' in schema))
-				throw new Error(
-					'Elysia Validator support only TypeBox and Standard Schema'
-				)
+			if (!isTypeBox && !('~standard' in current))
+				throw new Error(UNSUPPORTED_SCHEMA)
 
 			if (isTypeBox) {
-				if (schema['~kind'] === 'Object') {
-					typeboxObjects ??= []
-					typeboxObjects.push(schema as TSchema)
-					schemas.splice(i, 1)
-					i--
-				} else
-					schemas[i] = compileMember(
-						schema as TSchema,
-						hasProperty('default', schema as TSchema)
-					) as any
+				if (current['~kind'] === 'Object') {
+					;(typeboxObjects ??= []).push(current as TSchema)
+					schemas.splice(i--, 1)
+				} else schemas[i] = compile(current as TSchema)
 			} else {
 				this.mayReturnPromise = true
-				if (isAsyncStandardSchema(schema)) this.isAsync = true
-				codecs.push(false)
-				hasDefaults.push(false)
-				stripsRejected.push(false)
-				asyncMembers.push(null)
+				if (isAsyncStandardSchema(current as StandardSchemaV1Like))
+					this.isAsync = true
 			}
 		}
 
-		if (typeboxObjects)
-			schemas.push(
-				compileMember(
-					Intersect(typeboxObjects) as TSchema,
-					typeboxObjects.some((s) => hasProperty('default', s as any))
-				) as any
-			)
+		if (typeboxObjects) schemas.push(compile(typeboxObjects))
 
 		this.#schemas = schemas as (
-			| CompiledTypeBoxValidator
+			| CompiledMultiTypeBoxMember
 			| StandardSchemaV1Like
 		)[]
-		this.#codecs = codecs
-		this.#hasDefaults = hasDefaults
-		this.#stripsRejected = stripsRejected
-		this.#asyncMembers = asyncMembers
 	}
 
 	static #merge(
@@ -491,40 +348,12 @@ export class MultiValidator extends Validator {
 		throw new Error('Unable to merged value with different type')
 	}
 
-	static #syncStandard(schema: StandardSchemaV1Like, value: unknown) {
-		// @ts-expect-error
-		const q = schema['~standard'].validate(value)
-		if (typeof (q as any)?.then === 'function')
-			throw asyncStandardSchemaError()
-
-		return q
-	}
-
 	Check(value: unknown): boolean {
-		for (let i = 0; i < this.#schemas.length; i++) {
-			const validator = this.#schemas[i]
-
-			if ('~standard' in validator) {
-				if (MultiValidator.#syncStandard(validator, value).issues)
-					return false
-				continue
-			}
-
-			const compiled = validator as CompiledTypeBoxValidator
-
-			if (!this.#codecs[i]) {
-				if (!compiled.Check(value)) return false
-				continue
-			}
-
-			try {
-				;(compiled as any).Decode(value)
-			} catch {
-				return false
-			}
-		}
-
-		return true
+		return this.#schemas.every((v) =>
+			'~standard' in v
+				? !syncStandard((v['~standard'] as any).validate, value).issues
+				: v.check(value)
+		)
 	}
 
 	Errors(value: unknown): TLocalizedValidationError[] {
@@ -532,25 +361,14 @@ export class MultiValidator extends Validator {
 
 		for (const schema of this.#schemas)
 			if ('~standard' in schema) {
-				const issues = MultiValidator.#syncStandard(
-					schema,
+				const issues = syncStandard(
+					(schema['~standard'] as any).validate,
 					value
 				).issues
 				if (issues) errors.push(...issues)
-			} else
-				errors.push(
-					...(schema as CompiledTypeBoxValidator).Errors(value)
-				)
+			} else errors.push(...schema.errors(value))
 
 		return errors
-	}
-
-	#cloneForMember(value: unknown) {
-		return this.#schemas.length > 1 &&
-			value !== null &&
-			typeof value === 'object'
-			? Clone(value)
-			: value
 	}
 
 	EncodeFrom(value: unknown) {
@@ -574,100 +392,41 @@ export class MultiValidator extends Validator {
 	): MaybePromise<unknown> {
 		for (let i = start; i < this.#schemas.length; i++) {
 			const validator = this.#schemas[i]
+			let next: unknown
+			let pending: boolean
 
 			if ('~standard' in validator) {
-				// @ts-expect-error
-				const q = validator['~standard'].validate(value)
+				next = runStandard(
+					(validator['~standard'] as any).validate,
+					value,
+					type,
+					allowAsync
+				)
+				pending = next instanceof Promise
+			} else {
+				if (validator.isAsync && !allowAsync)
+					throw asyncStandardSchemaError()
 
-				if (typeof (q as any)?.then === 'function') {
-					if (!allowAsync) throw asyncStandardSchemaError()
+				next = validator.from(value, this.#schemas.length > 1, type)
+				pending = validator.isAsync
+			}
 
+			if (pending)
+				return (next as Promise<unknown>).then(
 					// eslint-disable-next-line sonarjs/function-inside-loop
-					return Promise.resolve(q).then((resolved: any) => {
-						if (resolved.issues)
-							throw new ValidationError(
-								type,
-								value,
-								resolved.issues
-							)
-
-						return this.#fromLoop(
+					(result) =>
+						this.#fromLoop(
 							value,
 							i + 1,
-							MultiValidator.#merge(snapshot, resolved.value),
+							MultiValidator.#merge(snapshot, result),
 							type,
 							allowAsync
 						)
-					})
-				}
+				)
 
-				if (q.issues) throw new ValidationError(type, value, q.issues)
-
-				snapshot = MultiValidator.#merge(snapshot, q.value)
-				continue
-			}
-
-			const asyncTbv = this.#asyncMembers[i]
-			if (asyncTbv) {
-				if (!allowAsync) throw asyncStandardSchemaError()
-
-				return asyncTbv
-					.FromAsync(this.#cloneForMember(value), type)
-					.then(
-						// eslint-disable-next-line sonarjs/function-inside-loop
-						(result) =>
-							this.#fromLoop(
-								value,
-								i + 1,
-								MultiValidator.#merge(snapshot, result),
-								type,
-								allowAsync
-							)
-					)
-			}
-
-			const compiled = validator as CompiledTypeBoxValidator
-			let v = this.#cloneForMember(value)
-
-			if (this.#hasDefaults[i]) v = compiled.Default(v)
-
-			let memberValue: unknown
-			if (this.#codecs[i])
-				try {
-					memberValue = compiled.Clean(compiled.Decode(v))
-				} catch {
-					throw new ValidationError(type, value, () =>
-						compiled.Errors(value)
-					)
-				}
-			else {
-				if (!compiled.Check(v)) {
-					// Under normalize a closed object strips what its Check
-					// rejects. TypeBox Clean works in place, on a copy here
-					const stripped = this.#stripsRejected[i]
-						? stripRejected(
-								(v) => compiled.Clean(structuredClone(v)),
-								v
-							)
-						: undefined
-
-					if (stripped === undefined || !compiled.Check(stripped))
-						throw new ValidationError(type, value, () =>
-							compiled.Errors(v)
-						)
-
-					v = stripped
-				}
-
-				memberValue = compiled.Clean(v)
-			}
-
-			snapshot = MultiValidator.#merge(snapshot, memberValue)
+			snapshot = MultiValidator.#merge(snapshot, next)
 		}
 
 		return snapshot!
 	}
 }
-
-let tbCache: TypeBoxValidatorCache | undefined
-let tbCaches = new WeakMap<object, TypeBoxValidatorCache>()

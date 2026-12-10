@@ -10,6 +10,7 @@ import type { BaseCookie } from './types'
 import type { CompiledCookieConfig } from './config'
 import {
 	isCookieSigned,
+	isDeclaredSigned,
 	acceptsLegacySignature,
 	resolveSignSecrets
 } from './config'
@@ -23,16 +24,16 @@ import {
 	unsignWithSecrets,
 	unsignWithSecretsSync,
 	maybeJsonDecode,
-	rawJsonValue,
+	recordRawJson,
 	resolvePendingCookie
 } from './crypto'
 
 export { hasSyncHmac } from './crypto'
 
-export function parseCookieRawSync(
+function parseCookieDecoded(
 	cookieString: string | null | undefined,
-	_config: CompiledCookieConfig
-) {
+	lazyConfig?: CompiledCookieConfig
+): Record<string, unknown> {
 	if (!cookieString) return new EmptyObject()
 
 	const cookies = parse(cookieString)
@@ -42,10 +43,21 @@ export function parseCookieRawSync(
 		const v = cookies[name]
 		if (v === undefined) continue
 
-		out[name] = maybeJsonDecode(decodeComponent(v))
+		const decoded = decodeComponent(v)
+		out[name] =
+			lazyConfig && resolveSignSecrets(name, lazyConfig) !== undefined
+				? decoded
+				: maybeJsonDecode(decoded)
 	}
 
 	return out
+}
+
+export function parseCookieRawSync(
+	cookieString: string | null | undefined,
+	_config: CompiledCookieConfig
+) {
+	return parseCookieDecoded(cookieString)
 }
 
 /**
@@ -65,23 +77,7 @@ export function parseCookieRawLazy(
 	cookieString: string | null | undefined,
 	config: CompiledCookieConfig
 ): Record<string, unknown> {
-	if (!cookieString) return new EmptyObject()
-
-	const cookies = parse(cookieString)
-	const out: Record<string, unknown> = cookies
-
-	for (const name in cookies) {
-		const v = cookies[name]
-		if (v === undefined) continue
-
-		const decoded = decodeComponent(v)
-		out[name] =
-			resolveSignSecrets(name, config) !== undefined
-				? decoded
-				: maybeJsonDecode(decoded)
-	}
-
-	return out
+	return parseCookieDecoded(cookieString, config)
 }
 
 /**
@@ -100,46 +96,89 @@ const invalidSignatureMarker = () => {
 	return marker
 }
 
+function handleUnsignError(
+	out: Record<string, unknown>,
+	name: string,
+	lazy: 1 | undefined,
+	error: unknown
+) {
+	// only a bad signature defers, a crypto failure stays loud
+	if (!lazy || !(error instanceof InvalidCookie)) throw error
+	out[name] = invalidSignatureMarker()
+}
+
+function parseCookieSignedCore(
+	cookieString: string | null | undefined,
+	config: CompiledCookieConfig,
+	lazy: 1 | undefined,
+	unsign: typeof unsignWithSecrets | typeof unsignWithSecretsSync
+): Record<string, unknown> | Promise<Record<string, unknown>> {
+	if (!config.hasSign) return parseCookieDecoded(cookieString)
+	if (!cookieString) return new EmptyObject()
+
+	const cookies = parse(cookieString)
+	const out: Record<string, unknown> = cookies
+	const keys = Object.keys(cookies)
+
+	const run = (
+		i: number
+	): Record<string, unknown> | Promise<Record<string, unknown>> => {
+		for (; i < keys.length; i++) {
+			const name = keys[i]!
+			const v = cookies[name]
+			if (v === undefined) continue
+
+			const decoded = decodeComponent(v)
+			const signCheck = resolveSignSecrets(name, config)
+
+			if (signCheck === undefined) {
+				out[name] = maybeJsonDecode(decoded)
+				continue
+			}
+
+			try {
+				const unsigned = unsign(
+					name,
+					decoded,
+					signCheck,
+					acceptsLegacySignature(name, config)
+				)
+				if (unsigned instanceof Promise) {
+					const next = i + 1
+					return unsigned.then(
+						(val) => {
+							out[name] = maybeJsonDecode(val)
+							return run(next)
+						},
+						(error) => {
+							handleUnsignError(out, name, lazy, error)
+							return run(next)
+						}
+					)
+				}
+				out[name] = maybeJsonDecode(unsigned)
+			} catch (error) {
+				handleUnsignError(out, name, lazy, error)
+			}
+		}
+
+		return out
+	}
+
+	return run(0)
+}
+
 export async function parseCookieRaw(
 	cookieString: string | null | undefined,
 	config: CompiledCookieConfig,
 	lazy?: 1
 ): Promise<Record<string, unknown>> {
-	if (!config.hasSign) return parseCookieRawSync(cookieString, config)
-	if (hasSyncHmac) return parseCookieRawSigned(cookieString, config, lazy)
-
-	if (!cookieString) return new EmptyObject()
-
-	const cookies = parse(cookieString)
-	const out: Record<string, unknown> = cookies
-
-	for (const name in cookies) {
-		const v = cookies[name]
-		if (v === undefined) continue
-
-		let value: unknown = decodeComponent(v)
-		const signCheck = resolveSignSecrets(name, config)
-
-		if (signCheck !== undefined)
-			try {
-				value = await unsignWithSecrets(
-					name,
-					value,
-					signCheck,
-					acceptsLegacySignature(name, config)
-				)
-			} catch (error) {
-				// only a bad signature defers, a crypto failure stays loud
-				if (!lazy || !(error instanceof InvalidCookie)) throw error
-
-				out[name] = invalidSignatureMarker()
-				continue
-			}
-
-		out[name] = maybeJsonDecode(value)
-	}
-
-	return out
+	return parseCookieSignedCore(
+		cookieString,
+		config,
+		lazy,
+		hasSyncHmac ? unsignWithSecretsSync : unsignWithSecrets
+	)
 }
 
 export function parseCookieRawSigned(
@@ -147,41 +186,12 @@ export function parseCookieRawSigned(
 	config: CompiledCookieConfig,
 	lazy?: 1
 ): Record<string, unknown> {
-	if (!config.hasSign) return parseCookieRawSync(cookieString, config)
-
-	if (!cookieString) return new EmptyObject()
-
-	const cookies = parse(cookieString)
-	const out: Record<string, unknown> = cookies
-
-	for (const name in cookies) {
-		const v = cookies[name]
-		if (v === undefined) continue
-
-		let value: unknown = decodeComponent(v)
-
-		const signCheck = resolveSignSecrets(name, config)
-
-		if (signCheck !== undefined)
-			try {
-				value = unsignWithSecretsSync(
-					name,
-					value,
-					signCheck,
-					acceptsLegacySignature(name, config)
-				)
-			} catch (error) {
-				// only a bad signature defers, a crypto failure stays loud
-				if (!lazy || !(error instanceof InvalidCookie)) throw error
-
-				out[name] = invalidSignatureMarker()
-				continue
-			}
-
-		out[name] = maybeJsonDecode(value)
-	}
-
-	return out
+	return parseCookieSignedCore(
+		cookieString,
+		config,
+		lazy,
+		unsignWithSecretsSync
+	) as Record<string, unknown>
 }
 
 class CookieJarHandler {
@@ -206,22 +216,22 @@ class CookieJarHandler {
 		this.cache = undefined
 	}
 
+	entryDefaults(name: string) {
+		return Object.assign(
+			new EmptyObject(),
+			this.config.defaults,
+			this.config.fields[name]?.defaults
+		)
+	}
+
 	materialize(store: Record<string, BaseCookie>, name: string): BaseCookie {
 		const done = this.materialized
-		if (
-			done !== undefined &&
-			(done === name || (typeof done === 'object' && done[name]))
-		)
+		if (done === name || (typeof done === 'object' && done[name]))
 			return store[name]!
 
 		const config = this.config
 		const rawValue = store[name] as unknown
-		const fieldDefaults = config.fields[name]?.defaults
-		const entry = Object.assign(
-			new EmptyObject(),
-			config.defaults,
-			fieldDefaults
-		)
+		const entry = this.entryDefaults(name)
 		entry.value = this.deferDecode
 			? maybeJsonDecode(decodeComponent(rawValue as string))
 			: rawValue
@@ -242,15 +252,7 @@ class CookieJarHandler {
 				if (!acceptsLegacySignature(name, config))
 					(entry as any)['~strict'] = 1
 			}
-		} else {
-			const value = entry.value
-			if (value !== null && typeof value === 'object') {
-				const raw = rawJsonValue.get(value)
-
-				;(entry as any)['~raw'] =
-					raw !== undefined ? raw : JSON.stringify(value)
-			}
-		}
+		} else recordRawJson(entry, entry.value)
 
 		store[name] = entry
 
@@ -265,8 +267,8 @@ class CookieJarHandler {
 		return entry
 	}
 
-	settle(store: Record<string, BaseCookie>, key: string) {
-		if (!(key in store)) return
+	settle(store: Record<string, BaseCookie>, key: string | symbol) {
+		if (typeof key !== 'string' || !(key in store)) return
 
 		const entry = this.materialize(store, key)
 		if ((entry as any)['~unsign'] !== undefined)
@@ -279,25 +281,20 @@ class CookieJarHandler {
 			this.setRef,
 			key in store
 				? this.materialize(store, key)
-				: Object.assign(
-						new EmptyObject(),
-						this.config.defaults,
-						this.config.fields[key]?.defaults
-					),
+				: this.entryDefaults(key),
 			this.config.encode?.[key]
 		))
 	}
 
 	has(store: Record<string, BaseCookie>, key: string | symbol) {
-		if (typeof key === 'string') this.settle(store, key)
+		this.settle(store, key)
 
 		return Reflect.has(store, key)
 	}
 
 	ownKeys(store: Record<string, BaseCookie>) {
 		const keys = Reflect.ownKeys(store)
-		for (let i = 0; i < keys.length; i++)
-			this.settle(store, keys[i] as string)
+		for (const k of keys) this.settle(store, k)
 
 		return keys
 	}
@@ -306,7 +303,7 @@ class CookieJarHandler {
 		store: Record<string, BaseCookie>,
 		key: string | symbol
 	) {
-		if (typeof key === 'string') this.settle(store, key)
+		this.settle(store, key)
 
 		return Reflect.getOwnPropertyDescriptor(store, key)
 	}
@@ -387,16 +384,11 @@ function dropSigned(
 		marked = true
 	} catch {}
 
-	const signed = (name: string) =>
-		config.fields[name]?.sign ||
-		config.globalSign === true ||
-		config.globalSignSet?.has(name)
-
 	// a bag is user-writable: a trap that throws or refuses keeps the cookie
 	let kept = false
 	try {
 		for (const name in cookies)
-			if (signed(name))
+			if (isDeclaredSigned(name, config))
 				try {
 					if (!Reflect.deleteProperty(cookies!, name)) kept = true
 				} catch {
@@ -412,7 +404,7 @@ function dropSigned(
 		if (!marked) Object.defineProperty(copy, '~signFailed', { value: true })
 		try {
 			for (const name in cookies)
-				if (!signed(name)) copy[name] = cookies![name]
+				if (!isDeclaredSigned(name, config)) copy[name] = cookies![name]
 		} catch {}
 		set!.cookie = copy
 	}
@@ -460,7 +452,11 @@ async function signSettled(
 ) {
 	try {
 		for (let pass = 1; ; pass++) {
-			await signPending(pending)
+			for (let i = 0; i < pending.length; i++) {
+				const [property, value, key] = pending[i]!
+				;(property as any)['~signed'] = property.value =
+					await signCookie(value, key)
+			}
 
 			if (set) cookies = set.cookie
 			const next = collectSignPending(cookies, config)
@@ -475,17 +471,5 @@ async function signSettled(
 	} catch (error) {
 		dropSigned(set ? set.cookie : cookies, config, set)
 		throw error
-	}
-}
-
-async function signPending(
-	pending: [property: BaseCookie, value: string, key: string][]
-) {
-	for (let i = 0; i < pending.length; i++) {
-		const [property, value, key] = pending[i]!
-		;(property as any)['~signed'] = property.value = await signCookie(
-			value,
-			key
-		)
 	}
 }

@@ -55,12 +55,13 @@ setupTypebox()
  * A namespace object that materializes `typebox/type` only when a key it does
  * not own is actually read
  */
-const lazyNamespace = <T extends object>(
+/*#__NO_SIDE_EFFECTS__*/
+function lazyNamespace<T extends object>(
 	resolve: () => Record<PropertyKey, any>,
 	overrides: object,
 	onRead?: () => void
-): T =>
-	new Proxy(overrides, {
+): T {
+	return new Proxy(overrides, {
 		get: (target, key, receiver) => {
 			onRead?.()
 
@@ -102,6 +103,7 @@ const lazyNamespace = <T extends object>(
 		preventExtensions: () => false,
 		set: (target, key, value) => Reflect.set(target, key, value)
 	}) as T
+}
 
 export const t = lazyNamespace<TypeBuilder>(
 	() => loadTypeNamespace().type,
@@ -158,7 +160,7 @@ export { setupTypebox } from './compat'
  */
 export const TypeSystem: typeof TypeBoxSystem = lazyNamespace(
 	() => typeSystem(loadTypeNamespace().system),
-	Object.create(null)
+	/*#__PURE__*/ Object.create(null)
 )
 export {
 	fileType,

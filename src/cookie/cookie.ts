@@ -1,8 +1,8 @@
 import type { BaseCookie } from './types'
 import { resolvePendingCookie } from './crypto'
-import { EmptyObject } from '../utils'
+import { EmptyObject, nullObject } from '../utils'
 
-const FORWARDED_KEYS = [
+export const COOKIE_ATTRIBUTE_KEYS = [
 	'expires',
 	'maxAge',
 	'domain',
@@ -14,7 +14,7 @@ const FORWARDED_KEYS = [
 	'partitioned'
 ] as const
 
-type FORWARDED_KEYS = typeof FORWARDED_KEYS
+type FORWARDED_KEYS = typeof COOKIE_ATTRIBUTE_KEYS
 
 type Updater<T> = T | ((value: T) => T)
 
@@ -46,7 +46,7 @@ export class Cookie<T = any> implements BaseCookie {
 	constructor(
 		name: string,
 		setRef: { cookie?: Record<string, BaseCookie> },
-		initial: Partial<BaseCookie> = Object.create(null),
+		initial: Partial<BaseCookie> = nullObject(),
 		// the field schema's codec encode, run when the cookie is sent
 		encode?: (value: unknown) => unknown
 	) {
@@ -78,16 +78,21 @@ export class Cookie<T = any> implements BaseCookie {
 		return jar
 	}
 
-	get cookie(): BaseCookie {
-		const c = this.#setRef.cookie?.[this.#name] ?? this.#initial
-		if (c && (c as any)['~unsign'] !== undefined)
+	#resolve(entry: BaseCookie) {
+		if (entry && (entry as any)['~unsign'] !== undefined)
 			resolvePendingCookie(
-				c as Record<string, any>,
+				entry as Record<string, any>,
 				this.#name,
 				this.#setRef
 			)
 
-		return c
+		return entry
+	}
+
+	get cookie(): BaseCookie {
+		return this.#resolve(
+			this.#setRef.cookie?.[this.#name] ?? this.#initial
+		)
 	}
 
 	set cookie(jar: CookieMutation) {
@@ -97,14 +102,7 @@ export class Cookie<T = any> implements BaseCookie {
 	protected get setCookie() {
 		const j = this.#jar
 		const fresh = !(this.#name in j)
-
-		const entry = fresh ? this.#initial : j[this.#name]
-		if (entry && (entry as any)['~unsign'] !== undefined)
-			resolvePendingCookie(
-				entry as Record<string, any>,
-				this.#name,
-				this.#setRef
-			)
+		const entry = this.#resolve(fresh ? this.#initial : j[this.#name])
 
 		if (fresh) j[this.#name] = entry
 
@@ -141,7 +139,7 @@ export class Cookie<T = any> implements BaseCookie {
 		j[this.#name].value = value
 	}
 
-	update(config: Updater<CookieMutation>) {
+	#mutate(config: Updater<CookieMutation>, reset: boolean) {
 		// the updater gets a copy: a throw must leave the live cookie untouched
 		const next = rejectSecrets(
 			this.#name,
@@ -149,34 +147,27 @@ export class Cookie<T = any> implements BaseCookie {
 				? config(Object.assign(new EmptyObject(), this.cookie))
 				: config
 		)
-		const cookie = Object.assign(this.cookie, next)
+		const cookie = reset
+			? Object.assign(
+					new EmptyObject(),
+					this.#initial,
+					{ value: this.value },
+					next
+				)
+			: Object.assign(this.cookie, next)
 
 		clearRaw(cookie)
-
 		this.cookie = cookie
 
 		return this
 	}
 
+	update(config: Updater<CookieMutation>) {
+		return this.#mutate(config, false)
+	}
+
 	set(config: Updater<CookieMutation>) {
-		const next = rejectSecrets(
-			this.#name,
-			typeof config === 'function'
-				? config(Object.assign(new EmptyObject(), this.cookie))
-				: config
-		)
-		const cookie = Object.assign(
-			new EmptyObject(),
-			this.#initial,
-			{ value: this.value },
-			next
-		)
-
-		clearRaw(cookie)
-
-		this.cookie = cookie
-
-		return this
+		return this.#mutate(config, true)
 	}
 
 	remove() {
@@ -206,7 +197,7 @@ export class Cookie<T = any> implements BaseCookie {
 
 Object.defineProperty(Cookie, 'name', { value: 'Cookie' })
 
-for (const key of FORWARDED_KEYS)
+for (const key of COOKIE_ATTRIBUTE_KEYS)
 	Object.defineProperty(Cookie.prototype, key, {
 		get(this: Cookie<unknown>) {
 			return this.cookie[key]

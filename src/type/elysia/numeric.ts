@@ -90,40 +90,24 @@ export function numericString(
 	emptyBase: () => TSchema
 ) {
 	let empty: TSchema | undefined
+	const stringBranch = () =>
+		Decode(
+			Refine(StringType(), grammar, () => message),
+			(value) => +value
+		)
 
 	return (property?: TNumberOptions) => {
 		if (!property || isEmpty(property))
 			return (empty ??= Object.freeze(
-				elyType(
-					tag,
-					Union([
-						emptyBase(),
-						pureRefine(
-							Decode(
-								Refine(StringType(), grammar, () => message),
-								(value) => +value
-							)
-						)
-					])
-				)
+				elyType(tag, Union([emptyBase(), pureRefine(stringBranch())]))
 			))
 
 		const [constraints, meta] = getMeta(property)
 		const c = constraints as TNumberOptions
-
 		const number = base(constraints)
 
 		const node: any = Refine(
-			Union(
-				[
-					number,
-					Decode(
-						Refine(StringType(), grammar, () => message),
-						(value) => +value
-					)
-				] as any,
-				meta
-			),
+			Union([number, stringBranch()] as any, meta),
 			(value) => typeof value !== 'string' || inRange(+value, c),
 			// failure only: TypeBox words the range, in its active locale
 			(value) => {

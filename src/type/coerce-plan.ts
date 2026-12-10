@@ -17,13 +17,12 @@ export function carryRefine(original: any, leaf: any) {
 	const refine = original?.['~refine']
 	if (!refine) return leaf
 
-	const value = leaf.anyOf[0]
-	const codec = leaf.anyOf[1]['~codec']
+	const [value, str] = leaf.anyOf
 	const decoded = (input: unknown) =>
 		typeof input === 'string' &&
 		value.const !== input &&
 		!value.enum?.includes(input)
-			? codec.decode(input)
+			? str['~codec'].decode(input)
 			: input
 
 	const own: any[] = leaf['~refine'] ?? []
@@ -34,15 +33,14 @@ export function carryRefine(original: any, leaf: any) {
 		value: [
 			// the leaf's own range check stays; copied, as the leaf is shared
 			// and a validator wraps the checks of an impure refine group
-			...own.map((refinement) => ({ ...refinement })),
-			...refine.map((refinement: any) => ({
-				...refinement,
+			...own.map((r) => ({ ...r })),
+			...refine.map((r: any) => ({
+				...r,
 				// a validator may run every check of the group, but as in a
 				// body schema, a user refine never sees a value out of range
-				check: (value: unknown) =>
-					(range && !range.check(value)) ||
-					refinement.check(decoded(value)),
-				error: (value: unknown) => refinement.error(decoded(value))
+				check: (v: unknown) =>
+					(range && !range.check(v)) || r.check(decoded(v)),
+				error: (v: unknown) => r.error(decoded(v))
 			}))
 		]
 	})
@@ -70,18 +68,18 @@ export function carryCodec(original: any, leaf: any) {
 	return out
 }
 
-export const acceptsEmpty = (node: any) =>
-	(node.type === 'string' &&
-		node.minLength === undefined &&
-		node.pattern === undefined &&
-		node.format === undefined &&
-		node.const === undefined &&
-		node.enum === undefined &&
-		!node['~refine'] &&
-		!node['~codec']) ||
-	node.const === '' ||
-	!!node.enum?.includes('') ||
-	!!node.anyOf?.some(acceptsEmpty)
+export const acceptsEmpty = (n: any) =>
+	(n.type === 'string' &&
+		n.minLength === undefined &&
+		n.pattern === undefined &&
+		n.format === undefined &&
+		n.const === undefined &&
+		n.enum === undefined &&
+		!n['~refine'] &&
+		!n['~codec']) ||
+	n.const === '' ||
+	!!n.enum?.includes('') ||
+	!!n.anyOf?.some(acceptsEmpty)
 
 // t.MaybeEmpty in a string slot (query, headers, params, form): `?m=` is the
 // empty value, decoded to `undefined` like an absent key
@@ -104,13 +102,10 @@ export const emptyAsUndefined = () =>
 // node itself, or its string form decoded back to the value
 export function constString(original: any) {
 	// registered for Literal / Enum / UnionEnum only: one of the two is set
-	const values: unknown[] =
-		'const' in original ? [original.const] : original.enum
-
+	const isConst = 'const' in original
 	const map = new Map<string, unknown>()
-	for (const value of values)
-		if (typeof value === 'number' || typeof value === 'boolean')
-			map.set(value + '', value)
+	for (const v of isConst ? [original.const] : original.enum)
+		if (typeof v === 'number' || typeof v === 'boolean') map.set(v + '', v)
 
 	if (!map.size) return null
 
@@ -122,26 +117,34 @@ export function constString(original: any) {
 				Decode(
 					Refine(
 						StringType(),
-						(value) => map.has(value),
+						(v) => map.has(v),
 						() =>
-							'const' in original
+							isConst
 								? 'must be equal to constant'
 								: 'must be equal to one of the allowed values'
 					),
-					(value) => map.get(value)
+					(v) => map.get(v)
 				)
 			)
 		])
 	)
 }
 
-export const COERCE_LEAF_CTOR = {
-	[ELYSIA_TYPES.Numeric]: Numeric,
-	[ELYSIA_TYPES.Integer]: IntegerString,
-	[ELYSIA_TYPES.BooleanString]: BooleanString,
-	// from the captured `const` / `enum`
-	[ELYSIA_TYPES.ConstString]: constString
-} as const
+export function getCoerceLeafCtor(
+	ely: number
+): ((options?: any) => any) | undefined {
+	switch (ely) {
+		case ELYSIA_TYPES.Numeric:
+			return Numeric
+		case ELYSIA_TYPES.Integer:
+			return IntegerString
+		case ELYSIA_TYPES.BooleanString:
+			return BooleanString
+		// from the captured `const` / `enum`
+		case ELYSIA_TYPES.ConstString:
+			return constString
+	}
+}
 
 export interface CoerceLeaf {
 	// `~elyTyp` of the primitive coercion
@@ -279,16 +282,14 @@ function rebuildCoerceNode<T>(
 				? { ...node.c, config: (original as any).config }
 				: node.c
 
+		const ctor = getCoerceLeafCtor(node.e)!
 		let leaf: any
-		if (bag !== node.c || seen.has(key)) {
-			// @ts-expect-error
-			leaf = COERCE_LEAF_CTOR[node.e]!(bag)
-		} else {
+		if (bag !== node.c || seen.has(key)) leaf = ctor(bag)
+		else {
 			seen.add(key)
 			leaf = coerceLeafCache.get(key)
 			if (leaf === undefined) {
-				// @ts-expect-error
-				leaf = COERCE_LEAF_CTOR[node.e]!(node.c)
+				leaf = ctor(node.c)
 
 				if (coerceLeafCache.size >= COERCE_LEAF_CACHE_LIMIT)
 					evictOldestHalf(coerceLeafCache)

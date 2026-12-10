@@ -9,6 +9,7 @@ import z from 'zod'
 import { Elysia, setFileTypeDetector, t } from '../../src'
 import { TypeBoxValidator } from '../../src/type/validator'
 import { injectTypebox } from '../../src/type/typebox-value'
+import * as defaultOps from '../../src/type/typebox-value-ops'
 import { useTypebox } from '../../src/type/bridge'
 import * as live from '../../src/type/bridge-live'
 
@@ -35,7 +36,13 @@ const withoutBuildResult = () =>
 		}
 	})
 
-afterEach(() => injectTypebox({ value, schema, compile }))
+afterEach(() =>
+	injectTypebox({
+		value: defaultOps,
+		schema: { Compile: defaultOps.SchemaCompile, Build: defaultOps.Build },
+		compile: { Compile: defaultOps.Compile }
+	})
+)
 
 const app = (config?: { precompile: true }) =>
 	new Elysia(config)

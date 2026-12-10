@@ -1,4 +1,5 @@
-import { Evaluate, Intersect, Module, mutableTypes } from '../typebox-type'
+import { Evaluate, Module, mutableTypes } from '../typebox-type'
+import { Intersect } from '../elysia/intersect'
 import type { Validator as BaseTypeBoxValidator } from 'typebox/schema'
 import type {
 	Static,
@@ -22,11 +23,7 @@ import {
 } from '../typebox-value'
 import type { TLocalizedValidationError } from 'typebox/error'
 
-import {
-	applyCoercions,
-	buildCoercedFromPlan,
-	nonAdditionalProperties
-} from '../coerce'
+import { applyCoercions, nonAdditionalProperties } from '../coerce'
 
 import { ELYSIA_TYPES } from '../constants'
 import {
@@ -83,6 +80,17 @@ const moduleCache = new WeakMap<
 	Record<string, TSchema>,
 	Record<string, TSchema>
 >()
+
+function planHasObjStr(node: any): boolean {
+	if (!node || typeof node !== 'object') return false
+	if (node.os !== undefined) return true
+	if (node.i && planHasObjStr(node.i)) return true
+	if (node.p)
+		for (const k in node.p) if (planHasObjStr(node.p[k])) return true
+	if (Array.isArray(node.u))
+		for (const b of node.u) if (planHasObjStr(b)) return true
+	return false
+}
 
 interface Refinement {
 	check: (value: unknown) => unknown
@@ -224,26 +232,20 @@ function collectRefinements(
 							this: unknown,
 							value: unknown
 						) {
-							const validation = activeRefineValidation
-							const slot = validation?.slots.get(group!)
-							if (slot === undefined)
-								return group!.checks[index].call(this, value)
+							const v = activeRefineValidation
+							const slot = v?.slots.get(group!)
+							if (!slot) return group!.checks[index].call(this, value)
 
-							if (!validation!.replay) {
-								if (slot.epoch !== validation!.epoch) {
-									slot.epoch = validation!.epoch
-									slot.occurrences = 0
-									slot.recorded = 0
+							if (!v!.replay) {
+								if (slot.epoch !== v!.epoch) {
+									slot.epoch = v!.epoch
+									slot.occurrences = slot.recorded = 0
 								}
 
-								if (index === 0) {
-									const occurrence = slot.occurrences++
+								if (!index) {
+									const occ = slot.occurrences++
 									slot.recorded = slot.occurrences
-
-									let results = slot.verdicts[occurrence]
-									if (results === undefined)
-										slot.verdicts[occurrence] = results = []
-
+									const results = (slot.verdicts[occ] ??= [])
 									const checks = group!.checks
 									for (let i = 0; i < checks.length; i++)
 										results[i] = Boolean(
@@ -256,16 +258,16 @@ function collectRefinements(
 								]
 							}
 
-							if (slot.replayEpoch !== validation!.replayEpoch) {
-								slot.replayEpoch = validation!.replayEpoch
+							if (slot.replayEpoch !== v!.replayEpoch) {
+								slot.replayEpoch = v!.replayEpoch
 								slot.occurrences = 0
 							}
 
-							if (index === 0) slot.occurrences++
+							if (!index) slot.occurrences++
 
-							if (slot.occurrences > slot.recorded) return true
-
-							return slot.verdicts[slot.occurrences - 1][index]
+							return slot.occurrences > slot.recorded
+								? true
+								: slot.verdicts[slot.occurrences - 1][index]
 						}, group.checks[index])
 						guardedChecks.add(refinement.check)
 					}
@@ -275,24 +277,26 @@ function collectRefinements(
 		if (group && !group.pure) out.add(group)
 	}
 
-	const maps = [
-		schema.properties,
-		schema.patternProperties,
-		schema.dependentSchemas,
-		schema.dependencies,
-		schema.$defs,
-		schema.definitions
-	]
-	for (const map of maps)
+	for (const key of [
+		'properties',
+		'patternProperties',
+		'dependentSchemas',
+		'dependencies',
+		'$defs',
+		'definitions'
+	]) {
+		const map = schema[key]
 		if (map && typeof map === 'object' && !Array.isArray(map))
-			for (const key of Object.keys(map))
-				collectRefinements(map[key], out, seen)
-
-	if (Array.isArray(schema.items))
-		for (const item of schema.items) collectRefinements(item, out, seen)
-	else collectRefinements(schema.items, out, seen)
+			for (const k of Object.keys(map))
+				collectRefinements(map[k], out, seen)
+	}
 
 	for (const key of [
+		'items',
+		'prefixItems',
+		'allOf',
+		'anyOf',
+		'oneOf',
 		'additionalItems',
 		'additionalProperties',
 		'unevaluatedProperties',
@@ -303,13 +307,12 @@ function collectRefinements(
 		'if',
 		'then',
 		'else'
-	])
-		collectRefinements(schema[key], out, seen)
-
-	for (const key of ['prefixItems', 'allOf', 'anyOf', 'oneOf'])
-		if (Array.isArray(schema[key]))
-			for (const child of schema[key])
-				collectRefinements(child, out, seen)
+	]) {
+		const child = schema[key]
+		if (Array.isArray(child))
+			for (const item of child) collectRefinements(item, out, seen)
+		else collectRefinements(child, out, seen)
+	}
 
 	return out
 }
@@ -513,6 +516,7 @@ function warnMirrorFailure(schema: unknown, error: unknown) {
 }
 
 let warnedMissingMirror = false
+const NO_BYPASS = Symbol()
 
 interface DefaultFastPath {
 	/** `Default(schema, undefined)`; cloned when object-like. */
@@ -586,28 +590,33 @@ export class TypeBoxValidator<
 	) {
 		super()
 
-		if (!name) schema = ownSchema(schema)
+		const aot = options?.aot
+		const slot = options?.slot
+		const norm = options?.normalize
+		const sanitize = options?.sanitize
 
-		if (isIntersectable) {
-			const members = [schema, ...options!.schemas!.map(ownSchema)]
-
+		const merge = (s: T) => {
+			const members = [s, ...options!.schemas!.map(ownSchema)]
 			// fast path because Evaluate(Intersect(...)) is deep clone
-			schema = (shallowMergeObjects(members) ??
+			return (shallowMergeObjects(members) ??
 				mutableTypes(() =>
 					Evaluate(Intersect(members as any))
 				)) as unknown as T
 		}
+
+		if (!name) schema = ownSchema(schema)
+		if (isIntersectable) schema = merge(schema)
 
 		const originalElyTyp = (schema as any)?.['~elyTyp']
 		// raw (uncoerced) schema, retained for the bridge-free marker
 		const rawSchema: unknown = schema
 
 		const frozen =
-			options?.aot && options.slot
+			aot && slot
 				? Compiled.getValidator(
-						options.aot.method,
-						options.aot.path,
-						options.slot,
+						aot.method,
+						aot.path,
+						slot,
 						options.app?.['~programId']
 					)
 				: undefined
@@ -622,11 +631,12 @@ export class TypeBoxValidator<
 
 				for (const modelName in models) {
 					// a direct validator's models are the caller's, own them like `.model()`
-					const modelSchema = snapshotSchema(models[modelName])
 					const value: Record<string, unknown> = {}
-					let source = modelSchema
-
-					while (source && source !== Object.prototype) {
+					for (
+						let source: any = snapshotSchema(models[modelName]);
+						source && source !== Object.prototype;
+						source = Object.getPrototypeOf(source)
+					)
 						for (const key of Object.getOwnPropertyNames(source))
 							if (key !== '$id' && !Object.hasOwn(value, key))
 								Object.defineProperty(
@@ -637,8 +647,6 @@ export class TypeBoxValidator<
 										key
 									)!
 								)
-						source = Object.getPrototypeOf(source)
-					}
 
 					out[modelName] = value as TSchema
 				}
@@ -646,14 +654,7 @@ export class TypeBoxValidator<
 				moduleCache.set(options.models, (modelModule = module(out)))
 			}
 			schema = (modelModule as any)[name]
-
-			if (isIntersectable) {
-				const members = [schema, ...options!.schemas!.map(ownSchema)]
-				schema = (shallowMergeObjects(members) ??
-					mutableTypes(() =>
-						Evaluate(Intersect(members as any))
-					)) as unknown as T
-			}
+			if (isIntersectable) schema = merge(schema)
 		} else if (options?.models && typeof name !== 'string') {
 			schemaHasRef = frozen
 				? frozen.r === 1
@@ -669,9 +670,9 @@ export class TypeBoxValidator<
 		}
 
 		const isFrozen = !!(
-			options?.aot &&
-			options.slot &&
-			options.normalize !== 'typebox' &&
+			aot &&
+			slot &&
+			norm !== 'typebox' &&
 			(frozen?.c || frozen?.cm)
 		)
 		if (isFrozen) {
@@ -680,24 +681,26 @@ export class TypeBoxValidator<
 			this.hasCodec = frozen!.k === 1
 		}
 
+		const plan = isFrozen ? frozen!.cp : undefined
+		const rebuild = plan
+			? Compiled.getPlanRebuilder(options?.app?.['~programId'])
+			: undefined
+
 		this.schema = (
-			isFrozen && frozen!.cp
-				? buildCoercedFromPlan(schema as any, frozen!.cp)
+			plan
+				? rebuild && !planHasObjStr(plan)
+					? rebuild(schema as any, plan)
+					: applyCoercions(schema as any, options?.coerces)
 				: isFrozen && !this.hasCodec
 					? schema
 					: applyCoercions(schema as any, options?.coerces)
 		) as T
 
-		if (
-			options?.normalize === false &&
-			options.slot !== 'headers' &&
-			options.slot !== 'cookie'
-		)
+		if (norm === false && slot !== 'headers' && slot !== 'cookie')
 			this.schema = nonAdditionalProperties(this.schema as any) as T
 
+		const capturing = inAotBuild()
 		if (!isFrozen) {
-			const capturing = inAotBuild()
-
 			this.hasCodec = HasCodec(this.schema)
 			this.hasDefault = hasProperty('default', this.schema as any)
 
@@ -729,17 +732,17 @@ export class TypeBoxValidator<
 
 				this.isAsync = build.external.variables.some(isAsyncPredicate)
 
-				if (capturing && captureImpl && options?.aot && options.slot)
+				if (capturing && captureImpl && aot && slot)
 					captureImpl.maybeCapture({
-						aot: options.aot,
-						slot: options.slot,
+						aot,
+						slot,
 						hasRef: schemaHasRef,
 						originalSchema: schema,
 						schema: this.schema,
 						hasCodec: this.hasCodec,
 						hasDefault: this.hasDefault,
-						coerces: options.coerces,
-						normalize: options.normalize,
+						coerces: options!.coerces,
+						normalize: norm,
 						buildResult: build
 					})
 				else if (!capturing) dropCompiledSource(this.tb)
@@ -750,65 +753,51 @@ export class TypeBoxValidator<
 		const refinements = collectRefinements(this.schema)
 		if (!this.isAsync && refinements.size) this.#refinements = refinements
 
-		if (frozen?.ps === 1) {
-			const objectTemplate =
-				frozen.pod !== undefined
-					? (Object.freeze(frozen.pod) as Record<string, unknown>)
+		const def =
+			frozen?.ps === 1
+				? frozen
+				: this.hasDefault
+					? verifyPreallocatableDefault(
+							this.schema as TSchema,
+							capturing
+						)
 					: undefined
+
+		if (def) {
+			const fromFrozen = def === frozen
+			const objectTemplate =
+				def.pod !== undefined
+					? (Object.freeze(def.pod) as Record<string, unknown>)
+					: undefined
+			// Snapshot rather than a resettable flag: `verifyPreallocatableDefault`
+			// above already compiles and discards a merge source during AOT
+			// capture, so only failures from the calls below are ours.
+			const failures = fromFrozen ? 0 : precomputeCompileFailures()
 
 			this.precomputeSafe = true
 			this.#defaultFastPath = {
-				value: frozen.pd,
-				appliesToNull: frozen.pn === 1,
+				value: def.pd,
+				appliesToNull: fromFrozen ? def.pn === 1 : !!(def as any).pn,
 				objectTemplate,
-				clone: frozen.dc,
-				merge: frozen.pm
-			}
-		} else {
-			const defaults = this.hasDefault
-				? verifyPreallocatableDefault(
-						this.schema as TSchema,
-						inAotBuild()
-					)
-				: undefined
-
-			if (defaults) {
-				this.precomputeSafe = true
-
-				const objectTemplate =
-					defaults.pod !== undefined
-						? (Object.freeze(defaults.pod) as Record<
-								string,
-								unknown
-							>)
-						: undefined
-
-				// Snapshot rather than a resettable flag: `verifyPreallocatableDefault`
-				// above already compiles and discards a merge source during AOT
-				// capture, so only failures from the calls below are ours.
-				const failures = precomputeCompileFailures()
-
-				this.#defaultFastPath = {
-					value: defaults.pd,
-					appliesToNull: defaults.pn,
-					objectTemplate,
-					clone:
-						defaults.pd !== undefined
-							? createDefaultCloner(defaults.pd)
-							: undefined,
-					merge: defaults.ms
-						? createMergerFromSource(defaults.ms)
+				clone: fromFrozen
+					? (def as FrozenValidator).dc
+					: def.pd !== undefined
+						? createDefaultCloner(def.pd)
+						: undefined,
+				merge: fromFrozen
+					? (def as FrozenValidator).pm
+					: (def as any).ms
+						? createMergerFromSource((def as any).ms)
 						: objectTemplate !== undefined
 							? createObjectDefaultMerger(objectTemplate)
 							: undefined
-				}
-
-				// A source was emitted but did not compile: the JIT fast path is
-				// gone and we fell back to `applyPrecomputed`. Declining to emit
-				// keeps `precomputeSafe` true, as before.
-				if (precomputeCompileFailures() !== failures)
-					this.precomputeSafe = false
 			}
+
+			// A source was emitted but did not compile: the JIT fast path is
+			// gone and we fell back to `applyPrecomputed`. Declining to emit
+			// keeps `precomputeSafe` true, as before.
+			if (!fromFrozen && precomputeCompileFailures() !== failures)
+				this.precomputeSafe = false
 		}
 
 		this.#noValidate = originalElyTyp === ELYSIA_TYPES.NoValidate
@@ -832,20 +821,19 @@ export class TypeBoxValidator<
 				value
 			)
 
+		const dangerous =
+			norm !== false && schemaHasDangerousProperties(this.schema)
+
 		if (isFrozen && frozen!.cm) {
 			const both = reconstruct().instantiateFrozenBoth(
 				frozen!,
 				this.schema,
 				schema,
-				options?.sanitize
+				sanitize
 			)
 			this.reconstructedCheck = both.check
 			this.Clean =
-				options?.normalize === false
-					? undefined
-					: schemaHasDangerousProperties(this.schema)
-						? typeboxClean
-						: both.clean
+				norm === false ? undefined : dangerous ? typeboxClean : both.clean
 		} else {
 			if (isFrozen)
 				this.reconstructedCheck = frozen!.c!(
@@ -854,19 +842,24 @@ export class TypeBoxValidator<
 						: EMPTY_EXTERNALS
 				)
 
+			const createMirror =
+				norm !== false && norm !== 'typebox' && !dangerous && !frozen?.m
+					? getExactMirror()
+					: undefined
+
 			if (
 				!frozen?.m &&
-				!schemaHasDangerousProperties(this.schema) &&
-				options?.normalize !== false &&
-				options?.normalize !== 'typebox' &&
-				!getExactMirror()
+				!dangerous &&
+				norm !== false &&
+				norm !== 'typebox' &&
+				!createMirror
 			) {
 				// A named implementation or sanitize is a hard requirement,
 				// `normalize: true` only asks for normalization
-				if (options?.normalize === 'exactMirror' || options?.sanitize)
+				if (norm === 'exactMirror' || sanitize)
 					throw exactMirrorRequired()
 
-				if (options?.normalize === true && !warnedMissingMirror) {
+				if (norm === true && !warnedMissingMirror) {
 					warnedMissingMirror = true
 
 					console.warn(
@@ -876,70 +869,55 @@ export class TypeBoxValidator<
 			}
 
 			try {
-				if (options?.normalize === false) this.Clean = undefined
-				else if (
-					options?.normalize === 'typebox' ||
-					schemaHasDangerousProperties(this.schema)
-				)
+				if (norm === false) this.Clean = undefined
+				else if (norm === 'typebox' || dangerous)
 					this.Clean = typeboxClean
-				else {
-					const aot = options?.aot
-					const slot = options?.slot
+				else if (aot && slot && frozen?.m) {
+					const m = frozen.m
+					let clean: ((value: unknown) => unknown) | undefined
 
-					if (aot && slot && frozen?.m) {
-						const m = frozen.m
-						let clean: ((value: unknown) => unknown) | undefined
+					this.Clean = (value: unknown) => {
+						if (clean === undefined)
+							try {
+								clean = reconstruct().instantiateFrozenMirror(
+									m,
+									schema,
+									sanitize
+								)
+							} catch (error) {
+								if (sanitize) throw error
 
-						this.Clean = (value: unknown) => {
-							if (clean === undefined)
-								try {
-									clean =
-										reconstruct().instantiateFrozenMirror(
-											m,
-											schema,
-											options?.sanitize
-										)
-								} catch (error) {
-									if (options?.sanitize) throw error
+								warnMirrorFailure(schema, error)
+								clean = (v) => v
+							}
 
-									warnMirrorFailure(schema, error)
-									clean = (v) => v
-								}
-
-							return clean(value)
-						}
-					} else {
-						if (aot && slot && inAotBuild() && captureImpl)
-							captureImpl.captureMirror(
-								schema,
-								aot,
-								slot,
-								options?.sanitize
-							)
-
-						const createMirror = getExactMirror()
-						this.Clean = !createMirror
-							? typeboxClean
-							: (createMirror(schema, {
-									Compile,
-									sanitize: options?.sanitize
-								}) as (value: unknown) => unknown)
+						return clean(value)
 					}
+				} else {
+					if (aot && slot && capturing && captureImpl)
+						captureImpl.captureMirror(schema, aot, slot, sanitize)
+
+					this.Clean = !createMirror
+						? typeboxClean
+						: (createMirror(schema, {
+								Compile,
+								sanitize
+							}) as (value: unknown) => unknown)
 				}
 			} catch (error) {
 				// TypeBox Clean can't sanitize, like `exactMirrorRequired` above
-				if (options?.sanitize) throw error
+				if (sanitize) throw error
 
 				warnMirrorFailure(schema, error)
 
-				if (options?.normalize !== false) this.Clean = typeboxClean
+				if (norm !== false) this.Clean = typeboxClean
 			}
 		}
 
 		this.#cleanRedundant =
 			!!this.Clean &&
-			!options?.sanitize &&
-			options?.normalize !== 'typebox' &&
+			!sanitize &&
+			norm !== 'typebox' &&
 			isFullyClosedObject(this.schema)
 
 		// TypeBox Clean works in place: a rejected value must stay as it is
@@ -951,32 +929,28 @@ export class TypeBoxValidator<
 
 		if (
 			this.hasCodec &&
+			!dangerous &&
 			!this.#isForm &&
 			!this.#noValidate &&
-			options?.normalize !== false &&
-			options?.normalize !== 'typebox'
+			norm !== false &&
+			norm !== 'typebox'
 		) {
-			if (options?.slot?.startsWith('r'))
-				this.#encodeMirror = this.#setupCodecMirror(
-					this.schema as TSchema,
-					options,
-					frozen,
-					'encode'
-				)
-			else
-				this.#decodeMirror = this.#setupCodecMirror(
-					this.schema as TSchema,
-					options,
-					frozen,
-					'decode'
-				)
+			const isResp = !!slot?.startsWith('r')
+			const mirror = this.#setupCodecMirror(
+				this.schema as TSchema,
+				options,
+				frozen,
+				isResp ? 'encode' : 'decode'
+			)
+			if (isResp) this.#encodeMirror = mirror
+			else this.#decodeMirror = mirror
 		}
 
 		if (!this.#noValidate)
 			this.#findCustomError = buildFindCustomError(this.schema, frozen)
 
-		if (options?.aot && options.slot && inAotBuild() && captureImpl)
-			captureImpl.captureBridgeFree(options.aot, options.slot, rawSchema)
+		if (aot && slot && capturing && captureImpl)
+			captureImpl.captureBridgeFree(aot, slot, rawSchema)
 	}
 
 	#error(
@@ -1045,59 +1019,44 @@ export class TypeBoxValidator<
 		frozen: FrozenValidator | undefined,
 		dir: 'decode' | 'encode'
 	): ((value: unknown) => unknown) | undefined {
-		if (schemaHasDangerousProperties(this.schema)) return
-
 		const aot = options?.aot
 		const slot = options?.slot
-		const frozenMirror = dir === 'decode' ? frozen?.dm : frozen?.em
+		const isDecode = dir === 'decode'
+		const frozenMirror = isDecode ? frozen?.dm : frozen?.em
 
 		if (aot && slot && frozenMirror) {
-			const m = frozenMirror
 			let run: ((value: unknown) => unknown) | undefined
 
 			return (value: unknown) => {
 				if (run === undefined)
 					try {
 						run = reconstruct().instantiateFrozenDecodeMirror(
-							m,
+							frozenMirror,
 							schema,
 							options?.sanitize,
 							dir
 						)
 					} catch {
-						run =
-							dir === 'decode'
-								? (v) => {
-										const decoded = DecodeUnsafe(
-											nullObject(),
-											schema,
-											v
-										)
-										return this.Clean
-											? this.Clean(decoded)
-											: decoded
-									}
-								: (v) => {
-										const out = Encode(schema, v as any)
-										return this.Clean
-											? this.Clean(out)
-											: out
-									}
+						run = (v) => {
+							const out = isDecode
+								? DecodeUnsafe(nullObject(), schema, v)
+								: Encode(schema, v as any)
+							return this.Clean ? this.Clean(out) : out
+						}
 					}
 
 				return run(value)
 			}
 		}
 
-		const dirOpt = dir === 'decode' ? { decode: true } : { encode: true }
-
 		// decode freezes non-response slots, encode freezes response slots
-		const captureSlot =
-			dir === 'decode'
-				? !slot?.startsWith('response')
-				: !!slot?.startsWith('response')
-
-		if (aot && slot && inAotBuild() && captureSlot && captureImpl)
+		if (
+			aot &&
+			slot &&
+			inAotBuild() &&
+			captureImpl &&
+			isDecode !== slot.startsWith('response')
+		)
 			captureImpl.captureCodecMirror(
 				schema,
 				aot,
@@ -1113,7 +1072,7 @@ export class TypeBoxValidator<
 			return createMirror(schema, {
 				Compile,
 				sanitize: options?.sanitize,
-				...dirOpt
+				[dir]: true
 			}) as (value: unknown) => unknown
 		} catch {}
 	}
@@ -1126,26 +1085,18 @@ export class TypeBoxValidator<
 		if (countHit) this.#tick()
 
 		const pool = this.#refineScratch
-		if (pool?.active && this.#refinements) {
-			if (pool.checking) {
-				const previous = activeRefineValidation
-				activeRefineValidation = undefined
-				try {
-					return this.#rawCheck(value)
-				} finally {
-					activeRefineValidation = previous
-				}
-			}
+		if (!pool?.active || !this.#refinements) return this.#rawCheck(value)
 
-			pool.checking = true
-			try {
-				return this.#rawCheck(value)
-			} finally {
-				pool.checking = false
-			}
+		const prev = activeRefineValidation
+		const nested = pool.checking
+		if (nested) activeRefineValidation = undefined
+		else pool.checking = true
+		try {
+			return this.#rawCheck(value)
+		} finally {
+			if (nested) activeRefineValidation = prev
+			else pool.checking = false
 		}
-
-		return this.#rawCheck(value)
 	}
 
 	#rawCheck(value: Static<T>): boolean {
@@ -1158,19 +1109,12 @@ export class TypeBoxValidator<
 	// Increment the hit counter and materialize once the threshold is crossed
 	// A no-op after materialization (`#deferred` is false)
 	#tick() {
-		if (this.#deferred && ++this.#hits >= LAZY_JIT_THRESHOLD)
-			this.#materialize()
-	}
-
-	/**
-	 * Promote a deferred validator to the compiled `Check` fast path
-	 */
-	#materialize() {
-		const tb = Compile(this.schema as TSchema)
-
-		this.tb = tb
-		dropCompiledSource(tb)
-		this.#deferred = false
+		if (this.#deferred && ++this.#hits >= LAZY_JIT_THRESHOLD) {
+			const tb = Compile(this.schema as TSchema)
+			this.tb = tb
+			dropCompiledSource(tb)
+			this.#deferred = false
+		}
 	}
 
 	Errors(value: unknown): TLocalizedValidationError[] {
@@ -1269,16 +1213,13 @@ export class TypeBoxValidator<
 	}
 
 	#markForm(value: unknown) {
-		if (this.#isForm && value !== null && typeof value === 'object') {
+		if (value !== null && typeof value === 'object') {
 			const previous = Object.getPrototypeOf(value)
 			if (previous === ELYSIA_FORM_PROTOTYPE) return
 
 			Object.setPrototypeOf(value, ELYSIA_FORM_PROTOTYPE)
-
 			return previous as object | null
 		}
-
-		return undefined
 	}
 
 	#unmarkForm(value: unknown, previous: object | null) {
@@ -1296,73 +1237,81 @@ export class TypeBoxValidator<
 			: this.FromSync(value, type)
 	}
 
-	// Clone the shared whole-default template for absent input.
-	#cloneSharedDefault() {
-		const defaults = this.#defaultFastPath!
-		const value = defaults.value
-		if (value === null || typeof value !== 'object') return value
-
-		// Always deep-clone: the shared template (baked `pd` or the runtime
-		// snapshot) must yield an independent instance per request
-		return defaults.clone ? defaults.clone() : structuredClone(value)
-	}
-
-	#applyPrecomputedObjectDefault(value: Record<string, unknown>) {
-		const defaults = this.#defaultFastPath!
-
-		if (defaults.merge) return defaults.merge(value)
-		if (Array.isArray(value)) return value
-
-		return applyPrecomputed(defaults.objectTemplate!, value)
-	}
-
 	#applyDefault(value: Static<T>): Static<T> {
 		const defaults = this.#defaultFastPath
-		if (defaults) {
-			if (
-				value === undefined ||
-				(value === null && defaults.appliesToNull)
-			)
-				return this.#cloneSharedDefault() as any
-			if (
-				value !== null &&
-				typeof value === 'object' &&
-				(defaults.merge !== undefined ||
-					defaults.objectTemplate !== undefined)
-			)
-				return this.#applyPrecomputedObjectDefault(value as any) as any
-			return value
-		}
-
-		return Default(this.schema, value) as any
-	}
-
-	private optionalBypass(value: Static<T>): { value: Static<T> } | undefined {
-		const schema = this.schema as any
-		if (!schema?.['~optional']) return
-
-		if (value === undefined || value === null)
-			return {
-				value: (schema['~kind'] === 'Object'
-					? new EmptyObject()
-					: value) as Static<T>
-			}
+		if (!defaults) return Default(this.schema, value) as any
 
 		if (
-			schema['~kind'] === 'Object' &&
+			value === undefined ||
+			(value === null && defaults.appliesToNull)
+		) {
+			const v = defaults.value
+			return (
+				v === null || typeof v !== 'object'
+					? v
+					: defaults.clone
+						? defaults.clone()
+						: structuredClone(v)
+			) as any
+		}
+
+		if (value !== null && typeof value === 'object') {
+			if (defaults.merge) return defaults.merge(value)
+			if (defaults.objectTemplate && !Array.isArray(value))
+				return applyPrecomputed(
+					defaults.objectTemplate,
+					value as any
+				) as any
+		}
+
+		return value
+	}
+
+	#optionalBypass(value: Static<T>): Static<T> | typeof NO_BYPASS {
+		const schema = this.schema as any
+		if (!schema?.['~optional']) return NO_BYPASS
+
+		const isObj = schema['~kind'] === 'Object'
+		if (value === undefined || value === null)
+			return (isObj ? new EmptyObject() : value) as Static<T>
+
+		if (
+			isObj &&
 			typeof value === 'object' &&
 			!Array.isArray(value) &&
-			Object.keys(value as object).length === 0
+			!Object.keys(value as object).length
 		)
-			return { value: new EmptyObject() as Static<T> }
+			return new EmptyObject() as Static<T>
+
+		return NO_BYPASS
+	}
+
+	#decodeAndClean(value: Static<T>, type?: string): Static<T> {
+		if (this.hasCodec)
+			if (this.#decodeMirror)
+				value = this.#decodeMirror(value) as Static<T>
+			else
+				try {
+					value = DecodeUnsafe(
+						nullObject() as {},
+						this.schema,
+						value
+					) as Static<T>
+				} catch (e) {
+					this.#rethrow(e, value, type)
+				}
+
+		return this.Clean && !this.#decodeMirror && !this.#cleanRedundant
+			? (this.Clean(value) as Static<T>)
+			: value
 	}
 
 	async FromAsync(value: Static<T>, type?: string): Promise<Static<T>> {
 		if (this.hasDefault) value = this.#applyDefault(value)
 
 		if (this.#hasOptional) {
-			const bypass = this.optionalBypass(value)
-			if (bypass) return bypass.value
+			const bypass = this.#optionalBypass(value)
+			if (bypass !== NO_BYPASS) return bypass
 		}
 
 		const markedValue = value
@@ -1397,24 +1346,7 @@ export class TypeBoxValidator<
 					)
 			}
 
-			if (this.hasCodec)
-				if (this.#decodeMirror)
-					value = this.#decodeMirror(value) as Static<T>
-				else
-					try {
-						value = DecodeUnsafe(
-							nullObject() as {},
-							this.schema,
-							value
-						) as Static<T>
-					} catch (e) {
-						this.#rethrow(e, value, type)
-					}
-
-			if (this.Clean && !this.#decodeMirror && !this.#cleanRedundant)
-				value = this.Clean(value) as Static<T>
-
-			return value
+			return this.#decodeAndClean(value, type)
 		} finally {
 			if (marked !== undefined) this.#unmarkForm(markedValue, marked)
 		}
@@ -1424,8 +1356,8 @@ export class TypeBoxValidator<
 		if (this.hasDefault) value = this.#applyDefault(value)
 
 		if (this.#hasOptional) {
-			const bypass = this.optionalBypass(value)
-			if (bypass) return bypass.value
+			const bypass = this.#optionalBypass(value)
+			if (bypass !== NO_BYPASS) return bypass
 		}
 
 		const markedValue = value
@@ -1434,24 +1366,7 @@ export class TypeBoxValidator<
 			const errors = this.#noValidate ? undefined : this.#validate(value)
 			if (errors) value = this.#strip(value, type, errors)
 
-			if (this.hasCodec)
-				if (this.#decodeMirror)
-					value = this.#decodeMirror(value) as Static<T>
-				else
-					try {
-						value = DecodeUnsafe(
-							nullObject() as {},
-							this.schema,
-							value
-						) as Static<T>
-					} catch (e) {
-						this.#rethrow(e, value, type)
-					}
-
-			if (this.Clean && !this.#decodeMirror && !this.#cleanRedundant)
-				value = this.Clean(value) as Static<T>
-
-			return value
+			return this.#decodeAndClean(value, type)
 		} finally {
 			if (marked !== undefined) this.#unmarkForm(markedValue, marked)
 		}

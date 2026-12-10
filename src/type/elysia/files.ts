@@ -71,32 +71,20 @@ function FilesWithProperty(options: FilesOptions) {
 		? BaseFiles
 		: filesUnion(fileOptions)
 
+	const fileCount = (value: unknown) =>
+		Array.isArray(value) ? value.length : isBlob(value) ? 1 : 0
+
 	const refines: RefinesType<File[]> = []
 
 	if (options.minItems !== undefined)
 		refines.push([
-			(value) => {
-				const length = Array.isArray(value)
-					? value.length
-					: isBlob(value)
-						? 1
-						: 0
-
-				return length >= options.minItems!
-			},
+			(v) => fileCount(v) >= options.minItems!,
 			`Expect at least ${options.minItems} files`
 		])
 
 	if (options.maxItems !== undefined)
 		refines.push([
-			(value) => {
-				const len = Array.isArray(value)
-					? value.length
-					: isBlob(value)
-						? 1
-						: 0
-				return len <= options.maxItems!
-			},
+			(v) => fileCount(v) <= options.maxItems!,
 			`Expect less than ${options.maxItems} files`
 		])
 
