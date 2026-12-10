@@ -1,3 +1,5 @@
+import type { ElysiaFile } from './universal/file'
+
 function mapBack<const T extends Record<string, number>>(
 	map: T
 ): {
@@ -105,3 +107,43 @@ export const isDynamicRegex = /[:*]/
 export const needEncodeRegex = /[^A-Za-z0-9\-_.!~*'();,/?:@&=+$#]/
 
 export const PROBLEM_JSON = 'application/problem+json'
+export const defaultHeaders = '\0'
+export const skipClone = new WeakSet<object>()
+export const origin: { request: Request | undefined } = {
+	request: undefined
+}
+
+const fileBrand = new WeakSet<object>()
+
+export const markElysiaFile = (value: object) => {
+	fileBrand.add(value)
+}
+
+export const isElysiaFile = (value: unknown): value is ElysiaFile =>
+	typeof value === 'object' && value !== null && fileBrand.has(value)
+
+export const isBun = typeof Bun !== 'undefined'
+
+// @ts-expect-error
+export const isFastly = typeof fastly !== 'undefined'
+export const isCloudflareWorker = /* @__PURE__ */ (() => {
+	try {
+		// Check for the presence of caches.default, which is a global in Workers
+		if (
+			// @ts-ignore
+			typeof caches !== 'undefined' &&
+			// @ts-ignore
+			typeof caches.default !== 'undefined'
+		)
+			return true
+
+		// @ts-ignore
+		if (typeof WebSocketPair !== 'undefined') return true
+	} catch {
+		return false
+	}
+
+	return false
+})()
+
+export const hasHeaderShorthand = isBun ? 'toJSON' in new Headers() : false

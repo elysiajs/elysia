@@ -10,28 +10,27 @@ import {
 import type { RouteValidator } from '../../validator/route'
 import type { Validator } from '../../validator'
 
-import {
-	isAsyncFunction,
-	isAsyncLifecycle,
-	mayReturnPromise,
-	resetMayReturnPromiseCache
-} from '../utils'
-
 import type { CompiledCookieConfig } from '../../cookie/config'
 import { hasSyncHmac } from '../../cookie/utils'
 
 import type { TraceEvent } from '../../trace'
 import { inAotBuild } from '../aot'
-import {
-	frozenRootOf,
-	resolvedTraceOf,
-	traceCapabilityRequired
-} from '../../generation'
 import { JITProbe } from '../jit-probe'
 import { defaultAdapter } from '../../adapter/constants'
 import { Reconstruct } from './reconstruct'
 
-import { isNotEmpty, list, type CompactBeforeHandlePrefix } from '../../utils'
+import {
+	frozenRootOf,
+	isAsyncFunction,
+	isAsyncLifecycle,
+	isNotEmpty,
+	list,
+	mayReturnPromise,
+	resetMayReturnPromiseCache,
+	resolvedTraceOf,
+	traceCapabilityRequired,
+	type CompactBeforeHandlePrefix
+} from '../../utils'
 import type { AnyLocalHook, AppHook, MaybeArray } from '../../types'
 
 export interface RouteDescriptor {

@@ -2,8 +2,7 @@ import { type createReadStream as CreateReadStream } from 'fs'
 import { type readFile as ReadFile, type stat as Stat } from 'fs/promises'
 import type { BunFile } from 'bun'
 
-import { isBun } from './constants'
-import { isElysiaFile, markElysiaFile } from './file-brand'
+import { isBun, isElysiaFile, markElysiaFile } from '../constants'
 
 const text = 'text/'
 const application = 'application/'

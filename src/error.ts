@@ -7,8 +7,7 @@ import { getReconstruct } from './compile/aot'
 
 import type { MaybePromise } from './types'
 import { isProduction } from './universal/is-production'
-import { StatusMap, StatusMapBack, PROBLEM_JSON } from './constants'
-import { skipClone } from './adapter/skip-clone'
+import { StatusMap, StatusMapBack, PROBLEM_JSON, skipClone } from './constants'
 import { isObject, textEncoder } from './utils'
 
 const { isArray } = Array

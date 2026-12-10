@@ -2,9 +2,8 @@ import type { AnyElysia } from '../../base'
 import type { ElysiaAdapter } from '../../adapter'
 
 import { defaultAdapter } from '../../adapter/constants'
-import { routeEvents } from '../../constants'
 import { mapResponse } from '../../adapter/web-standard/handler'
-import { isElysiaFile } from '../../universal/file-brand'
+import { isElysiaFile, routeEvents } from '../../constants'
 import { ElysiaStatus } from '../../error'
 
 import {
@@ -14,19 +13,17 @@ import {
 	inAotBuild,
 	replayCompiledHandler
 } from '../aot'
-import { frozenRootOf } from '../../generation'
 import {
-	compactBeforeHandleLane,
 	compileHandlerJit,
+	compactBeforeHandleLane,
 	inlineBareRoute,
 	targetsBun,
 	warnAotDrift
 } from './jit'
 export { setCaptureHeaderShorthand } from './jit'
+import { describeRoute } from './descriptor'
 export { releaseAnalysisCaches } from './descriptor'
 import { returnedErrorClasses } from '../../handler/utils'
-import { joinDeriveEntries } from './utils'
-import { describeRoute } from './descriptor'
 import { Reconstruct } from './reconstruct'
 import type { Context } from '../../context'
 import {
@@ -42,8 +39,10 @@ import {
 	type Installs,
 	flattenChainMemo,
 	flattenChainMemoReadonly,
+	frozenRootOf,
 	isNotEmpty,
 	isRecordNumber,
+	joinDeriveEntries,
 	list,
 	macroEpoch,
 	mergeHook,
@@ -376,101 +375,6 @@ export function attachSource(
 	hooks['~source'] = source
 }
 
-/** Whether a hook can be skipped by a native static response. */
-function isEmptyPipelineHook(hook: AnyLocalHook | undefined) {
-	if (!hook) return true
-
-	for (const key in hook) {
-		if (key === 'detail' || key === 'tags' || key === 'error') continue
-
-		const value = (hook as any)[key]
-		if (
-			value !== undefined &&
-			value !== false &&
-			(!Array.isArray(value) || value.length)
-		)
-			return false
-	}
-
-	return true
-}
-
-function mapStaticValue(
-	adapter: ElysiaAdapter,
-	rootHeaders: Record<string, string> | undefined,
-	value: unknown,
-	native?: boolean
-) {
-	const response = adapter.response
-	const map = native ? response.map : undefined
-	const set = {
-		headers: rootHeaders
-			? Object.assign(nullObject(), rootHeaders)
-			: nullObject()
-	}
-	const fn = native ? map! : response.map
-	const mapped =
-		fn === mapResponse
-			? mapResponse(value, set, null!)
-			: Reflect.apply(fn, response, [value, set])
-
-	if (!(mapped instanceof Response)) return
-
-	// Bun infers a string body's MIME only on the wire, and a per-request merge
-	// re-wraps the body as a stream (octet-stream), so state it, also inside
-	// a `status()` wrapper
-	const body = value instanceof ElysiaStatus ? value.response : value
-	if (
-		(typeof body === 'string' ||
-			typeof body === 'number' ||
-			typeof body === 'boolean') &&
-		!mapped.headers.has('content-type')
-	)
-		mapped.headers.set('content-type', 'text/plain;charset=utf-8')
-
-	return mapped
-}
-
-export function buildNativeStaticResponse(
-	route: InternalRoute,
-	root: AnyElysia
-) {
-	const handler = route[2]
-
-	if (
-		typeof handler === 'function' ||
-		handler instanceof Error ||
-		handler instanceof Promise
-	)
-		return
-
-	const frozenRoot = frozenRootOf(root)
-	const adapter = frozenRoot['~config']?.adapter ?? defaultAdapter
-	const hook = composeRouteHook(
-		route[3],
-		route[4],
-		route[5] as any,
-		route[6] as any,
-		root,
-		route[7]
-	)
-
-	if (!isEmptyPipelineHook(hook)) return
-	// `isEmptyPipelineHook` skips `error`: a registered class instance must
-	// reach `compileHandler`, which throws it.
-	if (
-		returnedErrorClasses(hook as any)?.some(
-			(C) => handler instanceof (C as any)
-		)
-	)
-		return
-
-	const rootHeaders = frozenRoot['~ext']?.headers
-	if (handler instanceof Response && !rootHeaders) return handler
-
-	return mapStaticValue(adapter, rootHeaders, handler, true)
-}
-
 function toArray(name: string, hook: any) {
 	if (typeof hook[name] === 'function') hook[name] = [hook[name]]
 }
@@ -658,6 +562,106 @@ const htmlBundleHandler = (method: string, path: string) => () => {
 	throw new Error(
 		`[Elysia] ${method} ${path} is an HTML bundle, only Bun's native router serves it`
 	)
+}
+
+/** Whether a hook can be skipped by a native static response. */
+function isEmptyPipelineHook(hook: AnyLocalHook | undefined) {
+	if (!hook) return true
+
+	for (const key in hook) {
+		if (key === 'detail' || key === 'tags' || key === 'error') continue
+
+		const value = (hook as any)[key]
+		if (
+			value !== undefined &&
+			value !== false &&
+			(!Array.isArray(value) || value.length)
+		)
+			return false
+	}
+
+	return true
+}
+
+function mapStaticValue(
+	adapter: ElysiaAdapter,
+	rootHeaders: Record<string, string> | undefined,
+	value: unknown,
+	native?: boolean
+) {
+	const response = adapter.response
+	const map = native ? response.map : undefined
+	const set = {
+		headers: rootHeaders
+			? Object.assign(nullObject(), rootHeaders)
+			: nullObject()
+	}
+	const fn = native ? map! : response.map
+	const mapped =
+		fn === mapResponse
+			? mapResponse(value, set, null!)
+			: Reflect.apply(fn, response, [value, set])
+
+	if (!(mapped instanceof Response)) return
+
+	// Bun infers a string body's MIME only on the wire, and a per-request merge
+	// re-wraps the body as a stream (octet-stream), so state it, also inside
+	// a `status()` wrapper
+	const body = value instanceof ElysiaStatus ? value.response : value
+	if (
+		(typeof body === 'string' ||
+			typeof body === 'number' ||
+			typeof body === 'boolean') &&
+		!mapped.headers.has('content-type')
+	)
+		mapped.headers.set('content-type', 'text/plain;charset=utf-8')
+
+	return mapped
+}
+
+export function buildNativeStaticResponse(
+	route: InternalRoute,
+	root: AnyElysia
+) {
+	const handler = route[2]
+
+	if (
+		typeof handler === 'function' ||
+		handler instanceof Error ||
+		handler instanceof Promise
+	)
+		return
+
+	const frozenRoot = frozenRootOf(root)
+	const adapter = frozenRoot['~config']?.adapter ?? defaultAdapter
+	const hook =
+		route[4] !== undefined ||
+		route[5] !== undefined ||
+		route[6] !== undefined
+			? composeRouteHook(
+					route[3],
+					route[4],
+					route[5] as any,
+					route[6] as any,
+					root,
+					route[7]
+				)
+			: undefined
+
+	if (!isEmptyPipelineHook(hook)) return
+	// `isEmptyPipelineHook` skips `error`: a registered class instance must
+	// reach `compileHandler`, which throws it.
+	if (
+		returnedErrorClasses(hook as any)?.some(
+			(C) => handler instanceof (C as any)
+		)
+	)
+		return
+
+	const rootHeaders = frozenRoot['~ext']?.headers
+	if (handler instanceof Response && !rootHeaders) return handler
+
+	return mapStaticValue(adapter, rootHeaders, handler, true)
 }
 
 export function compileHandler(

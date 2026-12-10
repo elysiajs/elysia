@@ -30,6 +30,7 @@ import type {
 	schemaMediaKind as schemaMediaKindType,
 	isMaybeEmptySchema as isMaybeEmptySchemaType
 } from './jit-schema'
+import { getReconstruct } from '../compile/aot'
 
 export type { CoerceSlot, CompiledMultiTypeBoxMember }
 
@@ -57,14 +58,43 @@ interface TypeboxModule {
 }
 
 let live: TypeboxModule | undefined
+let loader: (() => void) | undefined
+let isUsedCheck: (() => boolean) | undefined
+
+function clearOptional() {
+	expectedForSchema = () => undefined
+	gatherCookieConfig =
+		findSchemaError =
+		collapseCoercionErrors =
+		snapshotSchema =
+		snapshotHookSchemas =
+		getQueryParseChannels =
+		schemaMediaKind =
+		isMaybeEmptySchema =
+			undefined
+	warmTypebox = () => {}
+	preloadTypebox = () => undefined
+}
+
+function tryLoad(): TypeboxModule | undefined {
+	if (!live && loader) {
+		const fn = loader
+		loader = undefined
+		fn()
+		if (!live) clearOptional()
+	}
+
+	return live
+}
 
 function ensure() {
-	if (!live)
+	const m = tryLoad()
+	if (!m)
 		throw new Error(
 			"Typebox module isn't initialized. Call `setupTypebox` from 'elysia' before the app handles requests: 'elysia/base' skips the automatic registration, and a bundler drops it when `t` is never read."
 		)
 
-	return live
+	return m
 }
 
 /*#__NO_SIDE_EFFECTS__*/
@@ -73,6 +103,29 @@ function stub(name: keyof TypeboxModule) {
 		return (ensure()[name] as Function)(...args)
 	} as any
 }
+
+const hasSchemaSlot = (h: any): boolean =>
+	h != null &&
+	((h.body ?? h.query ?? h.params ?? h.headers ?? h.cookie ?? h.response) !=
+		null ||
+		(Array.isArray(h.schemas) && h.schemas.some(hasSchemaSlot)))
+
+const isTypeboxObj = (s: unknown) =>
+	s != null && typeof s === 'object' && !('~standard' in s)
+
+const guard = <K extends keyof TypeboxModule>(
+	name: K,
+	ok: (...args: any[]) => unknown,
+	fallback?: (...args: any[]) => unknown
+): TypeboxModule[K] =>
+	((...args: any[]) => {
+		const fn = ok(...args)
+			? ((tryLoad()?.[name] ?? (getReconstruct() as any)?.[name]) as
+					| Function
+					| undefined)
+			: undefined
+		return fn ? fn(...args) : fallback?.(...args)
+	}) as any
 
 export let Compile: typeof CompileType = stub('Compile')
 export let Decode: typeof DecodeType = stub('Decode')
@@ -103,8 +156,67 @@ export let preloadTypebox: () => Promise<void> | undefined = () => undefined
 
 export const isBridgeLive = () => live !== undefined
 
+export function registerTypeboxLoader(
+	fn: () => void,
+	isUsed?: () => boolean,
+	loadSnapshot?: () => {
+		snapshotSchema: typeof snapshotSchemaType
+		snapshotHookSchemas: typeof snapshotHookSchemasType
+	}
+) {
+	if (live) return
+
+	loader = fn
+	isUsedCheck = isUsed
+
+	const resolveSnapshot = () => {
+		if (live) return live
+		if (loadSnapshot) {
+			const mod = loadSnapshot()
+			snapshotSchema = mod.snapshotSchema
+			snapshotHookSchemas = mod.snapshotHookSchemas
+			return mod
+		}
+		return tryLoad() ?? getReconstruct()
+	}
+
+	snapshotHookSchemas = (hook, models) =>
+		hasSchemaSlot(hook)
+			? (resolveSnapshot()?.snapshotHookSchemas?.(hook, models) ?? hook)
+			: hook
+	snapshotSchema = (schema, name) =>
+		isTypeboxObj(schema)
+			? (resolveSnapshot()?.snapshotSchema?.(schema, name) ?? schema)
+			: schema
+	gatherCookieConfig = guard(
+		'gatherCookieConfig',
+		(s, _, list) => s != null || list?.some((x: any) => x?.cookie != null)
+	)
+	getQueryParseChannels = guard('getQueryParseChannels', isTypeboxObj)
+	schemaMediaKind = guard('schemaMediaKind', isTypeboxObj)
+	isMaybeEmptySchema = guard('isMaybeEmptySchema', isTypeboxObj, () => false)
+	findSchemaError = guard('findSchemaError', Boolean)
+	collapseCoercionErrors = guard(
+		'collapseCoercionErrors',
+		(s, e) => s && e.length,
+		(_, e) => e
+	)
+	expectedForSchema = guard('expectedForSchema', Boolean)
+	warmTypebox = () => {
+		tryLoad()?.warmTypebox()
+	}
+	preloadTypebox = () =>
+		live
+			? live.preloadTypebox()
+			: isUsedCheck?.()
+				? tryLoad()?.preloadTypebox()
+				: undefined
+}
+
 export function useTypebox(mod: TypeboxModule) {
 	live = mod
+	loader = undefined
+	isUsedCheck = undefined
 
 	Compile = mod.Compile
 	Decode = mod.Decode

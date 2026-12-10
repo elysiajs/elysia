@@ -1,7 +1,12 @@
 import { isPureRefinement, pureRefine } from './type/shared'
-import { isSingleSchema } from './compile/utils'
 import { env } from './universal'
-import { assignOwn, evictOldestHalf, isEmpty, isRecordNumber } from './utils'
+import {
+	assignOwn,
+	evictOldestHalf,
+	isEmpty,
+	isRecordNumber,
+	isSingleSchema
+} from './utils'
 
 const modelSnapshots = new WeakMap<object, object>()
 // `.model()` clone -> its source and name, identity only: each app's model

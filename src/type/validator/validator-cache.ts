@@ -1,11 +1,11 @@
 import type { TSchema } from 'typebox/type'
 import type { Validator as BaseTypeBoxValidator } from 'typebox/schema'
 
-import { deferCoercions, type CoerceOption } from '../coerce'
+import { isBuiltinCoercions, type CoerceOption } from '../coerce'
 import { ELYSIA_TYPES } from '../constants'
 
 import { nullObject, evictOldestHalf } from '../../utils'
-import { isCloudflareWorker } from '../../universal/constants'
+import { isCloudflareWorker } from '../../constants'
 
 const DEFAULT_CACHE_LIMIT = 1024
 const DEFAULT_GC_TIME = 1 * 60 * 1000
@@ -15,6 +15,7 @@ export interface SchemaMeta {
 	special: boolean
 	hasRef: boolean
 	hasFileType: boolean
+	hasBodyCoerce: boolean
 	// Byte-identical to `JSON.stringify(schema, serializeKey)`
 	key: string | undefined
 }
@@ -42,13 +43,19 @@ interface WalkState {
 	isOpaque: boolean
 	hasRef: boolean
 	hasFileType: boolean
+	hasBodyCoerce: boolean
 	hasCodec: boolean
 	buildKey: boolean
 	forceKey: boolean
 	depth: number
 }
 
-function walk(value: any, key: string | number, state: WalkState) {
+function walk(
+	value: any,
+	key: string | number,
+	state: WalkState,
+	root = false
+) {
 	if (value !== null && typeof value === 'object') {
 		const elyTyp = value['~elyTyp']
 		const proto = Object.getPrototypeOf(value)
@@ -76,6 +83,18 @@ function walk(value: any, key: string | number, state: WalkState) {
 			(elyTyp === ELYSIA_TYPES.File || elyTyp === ELYSIA_TYPES.Files)
 		)
 			state.hasFileType = true
+
+		if (!state.hasBodyCoerce) {
+			const kind = value['~kind']
+			if (
+				kind === 'Integer' ||
+				(root &&
+					(kind === 'Number' ||
+						kind === 'Boolean' ||
+						kind === 'Cyclic'))
+			)
+				state.hasBodyCoerce = true
+		}
 
 		if (!state.hasCodec) {
 			const codec = value['~codec']
@@ -112,8 +131,8 @@ function walk(value: any, key: string | number, state: WalkState) {
 			const optional = value['~optional'] === true
 			const serialized =
 				!optional && Array.isArray(value)
-					? walkArray(value, state)
-					: walkObject(value, state, optional)
+					? walkArray(value, state, root)
+					: walkObject(value, state, optional, root)
 
 			state.depth--
 
@@ -139,7 +158,12 @@ function walk(value: any, key: string | number, state: WalkState) {
 	}
 }
 
-function walkObject(value: any, state: WalkState, optional: boolean): string {
+function walkObject(
+	value: any,
+	state: WalkState,
+	optional: boolean,
+	root: boolean
+): string {
 	// `join` builds a flat string; a `+=` key stays a rope whose fibers the
 	// meta cache would pin for the schema's lifetime
 	const parts = ['{']
@@ -149,7 +173,12 @@ function walkObject(value: any, state: WalkState, optional: boolean): string {
 		if (!optional && !Object.hasOwn(value, key)) continue
 		if (key === '~optional') emittedOptional = true
 
-		const piece = walk(value[key], key, state)
+		const piece = walk(
+			value[key],
+			key,
+			state,
+			root && (key === 'anyOf' || key === 'oneOf' || key === 'allOf')
+		)
 		if (piece === undefined) continue
 
 		if (state.buildKey) {
@@ -168,11 +197,11 @@ function walkObject(value: any, state: WalkState, optional: boolean): string {
 	return parts.join('')
 }
 
-function walkArray(value: any[], state: WalkState): string {
+function walkArray(value: any[], state: WalkState, root: boolean): string {
 	const parts = ['[']
 
 	for (let i = 0; i < value.length; i++) {
-		const piece = walk(value[i], i, state)
+		const piece = walk(value[i], i, state, root)
 
 		if (state.buildKey) {
 			if (i) parts.push(',')
@@ -193,19 +222,21 @@ export function computeSchemaMeta(
 		isOpaque: false,
 		hasRef: false,
 		hasFileType: false,
+		hasBodyCoerce: false,
 		hasCodec: false,
 		forceKey,
 		buildKey: true,
 		depth: 0
 	}
 
-	const key = walk(schema, '', state)
+	const key = walk(schema, '', state, true)
 	const special = state.hasCodec || state.isOpaque
 
 	return {
 		special,
 		hasRef: state.hasRef,
 		hasFileType: state.hasFileType,
+		hasBodyCoerce: state.hasBodyCoerce || state.hasRef,
 		key: forceKey ? key : special ? '' : key
 	}
 }
@@ -218,7 +249,47 @@ type ClearWeak = (ref: WeakRef<TypeBoxValidatorCache>) => void
 let clearWeak: ClearWeak | undefined
 
 type Coercions = CoerceOption[] | {}
-type Bucket = WeakMap<Coercions, BaseTypeBoxValidator>
+// Mutable box: `#cache` and `#referenceCache` alias the same Bucket, so
+// promoting from inline 1-entry `{ k, v }` to `WeakMap` happens in place.
+// User-supplied coercions arrays always use `WeakMap` so they stay GC-able.
+interface Bucket {
+	k?: Coercions
+	v?: BaseTypeBoxValidator
+	m?: WeakMap<Coercions, BaseTypeBoxValidator>
+}
+
+interface RefEntry {
+	n?: string
+	b?: Bucket
+	m?: Map<string, Bucket>
+}
+
+const EMPTY: Coercions = nullObject()
+
+const makeBucket = (c: Coercions, v: BaseTypeBoxValidator): Bucket =>
+	c === EMPTY || isBuiltinCoercions(c)
+		? { k: c, v }
+		: { m: new WeakMap([[c, v]]) }
+
+const bucketHas = (b: Bucket, c: Coercions) => (b.m ? b.m.has(c) : b.k === c)
+
+const bucketGet = (b: Bucket, c: Coercions) =>
+	b.m ? b.m.get(c) : b.k === c ? b.v : undefined
+
+const bucketSet = (b: Bucket, c: Coercions, v: BaseTypeBoxValidator) => {
+	if (b.m) b.m.set(c, v)
+	else if (b.k === c) b.v = v
+	else {
+		b.m = new WeakMap([
+			[b.k!, b.v!],
+			[c, v]
+		])
+		b.k = b.v = undefined
+	}
+}
+
+const getRefBucket = (e: RefEntry | undefined, n: string) =>
+	e && (e.m ? e.m.get(n) : e.n === n ? e.b : undefined)
 
 const touch = <K, V>(map: Map<K, V>, key: K, value: V) => {
 	if (map.size >= DEFAULT_CACHE_LIMIT) {
@@ -242,11 +313,9 @@ const modelsToken = (models: object | undefined, hasRef: boolean): string => {
 }
 
 export class TypeBoxValidatorCache {
-	private static EMPTY = nullObject() as {}
-
 	#cache = new Map<string, Bucket>()
 
-	#referenceCache = new WeakMap<TSchema, Map<string, Bucket>>()
+	#referenceCache = new WeakMap<TSchema, RefEntry>()
 
 	#gc: ReturnType<typeof setTimeout> | undefined
 	#gcTime: number
@@ -269,18 +338,18 @@ export class TypeBoxValidatorCache {
 
 	get(
 		schema: TSchema,
-		coercions: Coercions = TypeBoxValidatorCache.EMPTY,
+		coercions: Coercions = EMPTY,
 		normalize = '',
 		models?: object
 	) {
 		const meta = TypeBoxValidatorCache.meta(schema)
 		normalize += modelsToken(models, meta.hasRef)
 
-		const byNormalize = this.#referenceCache.get(schema)
-		const refBucket = byNormalize?.get(normalize)
-		if (refBucket?.has(coercions)) {
-			touch(byNormalize!, normalize, refBucket)
-			return refBucket.get(coercions)
+		const entry = this.#referenceCache.get(schema)
+		const refBucket = getRefBucket(entry, normalize)
+		if (refBucket && bucketHas(refBucket, coercions)) {
+			if (entry!.m) touch(entry!.m, normalize, refBucket)
+			return bucketGet(refBucket, coercions)
 		}
 
 		if (meta.special) return
@@ -289,27 +358,30 @@ export class TypeBoxValidatorCache {
 		const bucket = this.#cache.get(key)
 		if (bucket) {
 			touch(this.#cache, key, bucket)
-			return bucket.get(coercions)
+			return bucketGet(bucket, coercions)
 		}
 	}
 
 	#setRefBucket(schema: TSchema, normalize: string, cache: Bucket) {
-		let byNormalize = this.#referenceCache.get(schema)
-		if (!byNormalize)
-			this.#referenceCache.set(schema, (byNormalize = new Map()))
-
-		if (
-			!byNormalize.has(normalize) &&
-			byNormalize.size >= DEFAULT_CACHE_LIMIT
-		)
-			evictOldestHalf(byNormalize)
-
-		byNormalize.set(normalize, cache)
+		const e = this.#referenceCache.get(schema)
+		if (!e) this.#referenceCache.set(schema, { n: normalize, b: cache })
+		else if (e.m) {
+			if (!e.m.has(normalize) && e.m.size >= DEFAULT_CACHE_LIMIT)
+				evictOldestHalf(e.m)
+			e.m.set(normalize, cache)
+		} else if (e.n === normalize) e.b = cache
+		else {
+			e.m = new Map([
+				[e.n!, e.b!],
+				[normalize, cache]
+			])
+			e.n = e.b = undefined
+		}
 	}
 
 	set(
 		schema: TSchema,
-		coercions: Coercions = TypeBoxValidatorCache.EMPTY,
+		coercions: Coercions = EMPTY,
 		validator?: BaseTypeBoxValidator,
 		normalize = '',
 		models?: object
@@ -337,28 +409,38 @@ export class TypeBoxValidatorCache {
 		normalize += modelsToken(models, meta.hasRef)
 
 		if (meta.special) {
-			this.#setRefBucket(
-				schema,
-				normalize,
-				new WeakMap().set(coercions, validator) as Bucket
+			const existing = getRefBucket(
+				this.#referenceCache.get(schema),
+				normalize
 			)
+			if (existing) bucketSet(existing, coercions, validator!)
+			else
+				this.#setRefBucket(
+					schema,
+					normalize,
+					makeBucket(coercions, validator!)
+				)
 			return
 		}
 
 		const key = meta.key + '\0' + normalize
 		let cache = this.#cache.get(key)
 		if (cache) {
-			cache.set(coercions, validator!)
-			const ref = this.#referenceCache.get(schema)?.get(normalize)
-			if (ref) ref.set(coercions, validator!)
-			else this.#setRefBucket(schema, normalize, cache)
+			bucketSet(cache, coercions, validator!)
+			const ref = getRefBucket(
+				this.#referenceCache.get(schema),
+				normalize
+			)
+			if (ref) {
+				if (ref !== cache) bucketSet(ref, coercions, validator!)
+			} else this.#setRefBucket(schema, normalize, cache)
 			return
 		}
 
 		if (this.#cache.size >= DEFAULT_CACHE_LIMIT)
 			evictOldestHalf(this.#cache)
 
-		cache = new WeakMap().set(coercions, validator) as Bucket
+		cache = makeBucket(coercions, validator!)
 		this.#cache.set(key, cache)
 		this.#setRefBucket(schema, normalize, cache)
 	}
@@ -378,7 +460,5 @@ export class TypeBoxValidatorCache {
 		lastMeta = undefined
 		// a live schema would otherwise pin its serialized key forever
 		metaCache = new WeakMap()
-
-		deferCoercions()
 	}
 }

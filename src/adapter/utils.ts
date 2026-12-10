@@ -8,17 +8,19 @@ import {
 	sseData,
 	textEncoder
 } from '../utils'
-import { StatusMap } from '../constants'
+import {
+	defaultHeaders,
+	hasHeaderShorthand,
+	skipClone,
+	StatusMap
+} from '../constants'
 import { ElysiaStatus } from '../error'
 
 import { serializeCookie } from '../cookie/serialize'
-import { hasHeaderShorthand } from '../universal/constants'
 import type { ElysiaFile } from '../universal/file'
 import type { Context } from '../context'
 
-import { skipClone } from './skip-clone'
 import { isBorrowedResponse } from './response-ownership'
-import { defaultHeaders } from './default-headers'
 
 const setCookie = 'set-cookie' as const
 const contentTypeHeader = 'content-type' as const

@@ -5,9 +5,8 @@ import {
 	stripRejected
 } from '../../type/validator/clean-safe'
 import { StandardValidator, type ValidatorOptions } from '../../validator'
-import { frozenRootOf } from '../../generation'
 import { ValidationError } from '../../error'
-import { EmptyObject } from '../../utils'
+import { EmptyObject, frozenRootOf } from '../../utils'
 import { ELYSIA_TYPES } from '../../type/constants'
 import { escapePointerSegment } from '../../type/shared'
 

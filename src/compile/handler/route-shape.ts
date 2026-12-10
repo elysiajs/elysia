@@ -3,11 +3,9 @@ import type { ElysiaAdapter } from '../../adapter'
 import type { AnyLocalHook, CompiledHandler, InternalRoute } from '../../types'
 
 import { defaultAdapter } from '../../adapter/constants'
-import { frozenRootOf } from '../../generation'
 import { returnedErrorClasses } from '../../handler/utils'
 import { originalFunction } from '../../type/shared'
 import { declaredInference } from '../../declared-inference'
-import { isAsyncFunction, mayReturnPromise } from '../utils'
 import { deriveModes } from './utils'
 import { isResponseMap } from './frozen-validator'
 import { Reconstruct } from './reconstruct'
@@ -16,7 +14,10 @@ import {
 	compositionKeys,
 	flattenChain,
 	fnv1a,
+	frozenRootOf,
+	isAsyncFunction,
 	isNotEmpty,
+	mayReturnPromise,
 	nullObject,
 	refTargets
 } from '../../utils'
@@ -67,26 +68,27 @@ export function replayHandler(
 	}
 
 	const aliases = reconstructed.a!
-	return reconstructed.f!(
-		handler,
-		...resolveHandlerParams(aliases, {
-			root,
-			parse: adapter.parse as any,
-			res: adapter.response as any,
-			hook: (hook ?? nullObject()) as any,
-			vali: aliases.some(
-				(name) => name === 'va' || isResponseParam(name)
-			)
-				? buildValidator()
-				: undefined,
-			cookieConfig: aliases.includes('cc')
-				? Reconstruct.cookie(hook!, root)
-				: undefined,
-			tracers: aliases.includes('tr')
-				? Reconstruct.trace(hook!, root)
-				: undefined
-		})
-	) as CompiledHandler
+	const vali = aliases.some(
+		(name) => name === 'va' || isResponseParam(name)
+	)
+		? buildValidator()
+		: undefined
+	const params = resolveHandlerParams(aliases, {
+		root,
+		parse: adapter.parse as any,
+		res: adapter.response as any,
+		hook: (hook ?? nullObject()) as any,
+		vali,
+		cookieConfig: aliases.includes('cc')
+			? Reconstruct.cookie(hook!, root)
+			: undefined,
+		tracers: aliases.includes('tr')
+			? Reconstruct.trace(hook!, root)
+			: undefined
+	})
+	if (vali) (vali as any).response = undefined
+
+	return reconstructed.f!(handler, ...params) as CompiledHandler
 }
 
 /**

@@ -136,7 +136,7 @@ describe('mirror failure diagnostics', () => {
 		}
 
 		try {
-			new TypeBoxValidator(schema)
+			new TypeBoxValidator(schema).Clean?.({})
 		} finally {
 			console.warn = warn
 		}

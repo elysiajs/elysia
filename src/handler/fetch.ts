@@ -15,13 +15,13 @@ import {
 } from './utils'
 
 import { createContext, type Context } from '../context'
-import { origin } from '../adapter/origin'
+import { origin } from '../constants'
 import { createErrorHandler, maskedResponse, signFailed } from './error'
 import { compileCookieConfig } from '../cookie/config'
 import { signCookieValues } from '../cookie/utils'
-import { frozenRootOf } from '../generation'
 import {
 	flattenChain,
+	frozenRootOf,
 	nullObject,
 	isNotEmpty,
 	isThenable,

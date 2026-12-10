@@ -66,8 +66,16 @@ export class RouteValidator<const in out T extends RouteSchema> {
 				options?.models
 			)
 
-			const tb = isTb(reference) ? reference : merge?.find(isTb)
-			const coerces = tb ? coercesForSlot(slot, tb) : undefined
+			const resolvedMerge =
+				merge?.length && (slot === 'body' || !isTb(reference))
+					? merge.map((s) =>
+							Validator.reference(s as any, options?.models)
+						)
+					: undefined
+			const tb = isTb(reference) ? reference : resolvedMerge?.find(isTb)
+			const coerces = tb
+				? coercesForSlot(slot, tb, resolvedMerge)
+				: undefined
 
 			;(this as any)[slot] = Validator.create(route[slot] as any, {
 				...options,

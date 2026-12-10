@@ -1,7 +1,6 @@
 import { isDisposable, isSingleton, isThenable, list } from '../utils'
-import { isCloudflareWorker, isFastly } from '../universal/constants'
 import { getHTTPErrorTypeBase, problemTypeOf } from '../error'
-import { PROBLEM_JSON } from '../constants'
+import { isCloudflareWorker, isFastly, PROBLEM_JSON } from '../constants'
 import { env } from '../universal'
 
 import type { AnyElysia } from '../base'
@@ -12,9 +11,10 @@ const isPreallocateResponseUnsafe =
 	isFastly ||
 	env.ELYSIA_PREALLOCATE_RESPONSE === 'false'
 
+let _emptyResponse: Response | undefined
 export const emptyResponse = isPreallocateResponseUnsafe
 	? { clone: () => new Response(null) }
-	: new Response(null)
+	: { clone: () => (_emptyResponse ??= new Response(null)).clone() }
 
 // typeBase can change after import, so cache the body and response by base.
 let notFoundBase: string | undefined

@@ -1,6 +1,6 @@
 import type { FileType, FileUnit } from '../types'
 import type { MaybeArray, MaybePromise } from '../../types'
-import { isAsyncFunction } from '../../compile/utils'
+import { isAsyncFunction } from '../../utils'
 import { isProduction } from '../../universal/is-production'
 
 export type FileTypeDetector = (

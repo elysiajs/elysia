@@ -12,10 +12,9 @@ import {
 	redirect
 } from './utils'
 
-import { defaultHeaders } from './adapter/default-headers'
 import type { AnyElysia } from './base'
 import type { Server } from './universal/server'
-import { dangerousKeys, type StatusMap } from './constants'
+import { dangerousKeys, defaultHeaders, type StatusMap } from './constants'
 import type { Cookie } from './cookie/cookie'
 import type { BaseCookie } from './cookie/types'
 

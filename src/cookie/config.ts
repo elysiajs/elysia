@@ -58,13 +58,14 @@ export function compileCookieConfig(
 	// merge guard and macro entries, outermost first
 	schemas?: { cookie?: unknown }[]
 ): CompiledCookieConfig {
-	const walk = gatherCookieConfig ?? getReconstruct()?.gatherCookieConfig
+	const gathered = (
+		gatherCookieConfig ?? getReconstruct()?.gatherCookieConfig
+	)?.(routeSchema, models, schemas)
 	let routeConfig: AppCookieConfig
 	let fieldConfigs: Record<string, AppCookieConfig>
 	let encode: CompiledCookieConfig['encode']
 
-	if (walk) {
-		const gathered = walk(routeSchema, models, schemas)
+	if (gathered) {
 		routeConfig = gathered.config
 		fieldConfigs = gathered.fields
 		encode = gathered.encode

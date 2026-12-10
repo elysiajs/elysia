@@ -4,7 +4,7 @@ import {
 	frozenRootOf,
 	resolvedTraceOf,
 	traceCapabilityRequired
-} from '../../generation'
+} from '../../utils'
 import { isBridgeLive } from '../../type/bridge'
 import { frozenRouteValidator, isBridgeNotInitialized } from '../aot'
 

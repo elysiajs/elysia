@@ -1,7 +1,7 @@
 import { clearSucroseCache } from './sucrose'
 import { clearContextCache } from './context'
 
-import { isBun } from './universal/constants'
+import { isBun } from './constants'
 import { Validator } from './validator'
 
 export function flushMemory() {

@@ -224,8 +224,20 @@ export type CoerceOption =
 	| [CoerceParameters[1], CoerceParameters[2]]
 
 let _coercions: (CoerceOption[] | undefined)[] = []
-const cached = (i: number, build: () => CoerceOption[]) =>
-	(_coercions[i] ??= build())
+const builtinCoercions = new WeakSet<CoerceOption[]>()
+const cached = (i: number, build: () => CoerceOption[]) => {
+	let c = _coercions[i]
+	if (!c) {
+		c = build()
+		builtinCoercions.add(c)
+		_coercions[i] = c
+	}
+
+	return c
+}
+
+export const isBuiltinCoercions = (c: object) =>
+	builtinCoercions.has(c as CoerceOption[])
 
 export const coerceRoot = (): CoerceOption[] =>
 	cached(0, () => [

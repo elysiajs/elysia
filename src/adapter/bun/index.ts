@@ -1,10 +1,11 @@
-import { createAdapter } from '..'
+import type { ElysiaAdapter } from '..'
 import { WebStandardAdapter } from '../web-standard'
 
 import { buildNativeStaticResponse } from '../../compile/handler'
 import { buildRouteTable, routeRow, RouteFlag } from '../../route-table'
 import {
 	flattenChain,
+	frozenRootOf,
 	getLoosePath,
 	isEmpty,
 	isHTMLBundle,
@@ -12,20 +13,16 @@ import {
 	isThenable,
 	list,
 	nullObject,
+	resolvedWsOf,
 	throwLifecycleErrors
 } from '../../utils'
-import { frozenRootOf, resolvedWsOf } from '../../generation'
-import { origin } from '../origin'
+import { origin } from '../../constants'
 import { isProduction } from '../../universal/is-production'
 import { preloadTypebox } from '../../type/bridge'
 
 import type { AnyElysia } from '../../base'
 import type { BunHTMLBundlelike, GracefulHandler } from '../../types'
-import type {
-	WebSocketHandler,
-	WSCapability,
-	WSOptions
-} from '../../ws/types'
+import type { WebSocketHandler, WSCapability, WSOptions } from '../../ws/types'
 
 const SKIP_PROMOTION = '[Elysia] Native static promotion was skipped:'
 
@@ -405,7 +402,7 @@ export function collectStaticRoutes(app: AnyElysia) {
 		| undefined
 }
 
-export const BunAdapter = createAdapter({
+export const BunAdapter = {
 	parse: WebStandardAdapter.parse,
 	response: WebStandardAdapter.response,
 	listen(app, options, callback) {
@@ -458,7 +455,9 @@ export const BunAdapter = createAdapter({
 			? app['~ext']?.capability?.ws?.provider
 			: undefined
 		let wsSession = wsProvider
-			? createWSListenSession(wsProvider.declaredOptions(app as AnyElysia))
+			? createWSListenSession(
+					wsProvider.declaredOptions(app as AnyElysia)
+				)
 			: undefined
 		if (wsSession?.initial) serve.websocket = wsSession.initial
 
@@ -890,4 +889,4 @@ export const BunAdapter = createAdapter({
 			throw error
 		}
 	}
-})
+} as const satisfies ElysiaAdapter

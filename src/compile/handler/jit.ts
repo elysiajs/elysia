@@ -17,7 +17,12 @@ import {
 import type { RouteCompileState } from './descriptor'
 
 import { ElysiaStatus, ParseError, isProduction } from '../../error'
-import { StatusMap, traceEventIndex } from '../../constants'
+import {
+	hasHeaderShorthand,
+	isBun,
+	StatusMap,
+	traceEventIndex
+} from '../../constants'
 import { applyErrorStatus } from '../../handler/error'
 import {
 	drainDeferred,
@@ -27,8 +32,6 @@ import {
 	forwardError,
 	forwardErrorOf
 } from '../../handler/utils'
-import { hasHeaderShorthand, isBun } from '../../universal/constants'
-
 import { parseQueryFromURL } from '../../parse-query'
 
 import {
@@ -90,14 +93,101 @@ import {
 	type CompactBeforeHandlePrefix
 } from '../../utils'
 
-import type { Link } from './utils'
 import type { Context } from '../../context'
+import type { Link } from './utils'
 import type {
 	BodyHandler,
 	ContentType,
 	CompiledHandler,
 	AnyLocalHook
 } from '../../types'
+
+let captureHeaderShorthand: boolean | undefined
+
+export const setCaptureHeaderShorthand = (value: boolean | undefined) => {
+	captureHeaderShorthand = value
+}
+
+// An AOT capture follows its declared target, a live compile its runtime
+export const targetsBun = () => captureHeaderShorthand ?? isBun
+
+const createInlineHandler = (
+	map: (value: unknown, ...rest: unknown[]) => unknown,
+	h: (context: Context) => unknown,
+	mode?: 0 | 1 | 2
+) =>
+	((c: Context) => {
+		if (mode === 2) materializeSetHeaders(c.set)
+		const r = h(c)
+		if (r instanceof Error) throw r
+		if (isThenable(r))
+			return Promise.resolve(r).then((v) =>
+				mode
+					? map(forwardError(v), c.set, c.request, true)
+					: map(forwardError(v), c.request, true)
+			)
+
+		return mode
+			? map(r, c.set, c.request, true)
+			: map(r, c.request, true)
+	}) as CompiledHandler
+
+const isBareArrow = /^(?:async\s*)?\(\s*\)\s*=>/
+const isSucroseOpaque = /arguments|eval|\[native code\]/
+
+/**
+ * Live-JIT only: a context-free arrow on a bare route maps its value
+ * directly, no compiled pipeline. Capture emits the pipeline instead, so a
+ * replayed route never needs this module
+ */
+export function inlineBareRoute(
+	handler: Function,
+	adapter: ElysiaAdapter
+): CompiledHandler | undefined {
+	if (isAotBuildEnv() || inAotBuild()) return
+
+	// A forged own `toString` makes sucrose widen every channel
+	if (Object.hasOwn(handler, 'toString')) return
+
+	const source = Function.prototype.toString.call(handler)
+	if (!isBareArrow.test(source) || isSucroseOpaque.test(source)) return
+
+	const compact = adapter.response.compact
+	return compact
+		? createInlineHandler(compact as any, handler as any)
+		: undefined
+}
+
+/**
+ * Live-JIT only: the inherited `beforeHandle` chain as a compact prefix the
+ * HTTP JIT runs ahead of the merged hook. A replayed route never asks
+ * (`allowCompactPrefix` is `!reconstructed`), so the sealed stub of this
+ * module answers "no lane"
+ */
+export function compactBeforeHandleLane(
+	localHook: Partial<AnyLocalHook> | undefined,
+	flatAppHook: Partial<AnyLocalHook> | undefined,
+	inheritedChain: ChainNode | undefined,
+	named: boolean | undefined,
+	hasCallback: boolean
+): CompactBeforeHandlePrefix | undefined {
+	if (
+		hasCallback ||
+		inAotBuild() ||
+		isAotBuildEnv() ||
+		!isCompactBeforeHandleOnly(localHook as any) ||
+		!isCompactBeforeHandleOnly(flatAppHook as any)
+	)
+		return
+
+	const prefix = compactBeforeHandlePrefix(inheritedChain)
+	return prefix &&
+		!named &&
+		!compactBeforeHandleConflicts(localHook as any) &&
+		!compactBeforeHandleConflicts(flatAppHook as any)
+		? prefix
+		: undefined
+}
 
 interface TraceCodegen {
 	readonly needsSchedule: boolean
@@ -269,7 +359,6 @@ const emitTee = (guard: string, onIter: string, onStream: string) =>
 export const factoryCache = new Map<number, Function>()
 export const FACTORY_CACHE_LIMIT = 256
 
-let captureHeaderShorthand: boolean | undefined
 /**
  * @internal test hook: receives each route's full emitted source, including
  * the async tail helper that `toString()` of the handler does not show
@@ -287,13 +376,6 @@ let asyncTailOn: boolean | undefined
 export const setAsyncTail = (on: boolean | undefined) => {
 	asyncTailOn = on
 }
-
-export const setCaptureHeaderShorthand = (value: boolean | undefined) => {
-	captureHeaderShorthand = value
-}
-
-// An AOT capture follows its declared target, a live compile its runtime
-export const targetsBun = () => captureHeaderShorthand ?? isBun
 
 function builtinParser(
 	adapter: ElysiaAdapter['parse'],
@@ -428,84 +510,6 @@ function parse(
 
 const fromArgs = (type: string, isAsync: boolean) =>
 	`'${type}'${isAsync ? ',true' : ''}`
-
-const createInlineHandler = (
-	map: (value: unknown, ...rest: unknown[]) => unknown,
-	h: (context: Context) => unknown,
-	mode?: 0 | 1 | 2
-) =>
-	((c: Context) => {
-		if (mode === 2) materializeSetHeaders(c.set)
-		const r = h(c)
-		if (r instanceof Error) throw r
-		if (isThenable(r))
-			return Promise.resolve(r).then((v) =>
-				mode
-					? map(forwardError(v), c.set, c.request, true)
-					: map(forwardError(v), c.request, true)
-			)
-
-		return mode
-			? map(r, c.set, c.request, true)
-			: map(r, c.request, true)
-	}) as CompiledHandler
-
-const isBareArrow = /^(?:async\s*)?\(\s*\)\s*=>/
-const isSucroseOpaque = /arguments|eval|\[native code\]/
-
-/**
- * Live-JIT only: a context-free arrow on a bare route maps its value
- * directly, no compiled pipeline. Capture emits the pipeline instead, so a
- * replayed route never needs this module
- */
-export function inlineBareRoute(
-	handler: Function,
-	adapter: ElysiaAdapter
-): CompiledHandler | undefined {
-	if (isAotBuildEnv() || inAotBuild()) return
-
-	// A forged own `toString` makes sucrose widen every channel
-	if (Object.hasOwn(handler, 'toString')) return
-
-	const source = Function.prototype.toString.call(handler)
-	if (!isBareArrow.test(source) || isSucroseOpaque.test(source)) return
-
-	const compact = adapter.response.compact
-	return compact
-		? createInlineHandler(compact as any, handler as any)
-		: undefined
-}
-
-/**
- * Live-JIT only: the inherited `beforeHandle` chain as a compact prefix the
- * HTTP JIT runs ahead of the merged hook. A replayed route never asks
- * (`allowCompactPrefix` is `!reconstructed`), so the sealed stub of this
- * module answers "no lane"
- */
-export function compactBeforeHandleLane(
-	localHook: Partial<AnyLocalHook> | undefined,
-	flatAppHook: Partial<AnyLocalHook> | undefined,
-	inheritedChain: ChainNode | undefined,
-	named: boolean | undefined,
-	hasCallback: boolean
-): CompactBeforeHandlePrefix | undefined {
-	if (
-		hasCallback ||
-		inAotBuild() ||
-		isAotBuildEnv() ||
-		!isCompactBeforeHandleOnly(localHook as any) ||
-		!isCompactBeforeHandleOnly(flatAppHook as any)
-	)
-		return
-
-	const prefix = compactBeforeHandlePrefix(inheritedChain)
-	return prefix &&
-		!named &&
-		!compactBeforeHandleConflicts(localHook as any) &&
-		!compactBeforeHandleConflicts(flatAppHook as any)
-		? prefix
-		: undefined
-}
 
 export interface CompileHandlerJitOptions {
 	method: string
@@ -770,11 +774,12 @@ export function compileHandlerJit(
 		const h = 'c.request.headers'
 		const toJson = `${h}.toJSON`
 		const fromEntries = `Object.fromEntries(${h})`
+		const headerShorthand = captureHeaderShorthand
 		code += plain(
 			`c.headers=${
-				captureHeaderShorthand === undefined && inAotBuild()
+				headerShorthand === undefined && inAotBuild()
 					? `${toJson}?.()??${fromEntries}`
-					: (captureHeaderShorthand ?? hasHeaderShorthand)
+					: (headerShorthand ?? hasHeaderShorthand)
 						? `${toJson}()`
 						: fromEntries
 			}\n`
@@ -1497,6 +1502,8 @@ export function compileHandlerJit(
 		setCookie: state.canSetCookie
 	})
 	onEmit?.(code)
+	if (vali) vali.response = undefined
+
 	const isGeneratorHandler =
 		isHandleFunction &&
 		(handler as Function).constructor.name.endsWith('GeneratorFunction')

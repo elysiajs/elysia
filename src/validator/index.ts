@@ -15,8 +15,7 @@ import {
 	compileMultiTypeBoxMember,
 	type CompiledMultiTypeBoxMember
 } from '../type/bridge'
-import { assignOwn } from '../utils'
-import { isAsyncFunction, isSingleSchema } from '../compile/utils'
+import { assignOwn, isAsyncFunction, isSingleSchema } from '../utils'
 
 export interface ValidatorOptions {
 	app?: { ['~programId']?: ProgramId }

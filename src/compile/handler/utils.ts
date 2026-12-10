@@ -1,21 +1,19 @@
-import { isAsyncFunction } from '../utils'
 import {
 	assignOwn,
-	deriveEntryFn,
 	deriveQueues,
+	isAsyncFunction,
 	isMapDeriveEntry,
 	isPlainDeriveEntry,
 	isThenable,
+	joinDeriveEntries,
 	list as toArray,
-	occurrenceDeriveEntries,
 	type CompactBeforeHandleChunk,
 	type CompactBeforeHandlePrefix,
 	type DeriveEntry
 } from '../../utils'
-import { skipClone } from '../../adapter/skip-clone'
-import { origin } from '../../adapter/origin'
+export { joinDeriveEntries }
+import { isElysiaFile, origin, skipClone } from '../../constants'
 import { ElysiaStatus } from '../../error'
-import { isElysiaFile } from '../../universal/file-brand'
 import { scanTokens } from '../lexer'
 import { registerDeriveDisposable } from '../../handler/utils'
 
@@ -286,67 +284,6 @@ export function deriveModes(
 	}
 
 	return found ? modes : undefined
-}
-
-const deriveEntriesOf = (part: Partial<AppHook> | undefined) =>
-	(part as { '~deriveEntries'?: DeriveEntry[] } | undefined)?.[
-		'~deriveEntries'
-	]
-
-function sharesDerive(
-	part: Partial<AppHook> | undefined,
-	index: number,
-	parts: readonly (Partial<AppHook> | undefined)[]
-) {
-	const entries = deriveEntriesOf(part)
-	if (entries)
-		for (let i = 0; i < parts.length; i++) {
-			const other = parts[i]?.beforeHandle
-			if (i === index || !other) continue
-
-			for (let j = 0; j < entries.length; j++) {
-				const fn = deriveEntryFn(entries[j]!)
-				if (
-					Array.isArray(other)
-						? (other as Function[]).includes(fn)
-						: other === fn
-				)
-					return true
-			}
-		}
-
-	return false
-}
-
-/**
- * `~deriveEntries` of the `beforeHandle` lists of `parts` joined in order,
- * each occurrence keeping the role its own part gave it; undefined when
- * their own entries joined already do
- */
-export function joinDeriveEntries(
-	parts: readonly (Partial<AppHook> | undefined)[]
-): DeriveEntry[] | undefined {
-	if (!parts.some(sharesDerive)) return
-
-	const hooks: Function[] = []
-	let at: (DeriveEntry | undefined)[] | undefined
-
-	for (const part of parts) {
-		const value = part?.beforeHandle
-		if (!value) continue
-
-		const queues = deriveQueues(deriveEntriesOf(part))
-		for (const fn of toArray(value) as Function[]) {
-			const entry = queues?.get(fn)?.shift()
-			// a plain occurrence ahead of this function's derive has no role
-			if (entry !== undefined && !isPlainDeriveEntry(entry))
-				(at ??= [])[hooks.length] = entry
-
-			hooks.push(fn)
-		}
-	}
-
-	if (at) return occurrenceDeriveEntries(hooks, at)
 }
 
 export function mapBeforeHandle(

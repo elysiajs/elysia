@@ -9,10 +9,9 @@ import {
 	materializeSetHeaders
 } from '../utils'
 
-import { isBun } from '../../universal/constants'
 import { isProduction } from '../../universal/is-production'
 import type { ElysiaFile } from '../../universal/file'
-import { isElysiaFile } from '../../universal/file-brand'
+import { defaultHeaders, isBun, isElysiaFile } from '../../constants'
 import { Cookie } from '../../cookie/cookie'
 import {
 	ELYSIA_TO_FORM_DATA,
@@ -27,7 +26,6 @@ import {
 	PROBLEM_JSON
 } from '../../error'
 
-import { defaultHeaders } from '../default-headers'
 import type { Context } from '../../context'
 import type { MaybePromise } from '../../types'
 

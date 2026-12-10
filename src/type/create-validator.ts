@@ -2,6 +2,7 @@ import type { TSchema } from 'typebox/type'
 
 import { hasValidator, inAotBuild } from '../compile/aot'
 import type { ValidatorOptions } from '../validator'
+import { deferCoercions } from './coerce'
 import { clearTypeboxCaches as clearSharedTypeboxCaches } from './shared'
 import { TypeBoxValidator, TypeBoxValidatorCache } from './validator'
 
@@ -18,9 +19,16 @@ export function createTypeBoxValidator(
 	const aot = options?.aot
 	const slot = options?.slot
 
+	let responseSuffix = ''
+	if (slot?.startsWith('response')) {
+		const meta = TypeBoxValidatorCache.meta(schema)
+		if (meta.special || meta.hasRef || options?.coerces)
+			responseSuffix = '\0r'
+	}
+
 	const normalizeKey =
 		(options?.normalize === 'typebox' ? 'typebox' : '') +
-		(slot?.startsWith('response') ? '\0r' : '') +
+		responseSuffix +
 		(options?.eager ? '\0e' : '')
 
 	const appHasFrozen =
@@ -81,4 +89,5 @@ export function clearTypeboxCaches() {
 	tbCache?.clear()
 	tbCaches = new WeakMap()
 	clearSharedTypeboxCaches()
+	deferCoercions()
 }

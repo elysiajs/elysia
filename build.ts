@@ -1,4 +1,5 @@
 import { build } from 'tsdown'
+import packageJson from './package.json'
 
 const LAZY_SHIM = /^\.\/typebox-(?:value-ops|system-lite)$/
 const ESM_ONLY_SHIM = /^\.\/typebox-system-lite$/
@@ -25,6 +26,16 @@ await build({
 	// JSDoc ships in .d.ts; runtime JS doesn't need it
 	outputOptions: { polyfillRequire: false, comments: { jsdoc: false } },
 	plugins: [
+		{
+			name: 'inline-package-version',
+			transform: (code: string, id: string) =>
+				id.replace(/\\/g, '/').endsWith('/src/compile/aot.ts')
+					? code.replace(
+							"import packageJson from '../../package.json'",
+							`const packageJson = { version: ${JSON.stringify(packageJson.version)} }`
+						)
+					: null
+		},
 		{
 			name: 'lazy-shim-extension',
 			renderChunk: (code: string, chunk: { fileName: string }) => {

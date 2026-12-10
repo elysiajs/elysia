@@ -824,6 +824,9 @@ export class TypeBoxValidator<
 		const dangerous =
 			norm !== false && schemaHasDangerousProperties(this.schema)
 
+		const cloneClean = (v: unknown) => typeboxClean(structuredClone(v))
+		let resolveMirror: (() => (value: unknown) => unknown) | undefined
+
 		if (isFrozen && frozen!.cm) {
 			const both = reconstruct().instantiateFrozenBoth(
 				frozen!,
@@ -897,12 +900,37 @@ export class TypeBoxValidator<
 					if (aot && slot && capturing && captureImpl)
 						captureImpl.captureMirror(schema, aot, slot, sanitize)
 
-					this.Clean = !createMirror
-						? typeboxClean
-						: (createMirror(schema, {
+					if (!createMirror) this.Clean = typeboxClean
+					else {
+						const build = () =>
+							createMirror(schema, {
 								Compile,
 								sanitize
-							}) as (value: unknown) => unknown)
+							}) as (value: unknown) => unknown
+
+						if (sanitize || capturing) this.Clean = build()
+						else {
+							let fn: ((value: unknown) => unknown) | undefined
+							resolveMirror = () => {
+								if (!fn)
+									try {
+										fn = build()
+										this.Clean = fn
+										if (this.#stripClean)
+											this.#stripClean = fn
+									} catch (error) {
+										warnMirrorFailure(schema, error)
+										this.Clean = fn = typeboxClean
+										if (this.#stripClean)
+											this.#stripClean = cloneClean
+									}
+
+								return fn
+							}
+
+							this.Clean = (v) => resolveMirror!()(v)
+						}
+					}
 				}
 			} catch (error) {
 				// TypeBox Clean can't sanitize, like `exactMirrorRequired` above
@@ -922,9 +950,13 @@ export class TypeBoxValidator<
 
 		// TypeBox Clean works in place: a rejected value must stay as it is
 		if (!this.#isForm && hasClosedObject(this.schema))
-			this.#stripClean =
-				this.Clean === typeboxClean
-					? (value) => typeboxClean(structuredClone(value))
+			this.#stripClean = resolveMirror
+				? (v) => {
+						const fn = resolveMirror!()
+						return fn === typeboxClean ? cloneClean(v) : fn(v)
+					}
+				: this.Clean === typeboxClean
+					? cloneClean
 					: this.Clean
 
 		if (
@@ -940,7 +972,9 @@ export class TypeBoxValidator<
 				this.schema as TSchema,
 				options,
 				frozen,
-				isResp ? 'encode' : 'decode'
+				isResp ? 'encode' : 'decode',
+				isFrozen,
+				capturing
 			)
 			if (isResp) this.#encodeMirror = mirror
 			else this.#decodeMirror = mirror
@@ -1017,12 +1051,21 @@ export class TypeBoxValidator<
 		schema: TSchema,
 		options: ValidatorOptions | undefined,
 		frozen: FrozenValidator | undefined,
-		dir: 'decode' | 'encode'
+		dir: 'decode' | 'encode',
+		isFrozen: boolean,
+		capturing: boolean
 	): ((value: unknown) => unknown) | undefined {
 		const aot = options?.aot
 		const slot = options?.slot
 		const isDecode = dir === 'decode'
 		const frozenMirror = isDecode ? frozen?.dm : frozen?.em
+
+		const codecFallback = (v: unknown) => {
+			const out = isDecode
+				? DecodeUnsafe(nullObject(), schema, v)
+				: Encode(schema, v as any)
+			return this.Clean ? this.Clean(out) : out
+		}
 
 		if (aot && slot && frozenMirror) {
 			let run: ((value: unknown) => unknown) | undefined
@@ -1037,12 +1080,7 @@ export class TypeBoxValidator<
 							dir
 						)
 					} catch {
-						run = (v) => {
-							const out = isDecode
-								? DecodeUnsafe(nullObject(), schema, v)
-								: Encode(schema, v as any)
-							return this.Clean ? this.Clean(out) : out
-						}
+						run = codecFallback
 					}
 
 				return run(value)
@@ -1053,7 +1091,7 @@ export class TypeBoxValidator<
 		if (
 			aot &&
 			slot &&
-			inAotBuild() &&
+			capturing &&
 			captureImpl &&
 			isDecode !== slot.startsWith('response')
 		)
@@ -1068,12 +1106,31 @@ export class TypeBoxValidator<
 		const createMirror = getExactMirror()
 		if (!createMirror) return
 
-		try {
-			return createMirror(schema, {
+		const sanitize = options?.sanitize
+		const build = () =>
+			createMirror(schema, {
 				Compile,
-				sanitize: options?.sanitize,
+				sanitize,
 				[dir]: true
 			}) as (value: unknown) => unknown
+
+		if (!isFrozen && !capturing && !sanitize)
+			return (value: unknown) => {
+				let fn: (value: unknown) => unknown
+				try {
+					fn = build()
+				} catch {
+					fn = codecFallback
+				}
+
+				if (isDecode) this.#decodeMirror = fn
+				else this.#encodeMirror = fn
+
+				return fn(value)
+			}
+
+		try {
+			return build()
 		} catch {}
 	}
 

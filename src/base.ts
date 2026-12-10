@@ -25,7 +25,6 @@ import {
 	type CompilerSession,
 	type ProgramId
 } from './compile/aot'
-import { isSingleSchema } from './compile/utils'
 import { isProduction } from './universal/is-production'
 import type {
 	WSLocalHook,
@@ -37,8 +36,7 @@ import type {
 } from './ws/types'
 
 import { ListenCallback, Serve, Server } from './universal'
-import { isBun } from './universal/constants'
-import { dangerousKeys } from './constants'
+import { dangerousKeys, isBun } from './constants'
 
 import {
 	buildRouteTable,
@@ -46,8 +44,6 @@ import {
 	RouteFlag,
 	type RouteTable
 } from './route-table'
-import { traceCapabilityRequired, wsCapabilityRequired } from './generation'
-import type { Generation } from './generation'
 import { BunAdapter } from './adapter/bun'
 import {
 	clonePlainDecorators,
@@ -67,6 +63,7 @@ import {
 	isObject,
 	isPlainObject,
 	isRecordNumber,
+	isSingleSchema,
 	isThenable,
 	joinPath,
 	list,
@@ -78,7 +75,10 @@ import {
 	mergeResponse,
 	nullObject,
 	schemaProperties,
+	traceCapabilityRequired,
+	wsCapabilityRequired,
 	type ChainNode,
+	type Generation,
 	invalidateMacroEpoch,
 	serializeMacroSeed,
 	throwLifecycleErrors
@@ -441,7 +441,9 @@ const toModel = (key: string, value: AnySchema) => {
 	if (!snap) return value
 
 	value = snap(value, key)
-	;(value as any).$id ??= key
+	if (snapshotSchema || getReconstruct()?.snapshotSchema) {
+		;(value as any).$id ??= key
+	}
 
 	return value
 }

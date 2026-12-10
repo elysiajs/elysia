@@ -4,8 +4,7 @@ import {
 	isBridgeLive,
 	isMaybeEmptySchema
 } from '../type/bridge'
-import { EmptyObject, isSocketQuiet, nullObject } from '../utils'
-import { frozenRootOf } from '../generation'
+import { EmptyObject, frozenRootOf, isSocketQuiet, nullObject } from '../utils'
 import { sucrose } from '../sucrose'
 import { parseQueryFromURL } from '../parse-query'
 import { compileCookieConfig } from '../cookie/config'
@@ -75,7 +74,7 @@ import {
 	returnedErrorClasses
 } from '../handler/utils'
 
-import { isBun } from '../universal/constants'
+import { isBun } from '../constants'
 import { mapResponse } from '../adapter/web-standard/handler'
 import { handleSet, hput, materializeSetHeaders } from '../adapter/utils'
 

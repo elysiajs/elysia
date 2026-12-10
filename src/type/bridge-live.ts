@@ -24,6 +24,12 @@ Settings.Set({ unionPrioritySort: false })
 
 export function useTypebox(_mod?: Parameters<typeof bridgeUseTypebox>[0]) {}
 
+export function registerTypeboxLoader(
+	_fn?: () => void,
+	_isUsed?: () => boolean,
+	_loadSnapshot?: () => unknown
+) {}
+
 // AOT imports TypeBox eagerly.
 export function warmTypebox() {}
 

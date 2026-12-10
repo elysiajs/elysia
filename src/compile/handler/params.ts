@@ -8,6 +8,7 @@ export function resolveHandlerParams(names: string[], c: HandlerParamContext) {
 
 	const out: unknown[] = new Array(length)
 	const params = handlerParams
+	let responseEntries: [number, unknown][] | undefined
 
 	for (let i = 0; i < length; i++) {
 		const name = names[i]!
@@ -15,7 +16,9 @@ export function resolveHandlerParams(names: string[], c: HandlerParamContext) {
 		// skipping validation: no resolver has its name
 		const entry =
 			isResponseParam(name) &&
-			[...((c.vali as any)?.response ?? [])][+name.slice(2)]
+			(responseEntries ??= [
+				...((c.vali as any)?.response ?? [])
+			])[+name.slice(2)]
 		const resolve = params[name]
 		if (!entry && !resolve)
 			throw new Error(

@@ -1,13 +1,13 @@
 import { mapCompactResponse, mapResponse } from './handler'
 import { parse } from './parse'
 
-import { createAdapter } from '..'
+import type { ElysiaAdapter } from '..'
 
-export const WebStandardAdapter = createAdapter({
+export const WebStandardAdapter = {
 	parse,
 	response: {
 		map: mapResponse,
 		supportsDefaultHeaderSink: true,
 		compact: mapCompactResponse
 	}
-})
+} as const satisfies ElysiaAdapter

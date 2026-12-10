@@ -1,8 +1,11 @@
-import { dangerousKeys, routeEvents } from './constants'
-import { isElysiaFile } from './universal/file-brand'
-import { isBun } from './universal/constants'
+import { dangerousKeys, isBun, isElysiaFile, routeEvents } from './constants'
 
+import type { AnyElysia } from './base'
+import type { ProgramId } from './compile/aot'
 import type { Context } from './context'
+import type { RouteTable } from './route-table'
+import type { TraceCapability } from './trace'
+import type { WSCapability, WSOptions } from './ws/types'
 import type {
 	AppHook,
 	EventFn,
@@ -13,7 +16,8 @@ import type {
 	GuardSchemaType,
 	ElysiaFormData,
 	AnySchema,
-	MacroTypeLambda
+	MacroTypeLambda,
+	MaybeArray
 } from './types'
 
 // `beforeHandle` marks an occurrence of a derived function that runs as a
@@ -77,6 +81,67 @@ export function occurrenceDeriveEntries(
 /** Each function's derive entries, in occurrence order */
 export const deriveQueues = (entries: readonly DeriveEntry[] | undefined) =>
 	entries && Map.groupBy(entries, deriveEntryFn)
+
+const deriveEntriesOf = (part: Partial<AppHook> | undefined) =>
+	(part as { '~deriveEntries'?: DeriveEntry[] } | undefined)?.[
+		'~deriveEntries'
+	]
+
+function sharesDerive(
+	part: Partial<AppHook> | undefined,
+	index: number,
+	parts: readonly (Partial<AppHook> | undefined)[]
+) {
+	const entries = deriveEntriesOf(part)
+	if (entries)
+		for (let i = 0; i < parts.length; i++) {
+			const other = parts[i]?.beforeHandle
+			if (i === index || !other) continue
+
+			for (let j = 0; j < entries.length; j++) {
+				const fn = deriveEntryFn(entries[j]!)
+				if (
+					isArray(other)
+						? (other as Function[]).includes(fn)
+						: other === fn
+				)
+					return true
+			}
+		}
+
+	return false
+}
+
+/**
+ * `~deriveEntries` of the `beforeHandle` lists of `parts` joined in order,
+ * each occurrence keeping the role its own part gave it; undefined when
+ * their own entries joined already do
+ */
+export function joinDeriveEntries(
+	parts: readonly (Partial<AppHook> | undefined)[]
+): DeriveEntry[] | undefined {
+	if (!parts.some(sharesDerive)) return
+
+	const hooks: Function[] = []
+	let at: (DeriveEntry | undefined)[] | undefined
+
+	for (const part of parts) {
+		const value = part?.beforeHandle
+		if (!value) continue
+
+		const queues = deriveQueues(deriveEntriesOf(part))
+		for (const fn of list(value) as Function[]) {
+			const entry = queues?.get(fn)?.shift()
+			// a plain occurrence ahead of this function's derive has no role
+			if (entry !== undefined && !isPlainDeriveEntry(entry))
+				(at ??= [])[hooks.length] = entry
+
+			hooks.push(fn)
+		}
+	}
+
+	if (at) return occurrenceDeriveEntries(hooks, at)
+}
 
 export function isEmpty<T extends Object>(obj: T) {
 	for (const _ in obj) return false
@@ -1696,5 +1761,89 @@ export const isHTMLBundle = (value: unknown): value is BunHTMLBundlelike =>
 		value !== null &&
 		typeof (value as { index?: unknown }).index === 'string' &&
 		isArray((value as { files?: unknown }).files))
+
+interface FrozenRootView {
+	readonly '~config': AnyElysia['~config']
+	readonly '~ext': AnyElysia['~ext']
+	readonly '~hookChain': ChainNode | undefined
+	readonly '~scopeChildren': AnyElysia[] | undefined
+	readonly '~applyMacro': AnyElysia['~applyMacro']
+	readonly '~programId': ProgramId
+}
+
+export interface Generation extends FrozenRootView {
+	readonly routeTable: RouteTable
+	readonly '~wsConfig'?: WSOptions
+}
+
+interface GenerationHolder {
+	'~generation'?: Generation
+}
+
+export const frozenRootOf = (root: AnyElysia) =>
+	(root as unknown as GenerationHolder)['~generation'] ?? root
+
+export const resolvedTraceOf = (root: AnyElysia): TraceCapability | undefined =>
+	frozenRootOf(root)['~ext']?.capability?.trace?.provider
+
+export const traceCapabilityRequired =
+	"[Elysia] .trace() requires the trace capability: import { trace } from 'elysia/trace' and .use(trace())"
+
+export const resolvedWsOf = (
+	root: AnyElysia
+): { provider: WSCapability; config: WSOptions | undefined } | undefined => {
+	const frozen = frozenRootOf(root)
+	const provider = frozen['~ext']?.capability?.ws?.provider
+	if (!provider) return undefined
+
+	return { provider, config: frozen['~wsConfig'] }
+}
+
+export const wsCapabilityRequired =
+	"[Elysia] .ws() requires the WebSocket capability: import { websocket } from 'elysia/websocket' and .use(websocket())"
+
+/** a schema value (TypeBox, Elysia ACL or Standard Schema), not a status map */
+export const isSingleSchema = (schema: object) =>
+	'~kind' in schema || '~elyAcl' in schema || '~standard' in schema
+
+export function isAsyncFunction(fn: Function) {
+	const name = fn.constructor.name
+	return name === 'AsyncFunction' || name === 'AsyncGeneratorFunction'
+}
+
+// Only simple headers are proof: defaults, comments and opaque functions
+// remain conservative. A block without a return token cannot return a Promise.
+const matchArrow = /^(?:[\w$]+|\([\w$\s,.[\]{}:]*\))\s*=>([\s\S]*)$/
+const matchFunction =
+	/^(?:function(?:\s+[\w$]+)?|[\w$]+)\s*\([\w$\s,.[\]{}:]*\)\s*(\{[\s\S]*\})$/
+const matchLiteral = /^(?:true|false|null|-?\d+(?:\.\d+)?|'[^'\\]*'|"[^"\\]*")$/
+
+let mayReturnPromiseCache = new WeakMap<Function, boolean>()
+
+export const resetMayReturnPromiseCache = () => {
+	mayReturnPromiseCache = new WeakMap()
+}
+
+export function mayReturnPromise(fn: Function): boolean {
+	let result = mayReturnPromiseCache.get(fn)
+	if (result !== undefined) return result
+
+	const literal = Function.prototype.toString.call(fn).trim()
+	const arrow = matchArrow.exec(literal)
+	const body = (arrow?.[1] ?? matchFunction.exec(literal)?.[1])?.trimStart()
+	const neverPromise =
+		(body?.startsWith('{') &&
+			body.endsWith('}') &&
+			!/\breturn\b/.test(body)) ||
+		(arrow && matchLiteral.test(body!))
+
+	result = literal.includes('[native code]') || !neverPromise
+	mayReturnPromiseCache.set(fn, result)
+
+	return result
+}
+
+export const isAsyncLifecycle = (handlers: MaybeArray<Function> | undefined) =>
+	!!handlers && list(handlers).some(isAsyncFunction)
 
 export { prefix }
