@@ -828,6 +828,11 @@ export const composeHandler = ({
 		isAsyncHandler ||
 		!!hooks.parse?.length ||
 		!!hooks.afterHandle?.some(isAsync) ||
+		// afterHandle sites emit `await` when a response validator is set,
+		// even for a sync hook, so the composed handler must be async then
+		// too. A static (non-function) handler leaves isAsyncHandler false,
+		// which would otherwise generate `await` in a non-async function.
+		(!!validator.response && !!hooks.afterHandle?.length) ||
 		!!hooks.beforeHandle?.some(isAsyncBeforeHandle) ||
 		!!hooks.transform?.some(isAsync) ||
 		!!hooks.mapResponse?.some(isAsync) ||

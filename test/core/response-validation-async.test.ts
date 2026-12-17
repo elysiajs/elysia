@@ -35,4 +35,36 @@ describe('Response validation with a promise returned from a variable', () => {
 		expect(res.status).toBe(200)
 		expect(await res.json()).toEqual({ owner: 'me' })
 	})
+
+	// A static (non-function) handler leaves isAsyncHandler false, while
+	// the afterHandle sites emit `await` whenever a response validator is
+	// set. The composed handler must be async in that case too, otherwise
+	// route compilation throws a SyntaxError.
+	it('compiles a static promise handler with a returning sync afterHandle', async () => {
+		const app = new Elysia()
+			.onAfterHandle(() => 'ok')
+			.get('/', Promise.resolve('hi') as any, {
+				response: t.String()
+			})
+
+		const res = await app.handle(req('/'))
+
+		expect(res.status).toBe(200)
+		expect(await res.text()).toBe('ok')
+	})
+
+	it('responds instead of failing to compile with a non-returning sync afterHandle', async () => {
+		const app = new Elysia()
+			.onAfterHandle(() => {})
+			.get('/', Promise.resolve('hi') as any, {
+				response: t.String()
+			})
+
+		// The static promise itself is not awaited, so response
+		// validation rejects it. The regression being covered is that
+		// the route compiles and responds at all.
+		const res = await app.handle(req('/'))
+
+		expect(res.status).toBe(422)
+	})
 })
