@@ -795,7 +795,17 @@ export const composeHandler = ({
 			'}'
 	}
 
-	const isAsyncHandler = typeof handler === 'function' && isAsync(handler)
+	// A non-async handler can still return a promise it stored in a variable
+	// (`const result = load(); return result`), which source matching in
+	// isAsync cannot see. When the result is about to be validated or passed
+	// to afterHandle/mapResponse hooks, await it either way; awaiting a
+	// plain value is harmless.
+	const isAsyncHandler =
+		typeof handler === 'function' &&
+		(isAsync(handler) ||
+			!!validator.response ||
+			!!hooks.afterHandle?.length ||
+			!!hooks.mapResponse?.length)
 
 	const saveResponse =
 		hasTrace || hooks.afterResponse?.length
@@ -808,7 +818,9 @@ export const composeHandler = ({
 		responseKeys.length === 0 ||
 		(responseKeys.length === 1 && responseKeys[0] === '200')
 	const isAsyncBeforeHandle = (hook: HookContainer) =>
-		isAsync(hook) || hook.fn.toString().includes('[native code]')
+		isAsync(hook) ||
+		!!validator.response ||
+		hook.fn.toString().includes('[native code]')
 
 	const maybeAsync =
 		hasCookie ||
@@ -1683,11 +1695,11 @@ export const composeHandler = ({
 								fnLiteral += `c.response=c.responseValue=be\n`
 
 								if (!returning) {
-									fnLiteral += isAsync(hook.fn)
+									fnLiteral += (isAsync(hook.fn) || !!validator.response)
 										? `await e.afterHandle[${i}](c, be)\n`
 										: `e.afterHandle[${i}](c, be)\n`
 								} else {
-									fnLiteral += isAsync(hook.fn)
+									fnLiteral += (isAsync(hook.fn) || !!validator.response)
 										? `af=await e.afterHandle[${i}](c)\n`
 										: `af=e.afterHandle[${i}](c)\n`
 
@@ -1799,13 +1811,13 @@ export const composeHandler = ({
 				const endUnit = reporter.resolveChild(hook.fn.name)
 
 				if (!returning) {
-					fnLiteral += isAsync(hook.fn)
+					fnLiteral += (isAsync(hook.fn) || !!validator.response)
 						? `await e.afterHandle[${i}](c)\n`
 						: `e.afterHandle[${i}](c)\n`
 
 					endUnit()
 				} else {
-					fnLiteral += isAsync(hook.fn)
+					fnLiteral += (isAsync(hook.fn) || !!validator.response)
 						? `af=await e.afterHandle[${i}](c)\n`
 						: `af=e.afterHandle[${i}](c)\n`
 
