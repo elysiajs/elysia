@@ -564,8 +564,6 @@ export const ElysiaType = {
 			throw new Error('This type does not support objects or arrays')
 
 		return {
-			// default is need for generating error message
-			default: values[0],
 			...options,
 			[Kind]: 'UnionEnum',
 			...type,
