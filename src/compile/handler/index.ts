@@ -390,6 +390,8 @@ export function composeRouteHook(
 	// silently lose the inherited `beforeHandle` moved into it
 	allowCompactPrefix = false
 ): AnyLocalHook | undefined {
+	if (!localHook && !appHook && !inheritedChain) return undefined
+
 	const resolve = chainResolver(root)
 	localHook = resolveLocalHook(
 		localMacroRoot(macroScope ?? instance, root),
@@ -710,18 +712,20 @@ export function compileHandler(
 		? undefined
 		: getHandler(frozenRoot['~programId'], method, path)
 	// not captured: use none of the build's artifacts
-	if (!reconstructed)
-		liveOnly ||= hasProgram(frozenRoot['~programId'])
+	if (!reconstructed) liveOnly ||= hasProgram(frozenRoot['~programId'])
 
-	const hook = composeRouteHook(
-		instance,
-		localHook,
-		appHook as any,
-		inheritedChain as any,
-		root,
-		macroScope,
-		!reconstructed
-	)
+	const hook =
+		localHook || appHook || inheritedChain
+			? composeRouteHook(
+					instance,
+					localHook,
+					appHook as any,
+					inheritedChain as any,
+					root,
+					macroScope,
+					!reconstructed
+				)
+			: undefined
 
 	if (hook) {
 		promoteDerive(hook)
@@ -805,7 +809,9 @@ export function compileHandler(
 			warnAotDrift
 		)
 
-	const shape = inAotBuild() ? getRouteShape()?.(hook, handler, root) : undefined
+	const shape = inAotBuild()
+		? getRouteShape()?.(hook, handler, root)
+		: undefined
 
 	// fetch-level: registered at any point, but the route hook holds only
 	// those added before it, and none once merged with a local hook

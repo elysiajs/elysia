@@ -21,5 +21,6 @@ const app = new Elysia()
 			)
 		},
 		({ cookie: { a } }) => (a.value = 'yes')
-	)
+)
+	.get('/b', ({ status }) => status(401))
 	.listen(3000)

@@ -33,7 +33,6 @@ import type {
 let contextCache = new WeakMap<AnyElysia, new (request: Request) => any>()
 
 let sharedEmptyDecorator: any = null
-let sharedEmptyContext: any = null
 
 const defer = {
 	configurable: true,
@@ -69,23 +68,19 @@ function buildDecorator(members: object) {
 	return AppDecorator
 }
 
-const buildEmptyDecorator = () => buildDecorator({ status, problem, redirect })
+const emptyMembers = { status, problem, redirect }
+
+function contextMembers(app: AnyElysia) {
+	const ext = app['~ext']
+	if (!ext?.decorator && !ext?.store) return emptyMembers
+	return { ...ext.decorator, store: ext.store, status, problem, redirect }
+}
 
 export function createBaseContext(app: AnyElysia) {
-	const ext = app['~ext']
-	const decorator = ext?.decorator
-	const store = ext?.store
-
-	if (!decorator && !store)
-		return (sharedEmptyDecorator ??= buildEmptyDecorator())
-
-	return buildDecorator({
-		...decorator,
-		store,
-		status,
-		problem,
-		redirect
-	})
+	const members = contextMembers(app)
+	return members === emptyMembers
+		? (sharedEmptyDecorator ??= buildDecorator(emptyMembers))
+		: buildDecorator(members)
 }
 
 export function clearContextCache(app?: AnyElysia) {
@@ -96,10 +91,9 @@ export function clearContextCache(app?: AnyElysia) {
 
 	contextCache = new WeakMap()
 	sharedEmptyDecorator = null
-	sharedEmptyContext = null
 }
 
-function buildEmptyContext(members: object, headers: object | null = null) {
+function buildEmptyContext(members: object, headers: object | null) {
 	const immutableHeaders = headers !== null && Object.isFrozen(headers)
 
 	class Context extends Decorator {
@@ -140,12 +134,33 @@ function buildEmptyContext(members: object, headers: object | null = null) {
 	return Context
 }
 
-const emptyMembers = { status, problem, redirect }
-function contextMembers(app: AnyElysia) {
-	const ext = app['~ext']
-	if (!ext?.decorator && !ext?.store) return emptyMembers
-	return { ...ext.decorator, store: ext.store, status, problem, redirect }
+class DefaultContext extends Decorator {
+	declare params?: Record<string, string>
+	declare headers?: Record<string, string>
+	declare qi: number
+	declare set: {
+		headers: Record<string, string>
+		status?: number | string
+		cookie?: Record<string, unknown>
+	}
+	declare rid?: string
+	declare route?: string
+	declare trace?: any[]
+	declare '~sig'?: AbortSignal
+	declare '~validated'?: number | string
+	declare request: Request
+
+	constructor(request: Request) {
+		super()
+		this.request = request
+		this.set = {
+			headers: new EmptyObject(),
+			status: undefined,
+			cookie: undefined
+		}
+	}
 }
+Object.assign(DefaultContext.prototype, decoratorMembers(emptyMembers))
 
 export function createContext(
 	app: AnyElysia
@@ -165,10 +180,12 @@ export function createContext(
 		Object.freeze(headers)
 	}
 
-	const context =
-		headers === null && !ext?.decorator && !ext?.store
-			? (sharedEmptyContext ??= buildEmptyContext(emptyMembers))
-			: buildEmptyContext(contextMembers(app), headers)
+	const members = contextMembers(app)
+	const context = (
+		headers === null && members === emptyMembers
+			? DefaultContext
+			: buildEmptyContext(members, headers)
+	) as unknown as new (request: Request) => Context
 
 	contextCache.set(app, context)
 	return context

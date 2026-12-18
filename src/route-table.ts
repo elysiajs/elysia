@@ -24,6 +24,8 @@ export interface RouteTable {
 	readonly flags: number[]
 	/** any static route path is '' or ends with '/' (loose-alias candidate) */
 	readonly hasLoose: boolean
+	/** any route carries localHook, appHook, or inheritedChain */
+	readonly hasHooks: boolean
 	readonly macroScope?: Map<number, AnyElysia> // route[7]
 }
 
@@ -40,6 +42,7 @@ export function buildRouteTable(
 	const inheritedChain = new Array<ChainNode | undefined>(length)
 	const flags = new Array<number>(length)
 	let hasLoose = false
+	let hasHooks = false
 	let macroScope: Map<number, AnyElysia> | undefined
 
 	for (let i = 0; i < length; i++) {
@@ -63,6 +66,8 @@ export function buildRouteTable(
 		if (!isDynamic && (p.length === 0 || p.charCodeAt(p.length - 1) === 47))
 			hasLoose = true
 
+		if (route[4] || route[5] || route[6]) hasHooks = true
+
 		if (route[7])
 			(macroScope ??= new Map<number, AnyElysia>()).set(
 				i,
@@ -81,6 +86,7 @@ export function buildRouteTable(
 		inheritedChain,
 		flags,
 		hasLoose,
+		hasHooks,
 		macroScope
 	}
 }

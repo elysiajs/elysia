@@ -336,6 +336,8 @@ export type ChainNode =
 			// self or an ancestor repeats a key of the chain: the earlier
 			// occurrence is shadowed, see `flattenChain`
 			dup?: true
+			// instance config `detail` / `tags`: `.as()` leaves it local
+			pinned?: true
 	  }
 	| {
 			combine: ChainNode | undefined

@@ -68,9 +68,7 @@ export function replayHandler(
 	}
 
 	const aliases = reconstructed.a!
-	const vali = aliases.some(
-		(name) => name === 'va' || isResponseParam(name)
-	)
+	const vali = aliases.some((name) => name === 'va' || isResponseParam(name))
 		? buildValidator()
 		: undefined
 	const params = resolveHandlerParams(aliases, {
@@ -154,29 +152,82 @@ function childAt(at: string, k: string, value: unknown, deferred: boolean) {
 	return k === '$defs' || compositionKeys.includes(k) ? at + '*' : ''
 }
 
+interface RootShapeCache {
+	config: unknown
+	headersState: boolean | undefined
+	tailBase: string
+	hooklessSync?: number
+	hooklessAsync?: number
+}
+
+const rootShapeCache = new WeakMap<object, RootShapeCache>()
+
 // checksum of route compilation
 export function routeShape(
 	hook: AnyLocalHook | undefined,
 	handler: unknown,
 	root: AnyElysia
 ): number | undefined {
+	// polluted Object / Array prototype
+	for (const _ in []) return
+
 	const frozenRoot = frozenRootOf(root)
 	const config = frozenRoot['~config']
-	const models = frozenRoot['~ext']?.models as Record<string, unknown>
+	const headersState = isNotEmpty(frozenRoot['~ext']?.headers)
+
+	let rc = rootShapeCache.get(frozenRoot)
+	if (!rc || rc.config !== config || rc.headersState !== headersState) {
+		const tailBase = JSON.stringify([
+			config?.cookie?.sign,
+			config?.cookie?.verify,
+			config?.normalize,
+			!!config?.allowUnsafeValidationDetails,
+			config?.abortSignal !== false,
+			headersState,
+			// not `compact`: captured code works either way
+			!!(config?.adapter ?? defaultAdapter).response
+				.supportsDefaultHeaderSink
+		]).slice(0, -1)
+
+		rc = { config, headersState, tailBase }
+		rootShapeCache.set(frozenRoot, rc)
+	}
+
+	if (
+		hook === undefined &&
+		!root['~hookChain'] &&
+		typeof handler === 'function' &&
+		config?.sanitize === undefined
+	) {
+		const orig = originalFunction(handler)
+		if (!declaredInference(orig)) {
+			const asyncFn = isAsyncFunction(orig)
+			let cached = asyncFn ? rc.hooklessAsync : rc.hooklessSync
+			if (cached === undefined) {
+				cached = fnv1a(
+					(asyncFn ? 'fa' : 'fs') +
+						'|||||||||undefined|U|U|U|U|U|U|' +
+						rc.tailBase +
+						',false]U'
+				)
+				if (asyncFn) rc.hooklessAsync = cached
+				else rc.hooklessSync = cached
+			}
+			return cached
+		}
+	}
 
 	// reference models
-	const refs = new Map<string, string>()
+	let refs: Map<string, string> | undefined
 	const addRef = (name: string, at = '') => {
 		if (!isCookieAt(at)) at = ''
+		refs ??= new Map<string, string>()
 		if (at === 'cookie' || !refs.get(name)) refs.set(name, at)
 	}
 
-	const ids = new Map<Function, number>()
-	const visiting = new Set<object>()
+	let ids: Map<Function, number> | undefined
+	let visiting: Set<object> | undefined
 	let unsupported = false
-
-	// polluted Object / Array prototype
-	for (const _ in []) return
 
 	// fnv1a of the canonical sequence, hashed as it is produced, never built
 	let hash: number | undefined
@@ -206,8 +257,9 @@ export function routeShape(
 			case 'function': {
 				// compile replaces refine checks in place
 				v = originalFunction(v)
-				if (ids.has(v)) return feed('#' + ids.get(v))
+				if (ids?.has(v)) return feed('#' + ids.get(v))
 
+				ids ??= new Map<Function, number>()
 				ids.set(v, ids.size)
 				feed(isAsyncFunction(v) ? 'fa' : 'fs')
 
@@ -226,7 +278,7 @@ export function routeShape(
 		if (v === null) return feed('N')
 		if ('~standard' in v) return feed('S')
 
-		if (visiting.has(v)) {
+		if (visiting?.has(v)) {
 			unsupported = true
 			return
 		}
@@ -256,8 +308,7 @@ export function routeShape(
 		// the tag follows the bracket
 		feed(list ? '[' : '{')
 		if (kind) shape(kind.value)
-
-		visiting.add(v)
+		;(visiting ??= new Set<object>()).add(v)
 
 		const map = at === 'response' && isResponseMap(v)
 		const deferred = v['~kind'] === 'Deferred'
@@ -353,30 +404,23 @@ export function routeShape(
 
 	// reference models, a cookie counts every schema a name may resolve to.
 	// `refs` grows while walked: a model may name another
-	let targets: ReturnType<typeof refTargets> | undefined
-	for (const [ref, at] of refs)
-		for (const target of at
-			? (targets ??= refTargets([], models))(ref)
-			: [models?.[ref]]) {
-			feed('|')
-			quote(ref)
-			shape(target, at)
-		}
+	if (refs) {
+		const models = frozenRoot['~ext']?.models as Record<string, unknown>
+		let targets: ReturnType<typeof refTargets> | undefined
+		for (const [ref, at] of refs)
+			for (const target of at
+				? (targets ??= refTargets([], models))(ref)
+				: [models?.[ref]]) {
+				feed('|')
+				quote(ref)
+				shape(target, at)
+			}
+	}
 
 	feed(
 		'|' +
-			JSON.stringify([
-				config?.cookie?.sign,
-				config?.cookie?.verify,
-				config?.normalize,
-				!!config?.allowUnsafeValidationDetails,
-				config?.abortSignal !== false,
-				isNotEmpty(frozenRoot['~ext']?.headers),
-				// not `compact`: captured code works either way
-				!!(config?.adapter ?? defaultAdapter).response
-					.supportsDefaultHeaderSink,
-				!!returnedErrorClasses(hook as any)
-			])
+			rc.tailBase +
+			(returnedErrorClasses(hook as any) ? ',true]' : ',false]')
 	)
 	shape(config?.sanitize)
 

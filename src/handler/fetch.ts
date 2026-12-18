@@ -289,13 +289,299 @@ function findRoute(
 	return dispatchResult(result, context, handleError, afterResponse)
 }
 
+type BaseMapResponse = (
+	response: unknown,
+	set: Context['set'],
+	request?: Request,
+	owned?: boolean
+) => unknown
+
+const empty = () => emptyResponse.clone() as Response
+
+function finalMap(
+	app: AnyElysia,
+	response: unknown,
+	set: Context['set'],
+	context: Context,
+	sign?: (set: Context['set']) => unknown
+) {
+	const baseMapResponse = (app['~config']?.adapter ?? defaultAdapter).response
+		.map as BaseMapResponse
+	const request = context.request
+	if (!sign) return baseMapResponse(response, set, request, true)
+
+	// a body can write while it is mapped, signed again in `handleSet`
+	;(set as { '~sign'?: Function })['~sign'] = sign
+
+	let pending: any
+	try {
+		pending = sign(set)
+	} catch {}
+
+	const map = () => baseMapResponse(response, set, request, true)
+	return pending ? pending.then(map, map) : map()
+}
+
+function mapWithHooks(
+	app: AnyElysia,
+	mapResponseHooks: ((context: Context) => unknown)[],
+	// a matched route's chain stops once its request aborted, as compiled
+	abort: boolean,
+	response: unknown,
+	set: Context['set'],
+	context: Context,
+	sign?: (set: Context['set']) => unknown
+) {
+	;(context as { responseValue?: unknown }).responseValue = response
+
+	const aborted = () => abort && (context as any)['~sig']?.aborted === true
+	const done = (value: unknown) =>
+		aborted() ? empty() : finalMap(app, value, set, context, sign)
+
+	const run = (i: number): unknown => {
+		for (; i < mapResponseHooks.length; i++) {
+			if (aborted()) return empty()
+
+			const result = mapResponseHooks[i](context)
+
+			if (isThenable(result)) {
+				if (abort) (context as any)['~sig'] ??= context.request.signal
+
+				// eslint-disable-next-line sonarjs/function-inside-loop -- promise continuation for the hook at index i
+				return Promise.resolve(result).then((resolved) =>
+					resolved === undefined ? run(i + 1) : done(resolved)
+				)
+			}
+
+			if (result !== undefined) return done(result)
+		}
+
+		return done(response)
+	}
+
+	return run(0)
+}
+
+function scheduleAfterResponse(
+	context: Context,
+	status?: number,
+	afterResponses?: AppHook['afterResponse'] | null,
+	traceAR?: (
+		context: Context,
+		afterResponses?: AppHook['afterResponse'] | null
+	) => (() => void) | undefined
+) {
+	if ((context as any)._arf) return
+
+	const queue = (context as any)['~afterResponse'] as
+		| ((context: Context) => unknown)[]
+		| undefined
+	if (
+		!afterResponses?.length &&
+		!traceAR &&
+		!queue?.length &&
+		!(context as any)['~dispose']
+	)
+		return
+	;(context as any)._arf = true
+	if (status !== undefined) context.set.status = status
+
+	queueMicrotask(async () => {
+		if (afterResponses?.length || queue?.length)
+			materializeSetHeaders(context.set)
+
+		const end = traceAR?.(context, afterResponses)
+
+		await drainDeferred(context, false, afterResponses)
+
+		// derive values are released after the user's own callbacks
+		await drainDisposables(context)
+
+		end?.()
+	})
+}
+
+const simpleNotFound = (context: Context) => {
+	scheduleAfterResponse(context, 404)
+	return notFound(context)
+}
+
+function createRouteFinalizer(
+	app: AnyElysia,
+	plainMap: (
+		response: unknown,
+		set: Context['set'],
+		context: Context,
+		sign?: (set: Context['set']) => unknown
+	) => unknown,
+	abortSignal: boolean,
+	allowUnsafe: boolean | undefined,
+	failRoute: (
+		context: Context,
+		error: Error,
+		sign?: (set: Context['set']) => unknown
+	) => MaybePromise<Response>,
+	fail: (
+		context: Context,
+		error: Error,
+		sign?: (set: Context['set']) => unknown
+	) => MaybePromise<Response>,
+	afterResponse: (
+		context: Context,
+		status?: number,
+		afterResponses?: AppHook['afterResponse'] | null
+	) => void,
+	routeAfterResponse: (context: Context, status?: number) => void
+): NonNullable<AnyElysia['~finalizeError']> {
+	let routeHandlers: WeakMap<object, ErrorHandler> | undefined
+
+	return (context, error, sign, wholeChain, route, result, step) => {
+		if (wholeChain) return fail(context, error, sign)
+		if (!route) return failRoute(context, error, sign)
+
+		let handle = routeHandlers?.get(route)
+		if (!handle) {
+			handle = createErrorHandler(
+				route.error?.length ? (route.error as any) : undefined,
+				(route.mapResponse?.length
+					? mapWithHooks.bind(
+							null,
+							app,
+							route.mapResponse as any,
+							abortSignal
+						)
+					: plainMap) as any,
+				allowUnsafe
+			)
+
+			;(routeHandlers ??= new WeakMap()).set(route, handle)
+		}
+
+		return finalizeError(
+			context,
+			handle,
+			route.runAfterResponse
+				? (context) =>
+						afterResponse(
+							context,
+							undefined,
+							route.runAfterResponse as AppHook['afterResponse']
+						)
+				: routeAfterResponse,
+			error,
+			sign,
+			result,
+			step
+		)
+	}
+}
+
 export function createFetchHandler(
 	app: AnyElysia
 ): (request: Request) => MaybePromise<Response> {
-	const Context = createListenedContext(app)
+	const cfg = app['~config']
 	const map = app['~map']! ?? nullObject()
 	const router = app['~router']!
-	const strictPath = !!app['~config']?.strictPath
+	const strictPath = !!cfg?.strictPath
+	const abortSignal = cfg?.abortSignal !== false
+	const allowUnsafe = cfg?.allowUnsafeValidationDetails
+	const plainMap = finalMap.bind(null, app)
+
+	if (
+		!app['~hookChain'] &&
+		!app['~hasWS'] &&
+		!frozenRootOf(app)['~config']?.cookie?.sign &&
+		!app['~ext']?.hocOrigin
+	) {
+		const Context = createContext(app)
+
+		let handleError: ErrorHandler | undefined
+		const routeError: ErrorHandler = (...args) =>
+			(handleError ??= createErrorHandler(
+				undefined,
+				plainMap as any,
+				allowUnsafe,
+				true
+			))(...args)
+
+		const failRoute = (
+			context: Context,
+			error: Error,
+			sign?: (set: Context['set']) => unknown
+		) =>
+			finalizeError(
+				context,
+				routeError,
+				scheduleAfterResponse,
+				error,
+				sign
+			)
+
+		app['~finalizeError'] = createRouteFinalizer(
+			app,
+			plainMap,
+			abortSignal,
+			allowUnsafe,
+			failRoute,
+			failRoute,
+			scheduleAfterResponse,
+			scheduleAfterResponse
+		)
+
+		return (
+			request: Request,
+			server?: Server | null
+		): MaybePromise<Response> => {
+			const context = new Context(request)
+
+			extractPath(request.url, context)
+			context.server = server ?? null
+
+			try {
+				return findRoute(
+					context,
+					request,
+					map,
+					router,
+					simpleNotFound,
+					routeError,
+					scheduleAfterResponse,
+					strictPath,
+					undefined,
+					app
+				)
+			} catch (error) {
+				return failRoute(context, error as Error)
+			}
+		}
+	}
+
+	return createFullFetchHandler(
+		app,
+		map,
+		router,
+		strictPath,
+		abortSignal,
+		allowUnsafe,
+		plainMap
+	)
+}
+
+function createFullFetchHandler(
+	app: AnyElysia,
+	map: NonNullable<AnyElysia['~map']>,
+	router: NonNullable<AnyElysia['~router']>,
+	strictPath: boolean,
+	abortSignal: boolean,
+	allowUnsafe: boolean | undefined,
+	plainMap: (
+		response: unknown,
+		set: Context['set'],
+		context: Context,
+		sign?: (set: Context['set']) => unknown
+	) => unknown
+): (request: Request) => MaybePromise<Response> {
+	const Context = createListenedContext(app)
 
 	const hook = flattenChain(app['~hookChain'])
 	// read once: a closure capturing `hook` keeps the whole root chain alive
@@ -309,8 +595,6 @@ export function createFetchHandler(
 		| ((context: any) => unknown)[]
 		| undefined
 	const hasError = !!errorHooks
-
-	const abortSignal = app['~config']?.abortSignal !== false
 
 	/**
 	 * Arm `context['~sig']` unless this request is provably the untouched
@@ -335,88 +619,10 @@ export function createFetchHandler(
 	const armedAbort = (context: Context) =>
 		abortSignal && (context as any)['~sig']?.aborted === true
 
-	const empty = () => emptyResponse.clone() as Response
-
-	const baseMapResponse = (app['~config']?.adapter ?? defaultAdapter).response
-		.map as (
-		response: unknown,
-		set: Context['set'],
-		request?: Request,
-		owned?: boolean
-	) => unknown
-
-	function finalMap(
-		response: unknown,
-		set: Context['set'],
-		request: Request | undefined,
-		sign: ((set: Context['set']) => unknown) | undefined
-	) {
-		if (!sign) return baseMapResponse(response, set, request, true)
-
-		// a body can write while it is mapped, signed again in `handleSet`
-		;(set as { '~sign'?: Function })['~sign'] = sign
-
-		let pending: any
-		try {
-			pending = sign(set)
-		} catch {}
-
-		const map = () => baseMapResponse(response, set, request, true)
-		return pending ? pending.then(map, map) : map()
-	}
-
-	const plainMap = (
-		response: unknown,
-		set: Context['set'],
-		context: Context,
-		sign?: (set: Context['set']) => unknown
-	) => finalMap(response, set, context.request, sign)
-
-	function mapWithHooks(
-		mapResponseHooks: ((context: Context) => unknown)[],
-		// a matched route's chain stops once its request aborted, as compiled
-		abort: boolean,
-		response: unknown,
-		set: Context['set'],
-		context: Context,
-		sign?: (set: Context['set']) => unknown
-	) {
-		;(context as { responseValue?: unknown }).responseValue = response
-
-		const request = context.request
-		const aborted = () => abort && armedAbort(context)
-		const done = (value: unknown) =>
-			aborted() ? empty() : finalMap(value, set, request, sign)
-
-		const run = (i: number): unknown => {
-			for (; i < mapResponseHooks.length; i++) {
-				if (aborted()) return empty()
-
-				const result = mapResponseHooks[i](context)
-
-				if (isThenable(result)) {
-					if (abort) (context as any)['~sig'] ??= request.signal
-
-					// eslint-disable-next-line sonarjs/function-inside-loop -- promise continuation for the hook at index i
-					return Promise.resolve(result).then((resolved) =>
-						resolved === undefined ? run(i + 1) : done(resolved)
-					)
-				}
-
-				if (result !== undefined) return done(result)
-			}
-
-			return done(response)
-		}
-
-		return run(0)
-	}
-
 	const mapResponse = mapResponseHooks?.length
-		? mapWithHooks.bind(null, mapResponseHooks, false)
+		? mapWithHooks.bind(null, app, mapResponseHooks, false)
 		: plainMap
 
-	const allowUnsafe = app['~config']?.allowUnsafeValidationDetails
 	const handleError = createErrorHandler(
 		errorHooks,
 		mapResponse as any,
@@ -492,36 +698,7 @@ export function createFetchHandler(
 			| AppHook['afterResponse']
 			| null
 			| undefined = afterResponseHooks
-	) => {
-		if ((context as any)._arf) return
-
-		const queue = (context as any)['~afterResponse'] as
-			| ((context: Context) => unknown)[]
-			| undefined
-		if (
-			!afterResponses?.length &&
-			!traceAR &&
-			!queue?.length &&
-			!(context as any)['~dispose']
-		)
-			return
-		;(context as any)._arf = true
-		if (status !== undefined) context.set.status = status
-
-		queueMicrotask(async () => {
-			if (afterResponses?.length || queue?.length)
-				materializeSetHeaders(context.set)
-
-			const end = traceAR?.(context, afterResponses)
-
-			await drainDeferred(context, false, afterResponses)
-
-			// derive values are released after the user's own callbacks
-			await drainDisposables(context)
-
-			end?.()
-		})
-	}
+	) => scheduleAfterResponse(context, status, afterResponses, traceAR)
 
 	const fail = (
 		context: Context,
@@ -552,54 +729,16 @@ export function createFetchHandler(
 			sign
 		)
 
-	const routeHandlers = new WeakMap<object, ErrorHandler>()
-
-	app['~finalizeError'] = (
-		context,
-		error,
-		sign,
-		wholeChain,
-		route,
-		result,
-		step
-	) => {
-		if (wholeChain) return fail(context, error, sign)
-		if (!route) return failRoute(context, error, sign)
-
-		let handle = routeHandlers.get(route)
-		if (!handle) {
-			handle = createErrorHandler(
-				route.error?.length ? (route.error as any) : undefined,
-				(route.mapResponse?.length
-					? mapWithHooks.bind(
-							null,
-							route.mapResponse as any,
-							abortSignal
-						)
-					: plainMap) as any,
-				allowUnsafe
-			)
-
-			routeHandlers.set(route, handle)
-		}
-
-		return finalizeError(
-			context,
-			handle,
-			route.runAfterResponse
-				? (context) =>
-						afterResponse(
-							context,
-							undefined,
-							route.runAfterResponse as AppHook['afterResponse']
-						)
-				: routeAfterResponse,
-			error,
-			sign,
-			result,
-			step
-		)
-	}
+	app['~finalizeError'] = createRouteFinalizer(
+		app,
+		plainMap,
+		abortSignal,
+		allowUnsafe,
+		failRoute,
+		fail,
+		afterResponse,
+		routeAfterResponse
+	)
 
 	const onNotFound = (context: Context) => {
 		if (hasError) return fail(context, new NotFound())

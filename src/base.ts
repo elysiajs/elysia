@@ -431,7 +431,15 @@ const snapshotHook = <T extends Record<string, any> | undefined>(
 	models?: Record<string, unknown>
 ): T => {
 	const snap = snapshotHookSchemas ?? getReconstruct()?.snapshotHookSchemas
-	return snap ? snap(hook, models) : hook
+	if (snap) hook = snap(hook, models)
+	if (!isArray(hook?.tags)) return hook
+
+	// `tags` is shorthand for `detail.tags`, the only one OpenAPI reads.
+	// It stays on the hook: a macro of that name still takes it
+	return {
+		...hook,
+		detail: mergeDetail({ tags: hook.tags }, hook.detail)
+	} as T
 }
 
 const toModel = (key: string, value: AnySchema) => {
@@ -821,7 +829,7 @@ export class Elysia<
 		this['~scopeChildren'] = undefined
 
 		if (config) {
-			const { prefix, name, seed, adapter } = config
+			const { prefix, name, seed, adapter, detail, tags } = config
 
 			this['~Prefix'] = (
 				prefix
@@ -842,6 +850,20 @@ export class Elysia<
 				)
 
 			if (adapter?.setup) this.#useFn(adapter.setup)
+
+			// a local guard before every route: a guard or the route itself
+			// overrides it, and it stays on the routes once the app seals
+			if (detail || tags) {
+				this.#pushHook(
+					{
+						detail: tags ? { ...detail, tags } : detail
+					} as Partial<AppHook>,
+					'local'
+				)
+				;(this['~hookChain'] as unknown as ChainNode & {
+					pinned?: true
+				}).pinned = true
+			}
 		} else this['~Prefix'] = undefined as any
 	}
 
@@ -2973,6 +2995,7 @@ export class Elysia<
 			node = node as Extract<ChainNode, { added: unknown }>
 
 			if (
+				!node.pinned &&
 				node.scope !== 'global' &&
 				(node.scope !== scope || node.propagated)
 			) {
@@ -4595,6 +4618,9 @@ export class Elysia<
 						name: undefined,
 						seed: undefined,
 						as: undefined,
+						// inherited through the parent's hook chain
+						detail: undefined,
+						tags: undefined,
 						prefix
 					}
 				: undefined
@@ -8386,6 +8412,52 @@ export class Elysia<
 		}
 	}
 
+	#registerWSRoute(
+		table: RouteTable,
+		i: number,
+		routePath: string,
+		routeFlags: number,
+		wsCap: { provider: WSCapability; options: WSOptions | undefined },
+		wsConfig: WSOptions | undefined,
+		isLoose: boolean,
+		explicitPaths: Map<string, Map<string, number>> | undefined,
+		getRouter: () => Memoirist<any>
+	): WSOptions | undefined {
+		const ws = this['~withRouteCookie'](i, () =>
+			wsCap.provider.buildWSRoute(routeRow(table, i), this)
+		)
+		const handler = ws[0] as unknown as CompiledHandler
+		const options = ws[1]
+
+		wsConfig ??= wsCap.options
+
+		const isDynamic = !!(routeFlags & RouteFlag.Dynamic)
+		const wsLoose = !isDynamic && isLoose
+		const wsPaths = expandPaths(
+			routePath,
+			!!(routeFlags & RouteFlag.Encode),
+			wsLoose,
+			wsLoose ? explicitPaths?.get('WS') : undefined
+		)
+
+		if (isDynamic) {
+			const wsRouter = getRouter()
+			// Memoirist owns the loose lane for dynamic paths
+			for (const p of wsPaths) wsRouter.add('WS', p, handler)
+			this['~hasDynamicWS'] = true
+		} else {
+			const wsMap = (this['~map']!['WS'] ??= nullObject() as any)
+			for (const p of wsPaths) wsMap[p] = handler
+		}
+
+		if (options && isNotEmpty(options)) {
+			wsConfig ??= nullObject() as WSOptions
+			wsCap.provider.accumulateOptions(wsConfig, options as WSOptions)
+		}
+
+		return wsConfig
+	}
+
 	#buildRouterUnsafe() {
 		const precompile = this['~config']?.precompile
 
@@ -8407,7 +8479,8 @@ export class Elysia<
 			inheritedChain,
 			owner,
 			macroScope,
-			handler
+			handler,
+			hasHooks
 		} = table
 
 		const checkAll = !!(
@@ -8416,43 +8489,52 @@ export class Elysia<
 			this['~hookChain']?.refs
 		)
 
-		for (let i = 0; i < length; i++) {
-			if (!checkAll) {
-				const candidate = ((macroScope?.get(i) as AnyElysia) ??
-					(owner[i] as AnyElysia) ??
-					this) as AnyElysia
-				const localRoot = (candidate === (this as unknown as AnyElysia)
-					? this
-					: localMacroRoot(
-							candidate,
-							this as unknown as AnyElysia
-						)) as unknown as { '~ext'?: { macro?: unknown } }
+		if (checkAll || hasHooks)
+			for (let i = 0; i < length; i++) {
+				if (!checkAll) {
+					const candidate = ((macroScope?.get(i) as AnyElysia) ??
+						(owner[i] as AnyElysia) ??
+						this) as AnyElysia
+					const localRoot = (
+						candidate === (this as unknown as AnyElysia)
+							? this
+							: localMacroRoot(
+									candidate,
+									this as unknown as AnyElysia
+								)
+					) as unknown as { '~ext'?: { macro?: unknown } }
 
-				if (
-					!localRoot['~ext']?.macro &&
-					!Elysia.#hookHasString(
-						localHook[i] as Record<string, unknown>
-					) &&
-					!(appHook[i] as ChainNode | undefined)?.refs &&
-					!(inheritedChain[i] as ChainNode | undefined)?.refs
-				)
-					continue
+					if (
+						!localRoot['~ext']?.macro &&
+						!Elysia.#hookHasString(
+							localHook[i] as Record<string, unknown>
+						) &&
+						!(appHook[i] as ChainNode | undefined)?.refs &&
+						!(inheritedChain[i] as ChainNode | undefined)?.refs
+					)
+						continue
+				}
+
+				this.#assertRouteModelRefs(routeRow(table, i), method[i])
 			}
 
-			this.#assertRouteModelRefs(routeRow(table, i), method[i])
-		}
-
 		let hasTypeBoxSchema = false
-		if (length) {
+		if (length && (hasHooks || this['~hookChain'])) {
 			const models = this['~ext']?.models as
 				| Record<string, unknown>
 				| undefined
-			const resolve = chainResolver(this as unknown as AnyElysia)
 			// re-read: a function macro run by the model-ref scan may push hooks
 			const rootChain = this['~hookChain']
-			const seen = new Set<ChainNode>()
+			let resolve: ReturnType<typeof chainResolver> | undefined
+			let seen: Set<ChainNode> | undefined
 			const hasTB = (node: ChainNode | undefined) =>
-				Elysia.#chainHasTypeBox(node, models, seen, resolve)
+				!!node &&
+				Elysia.#chainHasTypeBox(
+					node,
+					models,
+					(seen ??= new Set<ChainNode>()),
+					(resolve ??= chainResolver(this as unknown as AnyElysia))
+				)
 
 			for (let i = 0; i < length; i++)
 				if (
@@ -8497,7 +8579,7 @@ export class Elysia<
 		const collectExplicit = isLoose && table.hasLoose
 
 		let explicitPaths: Map<string, Map<string, number>> | undefined
-		if (markDuplicates || collectExplicit) {
+		if (length > 1 && (markDuplicates || collectExplicit)) {
 			const seen = new Map<string, Map<string, number>>()
 			if (collectExplicit) explicitPaths = seen
 
@@ -8534,53 +8616,17 @@ export class Elysia<
 			const has = (bit: number) => (routeFlags & bit) !== 0
 
 			if (has(RouteFlag.WS)) {
-				const ws = this['~withRouteCookie'](i, () =>
-					wsCap!.provider.buildWSRoute(routeRow(table, i), this)
+				wsConfig = this.#registerWSRoute(
+					table,
+					i,
+					routePath,
+					routeFlags,
+					wsCap!,
+					wsConfig,
+					isLoose,
+					explicitPaths,
+					getRouter
 				)
-				const handler = ws[0] as unknown as CompiledHandler
-				const options = ws[1]
-
-				if (wsConfig === undefined && wsCap!.options)
-					wsConfig = wsCap!.options
-
-				const wsNeedsEncode = has(RouteFlag.Encode)
-
-				if (has(RouteFlag.Dynamic)) {
-					const wsRouter = getRouter()
-
-					// Memoirist owns the loose lane for dynamic paths
-					const wsPaths = expandPaths(
-						routePath,
-						wsNeedsEncode,
-						false,
-						undefined
-					)
-
-					for (let v = 0; v < wsPaths.length; v++)
-						wsRouter.add('WS', wsPaths[v], handler)
-
-					this['~hasDynamicWS'] = true
-				} else {
-					const wsMap = (this['~map']!['WS'] ??= nullObject() as any)
-					const wsPaths = expandPaths(
-						routePath,
-						wsNeedsEncode,
-						isLoose,
-						isLoose ? explicitPaths?.get('WS') : undefined
-					)
-
-					for (let v = 0; v < wsPaths.length; v++)
-						wsMap[wsPaths[v]] = handler
-				}
-
-				if (options && isNotEmpty(options)) {
-					wsConfig ??= nullObject() as WSOptions
-					wsCap!.provider.accumulateOptions(
-						wsConfig,
-						options as WSOptions
-					)
-				}
-
 				continue
 			}
 

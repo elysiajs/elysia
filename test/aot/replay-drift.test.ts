@@ -59,6 +59,17 @@ interface Row {
 
 const unsigned = { headers: { cookie: 'session=admin' } }
 
+const instanceDetailApp = () =>
+	new Elysia().use(
+		new Elysia({
+			prefix: '/doc',
+			tags: ['Doc'],
+			detail: { security: [{ bearer: [] }] }
+		})
+			.get('/a', () => 'a')
+			.post('/b', { body: t.Object({ a: t.String() }) }, ({ body }) => body)
+	)
+
 const drifted: Row[] = [
 	// a hook the build never saw
 	{
@@ -787,6 +798,13 @@ const unprovable: Row[] = [
 
 // replay reads these at runtime, so the build's route is kept
 const benign: Row[] = [
+	{
+		// instance `detail` / `tags` is a hook chain node with no runtime hook
+		why: 'a plugin documents its routes with instance detail',
+		build: () => instanceDetailApp(),
+		runtime: () => instanceDetailApp(),
+		requests: [['/doc/a'], ['/doc/b', json({ a: 'x' })]]
+	},
 	{
 		// a bare `t.String()` is a process-wide singleton: another app's
 		// `.model()` of it must not stamp its `$id` on this route
