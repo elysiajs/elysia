@@ -58,6 +58,7 @@ import {
 } from './compose'
 
 import { createTracer } from './trace'
+import { ensureTraceRegistration } from './trace-cache'
 
 import {
 	mergeHook,
@@ -3610,6 +3611,8 @@ export default class Elysia<
 				typeof optionsOrType === 'string'
 					? 'local'
 					: (optionsOrType?.as ?? 'local')
+
+			if (type === 'trace') ensureTraceRegistration(handle)
 
 			// @ts-expect-error
 			if (type === 'resolve' || type === 'derive') handle.subType = type

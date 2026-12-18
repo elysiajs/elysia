@@ -40,6 +40,11 @@ import {
 	ElysiaCustomStatusResponse
 } from './error'
 import { ELYSIA_TRACE, type TraceHandler } from './trace'
+import {
+	getTraceOccurrences,
+	inheritTraceContext,
+	memoizeTraceRegistration
+} from './trace-cache'
 
 import {
 	ElysiaTypeCheck,
@@ -109,10 +114,12 @@ const createReport = ({
 			}
 		}
 
+	const occurrences = getTraceOccurrences(trace)
+
 	for (let i = 0; i < trace.length; i++)
 		addFn(
 			`let report${i},reportChild${i},reportErr${i},reportErrChild${i};` +
-				`let trace${i}=${context}[ELYSIA_TRACE]?.[${i}]??trace[${i}](${context});\n`
+				`let trace${i}=trace[${i}](${context},${occurrences[i]});\n`
 		)
 
 	// const aliases: string[] = []
@@ -1220,7 +1227,7 @@ export const composeHandler = ({
 						`transformed.redirect=c.redirect\n` +
 						`transformed.set=c.set\n` +
 						`transformed.error=c.error\n` +
-						`c=transformed` +
+						`c=inheritTraceContext(transformed,c)` +
 						'}'
 				else
 					fnLiteral +=
@@ -1641,7 +1648,7 @@ export const composeHandler = ({
 							`resolved.redirect=c.redirect\n` +
 							`resolved.set=c.set\n` +
 							`resolved.error=c.error\n` +
-							`c=resolved` +
+							`c=inheritTraceContext(resolved,c)` +
 							`}`
 					else
 						fnLiteral +=
@@ -2075,6 +2082,7 @@ export const composeHandler = ({
 		`mapEarlyResponse,` +
 		`isNotEmpty,` +
 		`safeAssign,` +
+		`inheritTraceContext,` +
 		`applySchemaDefaults,` +
 		`cloneSchemaInput,` +
 		`utils:{` +
@@ -2129,6 +2137,7 @@ export const composeHandler = ({
 			mapEarlyResponse: adapterHandler.mapEarlyResponse,
 			isNotEmpty,
 			safeAssign,
+			inheritTraceContext,
 			applySchemaDefaults,
 			cloneSchemaInput,
 			utils: {
@@ -2455,7 +2464,7 @@ export const composeGeneralHandler = (
 		`const staticRouter=app.router.static.http\n` +
 		`const ht=app.router.history\n` +
 		`const router=app.router.http\n` +
-		`const trace=app.event.trace?.map(x=>typeof x==='function'?x:x.fn)??[]\n` +
+		`const trace=app.event.trace?.map(x=>data.memoizeTraceRegistration(x))??[]\n` +
 		`const notFound=new NotFoundError()\n` +
 		`const hoc=app.extender.higherOrderFunctions.map(x=>x.fn)\n`
 
@@ -2470,9 +2479,7 @@ export const composeGeneralHandler = (
 	if (app.event.trace?.length)
 		fnLiteral +=
 			`const ` +
-			app.event.trace
-				.map((_, i) => `tr${i}=app.event.trace[${i}].fn`)
-				.join(',') +
+			app.event.trace.map((_, i) => `tr${i}=trace[${i}]`).join(',') +
 			'\n'
 
 	fnLiteral += `${maybeAsync ? 'async ' : ''}function map(${adapter.parameters}){`
@@ -2481,11 +2488,16 @@ export const composeGeneralHandler = (
 
 	fnLiteral += adapter.createContext(app)
 
-	if (app.event.trace?.length)
+	if (app.event.trace?.length) {
+		const occurrences = getTraceOccurrences(app.event.trace)
+
 		fnLiteral +=
 			`c[ELYSIA_TRACE]=[` +
-			app.event.trace.map((_, i) => `tr${i}(c)`).join(',') +
+			app.event.trace
+				.map((_, i) => `tr${i}(c,${occurrences[i]})`)
+				.join(',') +
 			`]\n`
+	}
 
 	fnLiteral += createOnRequestHandler(app)
 
@@ -2515,6 +2527,9 @@ export const composeGeneralHandler = (
 		parseQueryFromURL: app.inference.query ? parseQueryFromURL : undefined,
 		ELYSIA_TRACE: hasTrace ? ELYSIA_TRACE : undefined,
 		ELYSIA_REQUEST_ID: hasTrace ? ELYSIA_REQUEST_ID : undefined,
+		memoizeTraceRegistration: hasTrace
+			? memoizeTraceRegistration
+			: undefined,
 		...adapter.inject
 	})
 
@@ -2742,7 +2757,7 @@ export const composeErrorHandler = (app: AnyElysia) => {
 		TransformDecodeError,
 		onError: app.event.error?.map(mapFn),
 		afterResponse: app.event.afterResponse?.map(mapFn),
-		trace: app.event.trace?.map(mapFn),
+		trace: app.event.trace?.map((x) => memoizeTraceRegistration(x)),
 		onMapResponse: app.event.mapResponse?.map(mapFn),
 		ELYSIA_TRACE: hasTrace ? ELYSIA_TRACE : undefined,
 		ELYSIA_REQUEST_ID: hasTrace ? ELYSIA_REQUEST_ID : undefined,

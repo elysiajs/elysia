@@ -1,4 +1,5 @@
 import { ELYSIA_REQUEST_ID } from './utils'
+import { memoizeTrace } from './trace-cache'
 
 import type { Context } from './context'
 import type { Prettify, RouteSchema, SingletonBase } from './types'
@@ -261,7 +262,7 @@ const createProcess = () => {
 }
 
 export const createTracer = (traceListener: TraceHandler) => {
-	return (context: Context) => {
+	const createListener = (context: Context) => {
 		const [onRequest, resolveRequest] = createProcess()
 		const [onParse, resolveParse] = createProcess()
 		const [onTransform, resolveTransform] = createProcess()
@@ -312,4 +313,11 @@ export const createTracer = (traceListener: TraceHandler) => {
 			afterResponse: resolveAfterResponse
 		}
 	}
+
+	const tracer: (
+		context: Context,
+		occurrence?: number
+	) => ReturnType<typeof createListener> = memoizeTrace(createListener)
+
+	return tracer
 }

@@ -5,6 +5,10 @@ import { createHoc, createOnRequestHandler, isAsync } from '../../compose'
 import { randomId, ELYSIA_REQUEST_ID, redirect, isNotEmpty } from '../../utils'
 import { status } from '../../error'
 import { ELYSIA_TRACE } from '../../trace'
+import {
+	getTraceOccurrences,
+	memoizeTraceRegistration
+} from '../../trace-cache'
 
 import type { AnyElysia } from '../..'
 import type { InternalRoute, InputSchema } from '../../types'
@@ -101,10 +105,10 @@ const createContext = (
 }
 
 export const createBunRouteHandler = (app: AnyElysia, route: InternalRoute) => {
-	const hasTrace = !!app.event.trace?.length
-	const routeTrace = (route.hooks.trace ??
-		app.event.trace ??
+	const appTrace = (app.event.trace ??
 		[]) as NonNullable<AnyElysia['event']['trace']>
+	const hasTrace = !!appTrace.length
+	const traceOccurrences = getTraceOccurrences(appTrace)
 	// @ts-expect-error private property
 	const hasHoc = !!app.extender.higherOrderFunctions.length
 
@@ -155,7 +159,9 @@ export const createBunRouteHandler = (app: AnyElysia, route: InternalRoute) => {
 		if (hasTrace)
 			fnLiteral +=
 				`c[ELYSIA_TRACE]=[` +
-				routeTrace.map((_, i) => `trace[${i}](c)`).join(',') +
+				appTrace
+					.map((_, i) => `trace[${i}](c,${traceOccurrences[i]})`)
+					.join(',') +
 				`]\n`
 
 		fnLiteral += createOnRequestHandler(app)
@@ -183,7 +189,9 @@ export const createBunRouteHandler = (app: AnyElysia, route: InternalRoute) => {
 		randomId: hasTrace ? randomId : undefined,
 		ELYSIA_TRACE: hasTrace ? ELYSIA_TRACE : undefined,
 		ELYSIA_REQUEST_ID: hasTrace ? ELYSIA_REQUEST_ID : undefined,
-		trace: hasTrace ? routeTrace.map((x) => x?.fn ?? x) : undefined,
+		trace: hasTrace
+			? appTrace.map((x) => memoizeTraceRegistration(x))
+			: undefined,
 		mapEarlyResponse: mapEarlyResponse
 	})
 }

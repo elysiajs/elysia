@@ -22,6 +22,10 @@ import type {
 	Prettify,
 	RouteSchema
 } from './types'
+import {
+	ensureTraceRegistration,
+	memoizeTraceRegistration
+} from './trace-cache'
 import { ElysiaFile } from './universal/file'
 import { isBun, isCloudflareWorker } from './universal/utils'
 
@@ -891,7 +895,12 @@ export const localHookToLifeCycleStore = (a: AnyLocalHook): LifeCycleStore => {
 	if (a.afterHandle) a.afterHandle = fnToContainer(a.afterHandle)
 	if (a.mapResponse) a.mapResponse = fnToContainer(a.mapResponse)
 	if (a.afterResponse) a.afterResponse = fnToContainer(a.afterResponse)
-	if (a.trace) a.trace = fnToContainer(a.trace)
+	if (a.trace) {
+		a.trace = fnToContainer(a.trace)
+
+		for (const hook of Array.isArray(a.trace) ? a.trace : [a.trace])
+			ensureTraceRegistration(hook)
+	}
 	if (a.error) a.error = fnToContainer(a.error)
 	if (a.stop) a.stop = fnToContainer(a.stop)
 
@@ -916,7 +925,8 @@ export const lifeCycleToFn = (a: Partial<LifeCycleStore>): AnyLocalHook => {
 	if (a.error?.map) lifecycle.error = a.error.map((x) => x.fn)
 	if (a.stop?.map) lifecycle.stop = a.stop.map((x) => x.fn)
 
-	if (a.trace?.map) lifecycle.trace = a.trace.map((x) => x.fn)
+	if (a.trace?.map)
+		lifecycle.trace = a.trace.map((x) => memoizeTraceRegistration(x))
 	else lifecycle.trace = []
 
 	return lifecycle

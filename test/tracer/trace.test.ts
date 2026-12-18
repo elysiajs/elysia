@@ -1,6 +1,93 @@
 import { describe, expect, it } from 'bun:test'
-import { Elysia, type TraceProcess, type TraceEvent } from '../../src'
+import {
+	Elysia,
+	type TraceProcess,
+	type TraceEvent,
+	type TraceHandler
+} from '../../src'
 import { delay, req } from '../utils'
+
+const createTraceRecorder = () => {
+	const calls: { name: string; events: string[] }[] = []
+
+	const tracer =
+		(name: string): TraceHandler =>
+		({ onRequest, onHandle, onAfterResponse, onError }) => {
+			const events: string[] = []
+			calls.push({ name, events })
+
+			onRequest(() => {
+				events.push('request')
+			})
+			onHandle(() => {
+				events.push('handle')
+			})
+			onAfterResponse(() => {
+				events.push('afterResponse')
+			})
+			onError(() => {
+				events.push('error')
+			})
+		}
+
+	return { calls, tracer }
+}
+
+const createRawTraceRecorder = () => {
+	const state = { calls: 0, spans: <string[][]>[] }
+	const unused = () => ({
+		resolveChild: () => () => {},
+		resolve() {}
+	})
+
+	const raw: TraceHandler = () => {
+		const events: string[] = []
+		state.calls++
+		state.spans.push(events)
+
+		const record = (name: string) => () => {
+			events.push(name)
+			return {
+				resolveChild: () => () => {},
+				resolve() {}
+			}
+		}
+
+		return {
+			request: record('request'),
+			parse: unused,
+			transform: unused,
+			beforeHandle: unused,
+			handle: record('handle'),
+			afterHandle: unused,
+			error: unused,
+			mapResponse: unused,
+			afterResponse: record('afterResponse')
+		}
+	}
+
+	return { state, raw }
+}
+
+const requestTrace = async (app: any, useServer: boolean) => {
+	if (!useServer) {
+		const response = await app.handle(req('/'))
+		await delay(10)
+
+		return response
+	}
+
+	app.listen(0)
+
+	try {
+		const response = await fetch(`http://localhost:${app.server.port}/`)
+		await delay(10)
+
+		return response
+	} finally {
+		await app.stop()
+	}
+}
 
 describe('trace', () => {
 	it('inherits plugin', async () => {
@@ -505,5 +592,276 @@ describe('trace', () => {
 
 		await response.text()
 		expect(order).toEqual(['HANDLE', 'AFTER'])
+	})
+
+	it('matches cached listeners to their trace handler', async () => {
+		for (const precompile of [false, true])
+			for (const useServer of [false, true]) {
+				const { calls, tracer } = createTraceRecorder()
+				const app = new Elysia({ precompile }).use(
+					new Elysia()
+						.trace(tracer('local'))
+						.trace({ as: 'scoped' }, tracer('scoped'))
+						.get('/', () => 'ok')
+				)
+
+				const response = await requestTrace(app, useServer)
+
+				expect(response.status).toBe(200)
+				expect(calls).toEqual([
+					{
+						name: 'scoped',
+						events: ['request', 'handle', 'afterResponse']
+					},
+					{ name: 'local', events: ['handle', 'afterResponse'] }
+				])
+			}
+	})
+
+	it('reuses raw trace resolvers registered with on', async () => {
+		for (const precompile of [false, true])
+			for (const useServer of [false, true]) {
+				const { state, raw } = createRawTraceRecorder()
+				const app = new Elysia({ precompile })
+					.on('trace', raw)
+					.get('/', () => 'ok')
+
+				const response = await requestTrace(app, useServer)
+
+				expect(response.status).toBe(200)
+				expect(state.calls).toBe(1)
+				expect(state.spans).toEqual([
+					['request', 'handle', 'afterResponse']
+				])
+			}
+	})
+
+	it('separates identical functions in different registrations', async () => {
+		for (const precompile of [false, true])
+			for (const target of ['plugin', 'route'] as const)
+				for (const useServer of [false, true]) {
+					const { state, raw } = createRawTraceRecorder()
+					let app: any
+
+					if (target === 'plugin') {
+						const plugin = new Elysia()
+							.on('trace', raw)
+							.get('/', () => 'ok')
+						app = new Elysia({ precompile })
+							.use(plugin)
+							.on('trace', raw)
+					} else
+						app = new Elysia({ precompile })
+							.get('/', () => 'ok', { trace: raw } as any)
+							.on('trace', raw)
+
+					const response = await requestTrace(app, useServer)
+
+					expect(response.status).toBe(200)
+					expect(state.calls).toBe(2)
+					expect(state.spans).toEqual([
+						['request'],
+						['handle', 'afterResponse']
+					])
+				}
+	})
+
+	it('accepts raw trace function entries', async () => {
+		for (const precompile of [false, true])
+			for (const useServer of [false, true])
+				for (const target of ['app', 'route', 'both'] as const) {
+					const { raw } = createRawTraceRecorder()
+					const app = new Elysia({ precompile }).get('/', () => 'ok')
+
+					if (target !== 'route') app.event.trace = [raw] as any
+					if (target !== 'app')
+						app.router.history[0].hooks.trace = [raw] as any
+
+					const response = await requestTrace(app, useServer)
+
+					expect(response.status).toBe(200)
+				}
+	})
+
+	it('reuses listeners when map hooks replace context', async () => {
+		for (const precompile of [false, true])
+			for (const outcome of ['success', 'error'] as const)
+				for (const kind of ['mapDerive', 'mapResolve'] as const)
+					for (const useServer of [false, true]) {
+						const { calls, tracer } = createTraceRecorder()
+						let app: any = new Elysia({ precompile }).trace(
+							tracer('trace')
+						)
+
+						if (kind === 'mapDerive')
+							app = app
+								.derive(() => ({ value: 'ok' }))
+								.mapDerive((derivatives: object) => ({
+									...derivatives
+								}))
+						else
+							app = app
+								.resolve(() => ({ value: 'ok' }))
+								.mapResolve((resolvers: object) => ({
+									...resolvers
+								}))
+
+						app = app.get('/', () => {
+							if (outcome === 'error') throw new Error('boom')
+
+							return 'ok'
+						})
+
+						const response = await requestTrace(app, useServer)
+
+						expect(response.status).toBe(
+							outcome === 'error' ? 500 : 200
+						)
+						expect(calls).toEqual([
+							{
+								name: 'trace',
+								events:
+									outcome === 'error'
+										? [
+												'request',
+												'handle',
+												'error',
+												'afterResponse'
+											]
+										: ['request', 'handle', 'afterResponse']
+							}
+						])
+					}
+	})
+
+	it('inherits context for traces registered after routes', async () => {
+		for (const precompile of [false, true])
+			for (const kind of ['mapDerive', 'mapResolve'] as const)
+				for (const useServer of [false, true]) {
+					const { calls, tracer } = createTraceRecorder()
+					let app: any = new Elysia({ precompile })
+
+					if (kind === 'mapDerive')
+						app = app
+							.derive(() => ({ value: 'ok' }))
+							.mapDerive((derivatives: object) => ({
+								...derivatives
+							}))
+					else
+						app = app
+							.resolve(() => ({ value: 'ok' }))
+							.mapResolve((resolvers: object) => ({
+								...resolvers
+							}))
+
+					app = app
+						.get('/', () => {
+							throw new Error('boom')
+						})
+						.trace(tracer('late'))
+
+					const response = await requestTrace(app, useServer)
+
+					expect(response.status).toBe(500)
+					expect(calls).toEqual([
+						{ name: 'late', events: ['request', 'afterResponse'] }
+					])
+				}
+	})
+
+	it('keeps app traces available when a route has fewer traces', async () => {
+		for (const precompile of [false, true])
+			for (const useServer of [false, true]) {
+				const { calls, tracer } = createTraceRecorder()
+				const app = new Elysia({ precompile })
+					.trace(tracer('A'))
+					.use(
+						new Elysia().trace(tracer('local')).get('/', () => 'ok')
+					)
+					.trace(tracer('B'))
+					.trace(tracer('C'))
+
+				const response = await requestTrace(app, useServer)
+
+				expect(response.status).toBe(200)
+				expect(calls).toEqual([
+					{
+						name: 'A',
+						events: ['request', 'handle', 'afterResponse']
+					},
+					{ name: 'B', events: ['request'] },
+					{ name: 'C', events: ['request'] },
+					{ name: 'local', events: ['handle', 'afterResponse'] }
+				])
+			}
+	})
+
+	it('separates local traces from app traces added after compilation', async () => {
+		for (const precompile of [false, true])
+			for (const useServer of [false, true]) {
+				const { calls, tracer } = createTraceRecorder()
+				const app = new Elysia({ precompile })
+					.use(
+						new Elysia().trace(tracer('local')).get('/', () => 'ok')
+					)
+					.trace(tracer('app'))
+
+				const response = await requestTrace(app, useServer)
+
+				expect(response.status).toBe(200)
+				expect(calls).toEqual([
+					{ name: 'app', events: ['request'] },
+					{ name: 'local', events: ['handle', 'afterResponse'] }
+				])
+			}
+	})
+
+	it('reuses a plugin local listener for afterResponse', async () => {
+		for (const useServer of [false, true]) {
+			const calls: string[][] = []
+			const plugin = new Elysia()
+				.trace(({ onHandle, onAfterResponse }) => {
+					const events: string[] = []
+					calls.push(events)
+					onHandle(() => {
+						events.push('handle')
+					})
+					onAfterResponse(() => {
+						events.push('afterResponse')
+					})
+				})
+				.get('/', () => 'ok')
+			const app = new Elysia().trace(() => {}).use(plugin)
+
+			const response = await requestTrace(app, useServer)
+
+			expect(response.status).toBe(200)
+			expect(calls).toEqual([['handle', 'afterResponse']])
+		}
+	})
+
+	it('gives repeated plugin traces separate listeners', async () => {
+		for (const useServer of [false, true]) {
+			let listeners = 0
+			const calls: number[] = []
+			const plugin = new Elysia().trace(
+				{ as: 'global' },
+				({ onHandle }) => {
+					const listener = ++listeners
+					onHandle(() => {
+						calls.push(listener)
+					})
+				}
+			)
+			const app = new Elysia()
+				.use(plugin)
+				.use(plugin)
+				.get('/', () => 'ok')
+
+			const response = await requestTrace(app, useServer)
+
+			expect(response.status).toBe(200)
+			expect(calls).toEqual([1, 2])
+		}
 	})
 })
