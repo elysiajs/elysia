@@ -14,8 +14,6 @@ import {
 // the user can never keep a session. Every compiled lane that can emit
 // `set-cookie` must sign: success, error with and without an error hook,
 // and the lanes selected by afterResponse / defer / an escaped context.
-
-// I have nothing but my burger and I want nothing more
 const config = { cookie: { secrets: 'secret', sign: ['session'] } }
 
 const roundTrip = async (app: any, path: string, method = 'GET') => {

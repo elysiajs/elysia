@@ -13,8 +13,6 @@ import { buildMode } from './_manifest'
 // `minimum`: a route that declares `tenant: t.Number({ const: 1 })` relies on
 // them to reject `?tenant=9999`, the same way a JSON body does. A coerced
 // string that skips them lets a client pick a value the schema forbids
-
-// I have nothing but my burger and I want nothing more
 afterEach(() => {
 	Compiled.clear()
 	Validator.clear()
