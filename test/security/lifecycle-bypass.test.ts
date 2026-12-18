@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'bun:test'
-import { Elysia, file, status } from '../../src'
+import { Elysia, ElysiaCustomStatusResponse, file, status } from '../../src'
 import { req } from '../utils'
 
 const deny = () => status(401, 'denied')
@@ -330,6 +330,103 @@ describe.each([true, false])('lifecycle bypass (aot: %s)', (aot) => {
 				expect(calls.afterHandle).toBeGreaterThan(0)
 			})
 	})
+	// mapResponse is the last say on what leaves the server, eg. to redact
+	// or wrap a value. It has to see every response a route produces.
+	describe('mapResponse sees every response', () => {
+		const redact = ({ response }: { response: unknown }) =>
+			typeof response === 'string' && response.includes('secret')
+				? new Response('[redacted]')
+				: undefined
+
+		const routes = {
+			'handler value': (app: Elysia) => app.get('/', () => 'secret'),
+			'async handler value': (app: Elysia) =>
+				app.get('/', async () => 'secret'),
+			'beforeHandle value': (app: Elysia) =>
+				app.get('/', () => 'never', { beforeHandle: () => 'secret' }),
+			'afterHandle value': (app: Elysia) =>
+				app.get('/', () => 'public', { afterHandle: () => 'secret' }),
+			'value with headers set': (app: Elysia) =>
+				app.get('/', ({ set }) => {
+					set.headers['x-request-id'] = '1'
+
+					return 'secret'
+				})
+		}
+
+		for (const [name, route] of Object.entries(routes)) {
+			it(`global hook: ${name}`, async () => {
+				const app = route(new Elysia({ aot }).mapResponse(redact))
+
+				const response = await app.handle(req('/'))
+
+				expect(await response.text()).toBe('[redacted]')
+			})
+
+			it(`async global hook: ${name}`, async () => {
+				const app = route(
+					new Elysia({ aot }).mapResponse(async (c) => redact(c))
+				)
+
+				const response = await app.handle(req('/'))
+
+				expect(await response.text()).toBe('[redacted]')
+			})
+		}
+
+		it('route hook', async () => {
+			const app = new Elysia({ aot })
+				.get('/', () => 'secret', { mapResponse: redact })
+				.get('/other', () => 'secret')
+
+			expect(await app.handle(req('/')).then((x) => x.text())).toBe(
+				'[redacted]'
+			)
+			expect(await app.handle(req('/other')).then((x) => x.text())).toBe(
+				'secret'
+			)
+		})
+
+		it('a hook that returns nothing leaves the response as is', async () => {
+			const app = new Elysia({ aot })
+				.mapResponse(() => {})
+				.get('/', () => ({ hello: 'world' }))
+
+			const response = await app.handle(req('/'))
+
+			expect(await response.json()).toEqual({ hello: 'world' })
+		})
+
+		it('the first hook that returns a value decides', async () => {
+			const app = new Elysia({ aot })
+				.mapResponse(() => {})
+				.mapResponse(() => 'first')
+				.mapResponse(() => 'second')
+				.get('/', () => 'handler')
+
+			const response = await app.handle(req('/'))
+
+			expect(await response.text()).toBe('first')
+		})
+
+		it('sees a status returned from beforeHandle', async () => {
+			const app = new Elysia({ aot })
+				.mapResponse(({ response }) =>
+					response instanceof ElysiaCustomStatusResponse
+						? new Response('[redacted]', { status: response.code })
+						: undefined
+				)
+				.get('/', () => 'never', {
+					beforeHandle: () => status(401, 'secret')
+				})
+
+			const response = await app.handle(req('/'))
+
+			expect(response.status).toBe(401)
+			expect(await response.text()).toBe('[redacted]')
+		})
+	})
+
 	// A name is data. Whatever a parser or a decorator is called, it is
 	// looked up by that name and never becomes part of the handler's code.
 	describe('names are not compiled as code', () => {

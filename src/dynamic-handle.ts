@@ -55,6 +55,27 @@ async function validateStandardSchema(
 	return result.value
 }
 
+/**
+ * Run mapResponse hooks, the first value returned replaces the response
+ */
+const runMapResponse = async (
+	hooks: NonNullable<LifeCycleStore['mapResponse']>,
+	context: any,
+	response: unknown
+) => {
+	context.response = context.responseValue = response
+
+	for (let i = 0; i < hooks.length; i++) {
+		let mapped: unknown = hooks[i].fn(context)
+		if (mapped instanceof Promise) mapped = await mapped
+
+		if (mapped !== undefined)
+			return (context.response = context.responseValue = mapped)
+	}
+
+	return response
+}
+
 export const createDynamicHandler = (app: AnyElysia) => {
 	const { mapResponse, mapEarlyResponse } = app['~adapter'].handler
 
@@ -520,6 +541,14 @@ export const createDynamicHandler = (app: AnyElysia) => {
 					if (response instanceof Promise) response = await response
 
 					if (response instanceof ElysiaCustomStatusResponse) {
+						// a status from resolve ends the request as is
+						if (!hook.subType && hooks.mapResponse?.length)
+							response = await runMapResponse(
+								hooks.mapResponse,
+								context,
+								response
+							)
+
 						const result = mapEarlyResponse(response, context.set)
 						if (result)
 							return (context.response = result) as Response
@@ -550,6 +579,13 @@ export const createDynamicHandler = (app: AnyElysia) => {
 
 								if (newResponse) response = newResponse
 							}
+
+						if (hooks.mapResponse?.length)
+							response = await runMapResponse(
+								hooks.mapResponse,
+								context,
+								response
+							)
 
 						const result = mapEarlyResponse(response, context.set)
 						// @ts-expect-error
@@ -643,6 +679,13 @@ export const createDynamicHandler = (app: AnyElysia) => {
 							context.response = response =
 								responseValidator.Clean(response)
 						} catch {}
+
+					if (hooks.mapResponse?.length)
+						response = await runMapResponse(
+							hooks.mapResponse,
+							context,
+							response
+						)
 
 					const result = mapEarlyResponse(response, context.set)
 					// @ts-expect-error
@@ -749,6 +792,13 @@ export const createDynamicHandler = (app: AnyElysia) => {
 						}
 				}
 			}
+
+			if (hooks.mapResponse?.length)
+				response = await runMapResponse(
+					hooks.mapResponse,
+					context,
+					response
+				)
 
 			// @ts-expect-error
 			return mapResponse((context.response = response), context.set)

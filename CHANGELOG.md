@@ -18,6 +18,9 @@ Advisory:
 - GHSA-g59w-wh8w-7r7w: harden generated parser handling
 - GHSA-wjhr-xfgc-3243: harden generated context creation
 
+Bug fix:
+- `mapResponse` hooks are now run in dynamic mode (`aot: false`)
+
 Change:
 - `handler.standardHostname` is deprecated and has no effect, path is always read after the URL scheme
 
