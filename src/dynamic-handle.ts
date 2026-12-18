@@ -18,6 +18,7 @@ import {
 } from './schema'
 import type { Handler, LifeCycleStore, SchemaValidator } from './types'
 import {
+	getPathStart,
 	hasSetImmediate,
 	mergeCookie,
 	redirect,
@@ -62,7 +63,7 @@ export const createDynamicHandler = (app: AnyElysia) => {
 
 	return async (request: Request): Promise<Response> => {
 		const url = request.url,
-			s = url.indexOf('/', 11),
+			s = getPathStart(url),
 			qi = url.indexOf('?', s + 1),
 			path = qi === -1 ? url.substring(s) : url.substring(s, qi)
 
@@ -560,69 +561,7 @@ export const createDynamicHandler = (app: AnyElysia) => {
 				typeof handle === 'function' ? handle(context) : handle
 			if (response instanceof Promise) response = await response
 
-			if (!hooks.afterHandle?.length) {
-				const isCustomStatuResponse =
-					response instanceof ElysiaCustomStatusResponse
-
-				const status = isCustomStatuResponse
-					? response.code
-					: set.status
-						? typeof set.status === 'string'
-							? StatusMap[set.status]
-							: set.status
-						: 200
-
-				if (isCustomStatuResponse) {
-					set.status = status
-					response = response.response
-				}
-
-				const responseValidator =
-					validator?.createResponse?.()?.[status]
-
-				if (responseValidator?.provider === 'standard')
-					response = await validateStandardSchema(
-						'response',
-						responseValidator,
-						response
-					)
-				else if (responseValidator?.Check(response) === false) {
-					if (responseValidator?.Clean) {
-						try {
-							const temp = responseValidator.Clean(response)
-							if (responseValidator?.Check(temp) === false)
-								throw new ValidationError(
-									'response',
-									responseValidator,
-									response
-								)
-
-							response = temp
-						} catch (error) {
-							if (error instanceof ValidationError) throw error
-
-							throw new ValidationError(
-								'response',
-								responseValidator,
-								response
-							)
-						}
-					} else
-						throw new ValidationError(
-							'response',
-							responseValidator,
-							response
-						)
-				}
-
-				if (responseValidator?.Encode)
-					response = responseValidator.Encode(response)
-
-				if (responseValidator?.Clean)
-					try {
-						response = responseValidator.Clean(response)
-					} catch {}
-			} else {
+			if (hooks.afterHandle?.length) {
 				;(
 					context as Context & {
 						response: unknown
@@ -636,6 +575,9 @@ export const createDynamicHandler = (app: AnyElysia) => {
 						}
 					)
 					if (response instanceof Promise) response = await response
+
+					// a hook that returns nothing leaves the response as is
+					if (response === undefined) continue
 
 					const isCustomStatuResponse =
 						response instanceof ElysiaCustomStatusResponse
@@ -708,6 +650,70 @@ export const createDynamicHandler = (app: AnyElysia) => {
 				}
 			}
 
+			{
+				const isCustomStatuResponse =
+					response instanceof ElysiaCustomStatusResponse
+
+				const status = isCustomStatuResponse
+					? response.code
+					: set.status
+						? typeof set.status === 'string'
+							? StatusMap[set.status]
+							: set.status
+						: 200
+
+				if (isCustomStatuResponse) {
+					set.status = status
+					response = response.response
+				}
+
+				const responseValidator =
+					validator?.createResponse?.()?.[status]
+
+				if (responseValidator?.provider === 'standard')
+					response = await validateStandardSchema(
+						'response',
+						responseValidator,
+						response
+					)
+				else if (responseValidator?.Check(response) === false) {
+					if (responseValidator?.Clean) {
+						try {
+							const temp = responseValidator.Clean(response)
+							if (responseValidator?.Check(temp) === false)
+								throw new ValidationError(
+									'response',
+									responseValidator,
+									response
+								)
+
+							response = temp
+						} catch (error) {
+							if (error instanceof ValidationError) throw error
+
+							throw new ValidationError(
+								'response',
+								responseValidator,
+								response
+							)
+						}
+					} else
+						throw new ValidationError(
+							'response',
+							responseValidator,
+							response
+						)
+				}
+
+				if (responseValidator?.Encode)
+					response = responseValidator.Encode(response)
+
+				if (responseValidator?.Clean)
+					try {
+						response = responseValidator.Clean(response)
+					} catch {}
+			}
+
 			if (context.set.cookie && cookieMeta?.sign) {
 				const secret = !cookieMeta.secrets
 					? undefined
@@ -755,6 +761,9 @@ export const createDynamicHandler = (app: AnyElysia) => {
 			// ? Since error is reconciled in mergeResponseWithHeaders, this is not needed (if I'm not drunk)
 			// if ((reportedError as ElysiaErrors).status)
 			// 	set.status = (reportedError as ElysiaErrors).status
+
+			// what the handler returned is not the response of its error
+			context.response = undefined
 
 			// @ts-expect-error private
 			return app.handleError(context, reportedError)

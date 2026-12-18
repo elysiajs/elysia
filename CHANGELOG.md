@@ -1,3 +1,26 @@
+# 1.4.33 - 19 Dec 2026
+Advisory:
+- GHSA-g76c-h378-xrjm: preserve macro hooks listed after a disabled macro
+- GHSA-3mp7-6rqv-jg8r: harden lifecycle hook compilation
+- GHSA-4pv6-7qgj-c5wr: harden derive and resolve handling
+- GHSA-22g6-rhp3-wj5g: preserve lifecycle hooks for inline value handlers
+- GHSA-pr2v-8fm7-x6fh: preserve signed-cookie config from standalone guards
+- GHSA-qwr8-8mjq-m88j: preserve named standalone guard schemas
+- GHSA-ch2p-58r6-w4r7: harden generated body validation, route replacement and path handling
+- GHSA-8h73-wc65-jjgj: harden route replacement for static responses
+- GHSA-j474-phh8-9rfv: harden request path handling
+- GHSA-r559-r4x6-qj3j: harden request path handling
+- GHSA-w22m-rfv6-wf3j: harden response mapping
+- GHSA-f7cg-xrw5-hf3r: harden streamed response framing
+- GHSA-ff5f-6f65-crm6: harden content-type handling
+- GHSA-wx9r-32fr-8p32: bound query parsing errors
+- GHSA-g5mj-p6p8-5qfp: preserve response validation in dynamic mode
+- GHSA-g59w-wh8w-7r7w: harden generated parser handling
+- GHSA-wjhr-xfgc-3243: harden generated context creation
+
+Change:
+- `handler.standardHostname` is deprecated and has no effect, path is always read after the URL scheme
+
 # 1.4.31 - 5 Nov 2026
 Advisory:
 - GHSA-8v2r-hrw2-w54f: harden generated multipart request handling

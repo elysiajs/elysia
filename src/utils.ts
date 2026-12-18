@@ -25,8 +25,33 @@ import type {
 import { ElysiaFile } from './universal/file'
 import { isBun, isCloudflareWorker } from './universal/utils'
 
+/**
+ * Index where path of `request.url` starts
+ *
+ * Host is written by the client, so path is searched after the scheme
+ * instead of a fixed offset that assumes how long the host is.
+ * Bun leaves the URL as path when it can't read Host
+ */
+export const getPathStart = (url: string) =>
+	url.charCodeAt(0) === 47
+		? 0
+		: url.indexOf(
+				'/',
+				url.charCodeAt(4) === 58
+					? 7
+					: url.charCodeAt(5) === 58
+						? 8
+						: url.indexOf('://') + 3
+			)
+
+/**
+ * `getPathStart` as an expression for a compiled handler
+ */
+export const pathStart = (url: string) =>
+	`(${url}.charCodeAt(0)===47?0:${url}.indexOf('/',${url}.charCodeAt(4)===58?7:${url}.charCodeAt(5)===58?8:${url}.indexOf('://')+3))`
+
 export const replaceUrlPath = (url: string, pathname: string) => {
-	const pathStartIndex = url.indexOf('/', 11)
+	const pathStartIndex = getPathStart(url)
 	const queryIndex = url.indexOf('?', pathStartIndex)
 
 	if (queryIndex === -1)

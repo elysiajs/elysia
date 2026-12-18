@@ -909,7 +909,19 @@ export default class Elysia<
 			this.config.nativeStaticResponse === true
 
 		const addResponsePath = (path: string) => {
-			if (!useNativeStaticResponse || !nativeStaticHandler) return
+			if (!useNativeStaticResponse) return
+
+			if (!nativeStaticHandler) {
+				// a handler replacing a static response must not leave
+				// the old one served without any hook
+				if (!supportPerMethodInlineHandler)
+					delete this.router.response[path]
+				else if (this.router.response[path])
+					// @ts-expect-error
+					delete this.router.response[path]![method]
+
+				return
+			}
 
 			if (supportPerMethodInlineHandler) {
 				if (this.router.response[path])
@@ -5541,7 +5553,7 @@ export default class Elysia<
 				!macroHook ||
 				(typeof macro[key] === 'object' && value === false)
 			)
-				return
+				continue
 
 			const seed = checksum(key + JSON.stringify(macroHook.seed ?? value))
 			if (seed in applied) continue

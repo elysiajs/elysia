@@ -5,6 +5,8 @@ import {
 	createStaticHandler
 } from './handler'
 
+import { pathStart } from '../../utils'
+
 import type { ElysiaAdapter } from '../types'
 
 export const WebStandardAdapter: ElysiaAdapter = {
@@ -75,15 +77,13 @@ export const WebStandardAdapter: ElysiaAdapter = {
 			const defaultHeaders = app.setHeaders
 
 			for (const key of Object.keys(app.decorator))
-				decoratorsLiteral += `,'${key}':decorator['${key}']`
+				decoratorsLiteral += `,${JSON.stringify(key)}:decorator[${JSON.stringify(key)}]`
 
-			const standardHostname =
-				app.config.handler?.standardHostname ?? true
 			const hasTrace = !!app.event.trace?.length
 
 			fnLiteral +=
 				`const u=r.url,` +
-				`s=u.indexOf('/',${standardHostname ? 11 : 7}),` +
+				`s=${pathStart('u')},` +
 				`qi=u.indexOf('?',s+1),` +
 				`p=u.substring(s,qi===-1?undefined:qi)\n`
 

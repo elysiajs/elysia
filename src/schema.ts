@@ -593,9 +593,12 @@ export const getSchemaValidator = <T extends AnySchema | string | undefined>(
 
 		let checkers = <StandardSchemaV1LikeValidate[]>[]
 		if (validators?.length)
-			for (const validator of validators) {
+			for (let validator of validators) {
+				// a named model is enforced like the schema it names
+				if (typeof validator === 'string')
+					validator = mapSchema(validator)
+
 				if (!validator) continue
-				if (typeof validator === 'string') continue
 
 				if (validator?.['~standard']) {
 					checkers.push(validator['~standard'])
@@ -1985,9 +1988,49 @@ export const getCookieValidator = ({
 					sanitize
 				})
 
-	if (cookieValidator)
-		cookieValidator.config = mergeCookie(cookieValidator.config, config)
-	else {
+	if (cookieValidator) {
+		let merged: Record<string, any> = mergeCookie(
+			cookieValidator.config,
+			config
+		)
+
+		// config of a standalone schema is part of its contract, eg. sign, secrets
+		if (validators)
+			for (const standalone of validators) {
+				const config: Record<string, any> | undefined = (
+					(typeof standalone === 'string'
+						? models?.[standalone]
+						: standalone) as any
+				)?.config
+
+				if (!config) continue
+
+				// every cookie declared as signed stays signed
+				const sign =
+					config.sign === true || merged.sign === true
+						? true
+						: config.sign && merged.sign
+							? [
+									...new Set(
+										(<string[]>[]).concat(
+											config.sign,
+											merged.sign
+										)
+									)
+								]
+							: (config.sign ?? merged.sign)
+
+				// what the route's own config sets wins over the guard's
+				const next = Object.assign({}, config)
+				for (const key in merged)
+					if (merged[key] !== undefined) next[key] = merged[key]
+
+				if (sign !== undefined) next.sign = sign
+				merged = next
+			}
+
+		cookieValidator.config = merged
+	} else {
 		cookieValidator = getSchemaValidator(t.Cookie(t.Any()), {
 			modules,
 			dynamic,

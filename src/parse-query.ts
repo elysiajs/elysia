@@ -92,7 +92,12 @@ export function parseQueryFromURL(
 		if (array && array?.[finalKey]) {
 			if (finalValue.charCodeAt(0) === 91) {
 				if (object && object?.[finalKey])
-					finalValue = JSON.parse(finalValue) as any
+					try {
+						finalValue = JSON.parse(finalValue) as any
+					} catch {
+						// malformed value is kept as is for validation to reject
+						finalValue = [finalValue] as any
+					}
 				else finalValue = finalValue.slice(1, -1).split(',') as any
 
 				if (currentValue === undefined) result[finalKey] = finalValue

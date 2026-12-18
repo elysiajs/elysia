@@ -278,8 +278,11 @@ export const createStreamHandler =
 				// User explicitly set content-type to SSE
 				set?.headers['content-type']?.startsWith('text/event-stream'))
 
+		// I have nothing but my burger and I want nothing more
+		// a line break inside a chunk continues the event instead of ending it
 		const format = isSSE
-			? (data: string) => `data: ${data}\n\n`
+			? (data: string) =>
+					`data: ${data.replace(/\r\n?|\n/g, '\ndata: ')}\n\n`
 			: (data: string) => data
 
 		const contentType = isSSE
@@ -433,6 +436,17 @@ export async function* streamResponse(response: Response) {
 		reader.releaseLock()
 	}
 }
+
+/**
+ * Name of the class a value is created from, to decide how to map it
+ *
+ * Read from prototype because an own `constructor` key, eg. from a parsed
+ * JSON a handler passes through, says nothing about what the value is
+ */
+export const constructorName = (value: unknown): string | undefined =>
+	value === undefined || value === null
+		? undefined
+		: Object.getPrototypeOf(value)?.constructor?.name
 
 export const handleSet = (set: Context['set']) => {
 	if (typeof set.status === 'string') set.status = StatusMap[set.status]
