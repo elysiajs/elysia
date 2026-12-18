@@ -33,6 +33,7 @@ import {
 	inAotBuild,
 	Compiled,
 	aotDriftMessage,
+	reportAotDrift,
 	frozenRouteValidator,
 	getReconstruct,
 	isBridgeNotInitialized,
@@ -437,10 +438,13 @@ export function buildWSRoute(
 			})
 		} catch (error) {
 			if (!isBridgeNotInitialized(error)) throw error
-			if (live)
+			if (live) {
+				reportAotDrift('WS', route[1], error)
+
 				throw new Error(aotDriftMessage('WS', route[1]), {
 					cause: error
 				})
+			}
 
 			const frozen = frozenRouteValidator(
 				composed as any,
@@ -588,7 +592,10 @@ export function buildWSRoute(
 				signCookieValues(set.cookie, cookieConfig, set)
 		: undefined
 
-	const parseMessage = createMessageParser(parseHooks as any)
+	const parseMessage = createMessageParser(
+		parseHooks as any,
+		(validators.body as any)?.schema?.type === 'string'
+	)
 
 	// every HTTP answer from the upgrade lane ends as on HTTP: the route's
 	// mapResponse (first defined wins), signed cookies, then `set`

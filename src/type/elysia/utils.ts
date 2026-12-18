@@ -58,6 +58,14 @@ export function createSharedReference<
 	}
 }
 
+// `const` / `enum` of a number or a boolean, as TypeBox compares a primitive
+export const isAllowed = (
+	value: number | boolean,
+	c: { const?: unknown; enum?: unknown } & object
+) =>
+	(c.const === undefined || value === c.const) &&
+	(!Array.isArray(c.enum) || c.enum.includes(value))
+
 const META_KEYS = [
 	'title',
 	'description',

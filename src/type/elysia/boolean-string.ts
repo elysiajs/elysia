@@ -2,12 +2,13 @@ import { Decode, Refine } from '../typebox-type'
 import type { Type } from 'typebox'
 import type { TSchemaOptions } from 'typebox'
 
-import { elyType, getMeta } from './utils'
+import { elyType, getMeta, isAllowed } from './utils'
 import { isEmpty } from '../../utils'
 import { ELYSIA_TYPES } from '../constants'
 import { pureRefine } from '../shared'
 
 import { BooleanType } from './boolean'
+import { coerced } from './numeric'
 import { StringType } from './string'
 import { Union } from './union'
 
@@ -40,8 +41,19 @@ export function BooleanString(property?: TSchemaOptions) {
 	const [, meta] = getMeta(property)
 	const boolean = BooleanType(property)
 
-	return elyType(
+	if (property.const === undefined && !Array.isArray(property.enum))
+		return elyType(
+			ELYSIA_TYPES.BooleanString,
+			Union([boolean, StringifiedBoolean], meta)
+		)
+
+	return coerced(
 		ELYSIA_TYPES.BooleanString,
-		Union([boolean, StringifiedBoolean], meta)
+		boolean,
+		StringifiedBoolean,
+		meta,
+		(value) => value === 'true',
+		(value) => isAllowed(value, property),
+		'must be boolean'
 	)
 }

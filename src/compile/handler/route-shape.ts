@@ -24,6 +24,7 @@ import {
 
 import {
 	aotDriftMessage,
+	reportAotDrift,
 	Compiled,
 	getRouteShape,
 	isResponseParam,
@@ -60,6 +61,8 @@ export function replayHandler(
 		try {
 			live = compileLive(route, root, true)
 		} catch (cause) {
+			reportAotDrift(method, path, cause)
+
 			throw new Error(aotDriftMessage(method, path), { cause })
 		}
 

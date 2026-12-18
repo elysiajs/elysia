@@ -9,7 +9,7 @@ import { pureRefine } from '../shared'
 import { NumberType } from './number'
 import { StringType } from './string'
 import { Union } from './union'
-import { elyType, getMeta } from './utils'
+import { elyType, getMeta, isAllowed } from './utils'
 
 // A finite decimal numeric string: optional sign + digits/decimal point
 // Rejects hex (`0x10`), binary/octal, scientific (`1e3`) and `Infinity`/`NaN`
@@ -106,25 +106,47 @@ export function numericString(
 		const c = constraints as TNumberOptions
 		const number = base(constraints)
 
-		const node: any = Refine(
-			Union([number, stringBranch()] as any, meta),
-			(value) => typeof value !== 'string' || inRange(+value, c),
-			// failure only: TypeBox words the range, in its active locale
-			(value) => {
-				try {
-					return Errors(number, +value)[0]?.message ?? message
-				} catch {
-					return message
-				}
-			}
+		// pure: reads only `c`, which is never mutated after `getMeta`
+		return coerced(
+			tag,
+			number,
+			stringBranch(),
+			meta,
+			Number,
+			(value) => inRange(value, c) && isAllowed(value, c),
+			message
 		)
-
-		// after `Refine`, which clones the branches. Pure: reads only `c`,
-		// which is never mutated after `getMeta`
-		pureRefine(node.anyOf[1])
-
-		return elyType(tag, pureRefine(node))
 	}
+}
+
+// `base` or its string form: the string decodes to a value `base` never
+// checks, so `allows` does
+export function coerced<Value>(
+	tag: ELYSIA_TYPES[keyof ELYSIA_TYPES],
+	base: TSchema,
+	stringBranch: TSchema,
+	meta: object | undefined,
+	decode: (value: string) => Value,
+	allows: (value: Value) => boolean,
+	message: string
+) {
+	const node: any = Refine(
+		Union([base, stringBranch] as any, meta as any),
+		(value) => typeof value !== 'string' || allows(decode(value)),
+		// failure only: TypeBox words the constraint, in its active locale
+		(value) => {
+			try {
+				return Errors(base, decode(value))[0]?.message ?? message
+			} catch {
+				return message
+			}
+		}
+	)
+
+	// after `Refine`, which clones the branches
+	pureRefine(node.anyOf[1])
+
+	return elyType(tag, pureRefine(node))
 }
 
 type NumericSchema = Type.TUnion<

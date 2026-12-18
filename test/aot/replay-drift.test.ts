@@ -1696,4 +1696,45 @@ describe('stripped AOT bundle of an app that differs at runtime', () => {
 			'[elysia-aot] GET /secret differs from the AOT build'
 		)
 	})
+
+	// a production 500 carries no detail and nothing logs a thrown error: a
+	// route that fails closed has to say why, or the bundle is undebuggable
+	it('says once why a route that differs from the build answers 500', async () => {
+		delete process.env.REPLAY_DRIFT
+		const result = await Bun.build({
+			entrypoints: [ENTRY],
+			plugins: [
+				bunAot(ENTRY, {
+					registerFrom: REGISTER_FROM,
+					routeShapeFrom: ROUTE_SHAPE_FROM,
+					strip: true
+				})
+			],
+			target: 'bun'
+		})
+		const text = await result.outputs[0]!.text()
+
+		const error = spyOn(console, 'error').mockImplementation(() => {})
+		let messages: string[]
+		try {
+			const same = await load(text, false)
+			await same.handle('/secret')
+			expect(error.mock.calls).toEqual([])
+
+			const drifted = await load(text, true)
+			for (let i = 0; i < 3; i++)
+				expect((await drifted.handle('/secret')).status).toBe(500)
+		} finally {
+			messages = error.mock.calls.map((call) => String(call[0]))
+			error.mockRestore()
+		}
+
+		expect(messages.length).toBe(1)
+		expect(messages[0]).toContain(
+			'[elysia-aot] GET /secret differs from the AOT build'
+		)
+		// what to change, not only what happened
+		expect(messages[0]).toContain('strip:false')
+		expect(messages[0]).toContain('branch inside one function')
+	})
 })

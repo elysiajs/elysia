@@ -200,6 +200,13 @@ function collectRefinements(
 	out = new Set<RefinementGroup>(),
 	seen = new WeakSet<object>()
 ) {
+	// TypeBox takes what is not a schema as "anything", so a model name left
+	// inside a schema would validate nothing
+	if (typeof schema === 'string')
+		throw new Error(
+			`[Elysia] "${schema}" is used as a schema, use t.Ref("${schema}")`
+		)
+
 	if (!schema || typeof schema !== 'object' || seen.has(schema)) return out
 	seen.add(schema)
 

@@ -1531,13 +1531,18 @@ export const requestId = () => (isBun ? Bun.randomUUIDv7() : crypto.randomUUID()
  * Offset of the first byte after `://`, so the authority is never scanned as
  * path. A fixed offset would let the client-supplied `Host` decide how many
  * leading path bytes are dropped
+ *
+ * A url without a usable `Host` is relative, eg. `/path`: it has no authority
+ * and is the path itself
  */
 export const authorityEnd = (url: string) =>
-	url.charCodeAt(4) === 58
-		? 7
-		: url.charCodeAt(5) === 58
-			? 8
-			: url.indexOf('://') + 3
+	url.charCodeAt(0) === 47
+		? 0
+		: url.charCodeAt(4) === 58
+			? 7
+			: url.charCodeAt(5) === 58
+				? 8
+				: url.indexOf('://') + 3
 
 export function replaceUrlPath(url: string, path: string) {
 	const i = url.indexOf('/', authorityEnd(url))

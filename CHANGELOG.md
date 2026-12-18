@@ -170,6 +170,9 @@ Behavior Change:
 - a cookie entry clears its internal `~unsign` and `~raw` markers by setting them to `undefined` instead of deleting them, so the entry stays in V8's fast mode (about 300–450 B less per request on Node for a signed cookie read or a JSON cookie write). `Object.keys(cookie.x.cookie)` and the copy an updater receives can now list those keys with an `undefined` value
 - an async generator with a synchronous `finally`, cancelled by the client before its first chunk is read, now runs `afterResponse` before the generator's `finally` (already the order for a generator that awaits between yields or has an async `finally`)
 - a WebSocket route runs `transform` before validation, as an HTTP route does, on the upgrade (params, query, headers) and on each message (body): `transform` now sees the raw input and what it writes is validated. It used to run after validation and see decoded values
+- a schema with a model name in place of a nested schema (`t.Object({ session: 'name' })`) validated nothing in that position: the route now fails to compile (a `500` on its first request, an error at `.compile()` or at an AOT build). Use `t.Ref('name')` inside a schema
+- a `status()` yielded from a generator was sent as `200` with `{"status":403,"response":...}` as a chunk. Yielded before the first chunk it is now the response, as if returned; after a chunk, or in an `sse()` generator whose headers are sent before it runs, its body, under the schema of its status, is the last chunk and the stream ends. The generator is not resumed past it
+- WebSocket: a route with `body: t.String()` receives a text frame as sent. It was parsed first, so `42` was rejected as a number and `{"a":1}` as an object. A client that sends `JSON.stringify('hi')` now gets `"hi"` with its quotes: send the string itself, as Eden does. Other bodies, a Standard Schema string included, are parsed as before
 
 Improvement:
 
@@ -315,6 +318,9 @@ Bug fix:
 - a successful WebSocket upgrade (`101`) now carries what its hooks wrote to `set.headers` and `set.cookie` (signed like an HTTP answer) and the `.headers()` defaults, as 1.x did; the `upgrade` option's headers win on a conflict
 - a Standard Schema whose `validate` returns a Promise (zod / valibot async refinements) failed every WebSocket upgrade and message with a `500`; it validates as on HTTP
 - handler source inference never reports a read set that omits a real read: a method with a computed name, a string holding a bracket, an escaped key, and a method called as a tag or in parentheses are read correctly or as unknown
+- `const` and `enum` on `t.Number`, `t.Integer`, `t.Numeric` and `t.Boolean` were ignored for a value sent as a string in `query`, `params`, `headers` and `cookie`: `?tenant=9999` passed `t.Number({ const: 1 })`
+- a request without a usable `Host` (HTTP/1.0, an empty or malformed one) has a relative `request.url`, and lost the first segment of its path: `/x/admin` was routed, and seen by hooks, as `/admin`
+- a stripped AOT bundle answered a bare `500` for a route that differs from the build. The reason is now logged once per route
 
 Chore:
 

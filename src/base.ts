@@ -532,6 +532,8 @@ function assertHookShape(
 		if (key === 'response' && isPlainObject(value)) {
 			let isStatusMap = true
 
+			// `default`, OpenAPI's "any other status", is documentation: no
+			// response is validated with it
 			for (const status in value)
 				if (
 					(status !== 'default' && isNaN(+status)) ||

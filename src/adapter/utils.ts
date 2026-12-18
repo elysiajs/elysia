@@ -322,6 +322,13 @@ export function createStreamHandler({
 		// any thenable a custom iterator hands back, as the later pulls do
 		if (isThenable(init)) init = (await init) as IteratorResult<unknown>
 
+		// nothing is sent yet: a status yielded first is the response, as if
+		// returned
+		if (init?.value instanceof ElysiaStatus && !init.done) {
+			await safeReturn(sourceIterator)
+			;(init as IteratorResult<unknown>).done = true
+		}
+
 		const sign = (set as { '~sign'?: Function } | undefined)?.['~sign']
 		if (sign)
 			try {
@@ -482,12 +489,9 @@ export function createStreamHandler({
 			? undefined
 			: pickChunk?.(set.status ?? 200)
 
-		const enqueueChunk =
+		const enqueueWith = (validator: any): typeof enqueueValue =>
 			validator?.Clean || validator?.mayReturnPromise
-				? (
-						controller: ReadableStreamDefaultController,
-						value: unknown
-					) => {
+				? (controller, value) => {
 						const cleaned = cleanChunk(validator, value, typedSSE)
 
 						return cleaned instanceof Promise && cleaned !== value
@@ -497,6 +501,8 @@ export function createStreamHandler({
 							: enqueueValue(controller, cleaned)
 					}
 				: enqueueValue
+
+		const enqueueChunk = enqueueWith(validator)
 
 		// one controller per stream: the pull callbacks are made once, not per
 		// chunk
@@ -518,6 +524,18 @@ export function createStreamHandler({
 				}
 
 				const chunk = result.value
+				// the status line is sent: the body of a yielded status, under
+				// its own schema, is the last chunk
+				if (chunk instanceof ElysiaStatus)
+					return Promise.resolve(
+						chunk.response != null &&
+							enqueueWith(
+								sourceStream
+									? undefined
+									: pickChunk?.(chunk.status)
+							)(controller, chunk.response)
+					).then(() => finalize('close', controller))
+
 				if (chunk != null) return enqueueChunk(controller, chunk)
 
 				const next = iterator.next() as
@@ -954,8 +972,12 @@ export function tee<T>(
 
 	;(async () => {
 		try {
-			while (!stopped) {
-				const result = await iterator.next()
+			let result: IteratorResult<T> | undefined
+
+			// a yielded status ends the response: the source is not resumed
+			// past it
+			while (!stopped && !(result?.value instanceof ElysiaStatus)) {
+				result = await iterator.next()
 				if (result.done || stopped) break
 
 				// a waiting consumer takes the value directly

@@ -105,6 +105,40 @@ describe('schema shape at registration', () => {
 
 			expect(app.routes.length).toBe(1)
 		})
+
+		// decided for GHSA-rx5h-rxx2-7x7r: `default` is OpenAPI's "any other
+		// status", for documentation only. A status needs its own schema to be
+		// checked, changing this is a behaviour change to announce
+		it('documents with `default`, never validates with it', async () => {
+			const app = new Elysia().get(
+				'/d',
+				{
+					response: {
+						200: t.Object({ name: t.String() }),
+						500: t.Object({ message: t.String() }),
+						default: t.Object({ message: t.String() })
+					}
+				} as any,
+				({ query, status }: any) =>
+					query.own
+						? status(500, { message: 'a', internal: 'b' })
+						: status(418, { message: 'a', internal: 'b' })
+			)
+
+			// its own schema cleans the body
+			expect(
+				await app
+					.handle(new Request('http://localhost/d?own=1'))
+					.then((response) => response.json())
+			).toEqual({ message: 'a' })
+
+			// `default` does not stand in for a status without one
+			expect(
+				await app
+					.handle(new Request('http://localhost/d'))
+					.then((response) => response.json())
+			).toEqual({ message: 'a', internal: 'b' })
+		})
 	})
 
 	describe('valid schema shapes are untouched', () => {
