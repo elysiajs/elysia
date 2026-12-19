@@ -80,6 +80,27 @@ describe('Native Static Response', () => {
 		expect(strict.router.response).not.toHaveProperty('/plugin/')
 	})
 
+	// A static `Response` body can only be cloned once. Precompiling used to
+	// clone the original handle again for every path variant (exact and loose),
+	// throwing "ReadableStream is locked" while the route was still registering.
+	it('handle a static Response with precompile', async () => {
+		const app = new Elysia({ aot: true, precompile: true }).get(
+			'/x',
+			new Response('hello')
+		)
+
+		expect(app.router.response['/x'].GET).toBeInstanceOf(Response)
+		expect(await app.router.response['/x'].GET.text()).toEqual('hello')
+
+		expect(app.router.response['/x/'].GET).toBeInstanceOf(Response)
+		expect(await app.router.response['/x/'].GET.text()).toEqual('hello')
+
+		const response = await app.handle(new Request('http://localhost/x'))
+
+		expect(response.status).toBe(200)
+		expect(await response.text()).toEqual('hello')
+	})
+
 	// A natively promoted route is answered from the runtime's route table and
 	// never enters the composed handler, so anything that would have run there
 	// is silently skipped. Promotion must therefore be refused whenever the
