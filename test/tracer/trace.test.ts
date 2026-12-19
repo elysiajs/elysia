@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'bun:test'
-import { Elysia, type TraceProcess, type TraceEvent } from '../../src'
+import {
+	Elysia,
+	type TraceProcess,
+	type TraceEvent,
+	type TraceListener
+} from '../../src'
 import { delay, req } from '../utils'
 
 describe('trace', () => {
@@ -505,5 +510,105 @@ describe('trace', () => {
 
 		await response.text()
 		expect(order).toEqual(['HANDLE', 'AFTER'])
+	})
+
+	it('runs once per request with all events when served by listen', async () => {
+		// A trace pairs events inside one callback, e.g. a timer started in
+		// onRequest and stopped in onAfterResponse. If the Bun route handler
+		// calls the trace again for later events, that pairing breaks
+		const calls: string[][] = []
+
+		const app = new Elysia()
+			.trace(
+				({ onRequest, onBeforeHandle, onHandle, onAfterResponse }) => {
+					const events: string[] = []
+					calls.push(events)
+					onRequest(() => events.push('request'))
+					onBeforeHandle(() => events.push('beforeHandle'))
+					onHandle(() => events.push('handle'))
+					onAfterResponse(() => events.push('afterResponse'))
+				}
+			)
+			.get('/', () => 'ok', { beforeHandle() {} })
+			.listen(0)
+
+		await fetch(`http://localhost:${app.server!.port}/`)
+		await delay(50)
+		await app.stop()
+
+		expect(calls).toEqual([
+			['request', 'beforeHandle', 'handle', 'afterResponse']
+		])
+	})
+
+	it("gives a plugin's local trace its own route's events", async () => {
+		// Each route reuses the trace listeners the app created for the
+		// request. A plugin's local trace isn't one of them, so it must not
+		// pick up the parent's listener just because it sits at the same index
+		const log: string[] = []
+		const tracer =
+			(name: string) =>
+			({ onHandle }: { onHandle: TraceListener }) => {
+				onHandle(() => log.push(name))
+			}
+
+		const plugin = new Elysia()
+			.trace(tracer('plugin'))
+			.get('/plugin', () => 'ok')
+
+		const app = new Elysia().use(plugin).trace(tracer('parent')).listen(0)
+
+		await app.handle(req('/plugin'))
+		await fetch(`http://localhost:${app.server!.port}/plugin`)
+		await app.stop()
+
+		// once from app.handle(), once from listen()
+		expect(log).toEqual(['plugin', 'plugin'])
+	})
+
+	// I have nothing but my burger and I want nothing more
+	it("runs a plugin's local trace once per request", async () => {
+		// The app didn't create this trace's listeners, so the route has to
+		// keep them for afterResponse. Otherwise handle and afterResponse
+		// land in two separate calls and can't be paired
+		const calls: string[][] = []
+
+		const plugin = new Elysia()
+			.trace(({ onHandle, onAfterResponse }) => {
+				const events: string[] = []
+				calls.push(events)
+				onHandle(() => events.push('handle'))
+				onAfterResponse(() => events.push('afterResponse'))
+			})
+			.get('/plugin', () => 'ok')
+
+		const app = new Elysia().trace(() => {}).use(plugin)
+
+		await app.handle(req('/plugin'))
+		await delay(50)
+
+		expect(calls).toEqual([['handle', 'afterResponse']])
+	})
+
+	it('gives each copy of a plugin used twice its own trace call', async () => {
+		// An unnamed plugin isn't deduplicated, so its global trace is
+		// registered twice with the same function. Each copy must get its
+		// own listeners, not both write to the first one
+		let calls = 0
+		const log: number[] = []
+
+		const plugin = new Elysia().trace({ as: 'global' }, ({ onHandle }) => {
+			const call = ++calls
+			onHandle(() => log.push(call))
+		})
+
+		const app = new Elysia()
+			.use(plugin)
+			.use(plugin)
+			.get('/', () => 'ok')
+
+		await app.handle(req('/'))
+
+		expect(log).toEqual([1, 2])
 	})
 })
