@@ -495,9 +495,7 @@ export function createStreamHandler({
 						const cleaned = cleanChunk(validator, value, typedSSE)
 
 						return cleaned instanceof Promise && cleaned !== value
-							? cleaned.then((value) =>
-									enqueueValue(controller, value)
-								)
+							? cleaned.then(enqueueValue.bind(null, controller))
 							: enqueueValue(controller, cleaned)
 					}
 				: enqueueValue
