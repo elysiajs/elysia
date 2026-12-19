@@ -303,6 +303,81 @@ describe('Query Validator', () => {
 		expect(invalid.status).toBe(200)
 	})
 
+	for (const keyword of ['anyOf', 'oneOf'])
+		it(`keeps defaults from ${keyword} on a query object`, async () => {
+			const app = new Elysia().get('/', ({ query }) => query, {
+				query: t.Object(
+					{ lang: t.String() },
+					{
+						[keyword]: [
+							t.Object({ lang: t.String({ default: 'id' }) })
+						]
+					}
+				)
+			})
+
+			const response = await app.handle(req('/'))
+			expect(response.status).toBe(200)
+			expect(await response.json()).toEqual({ lang: 'id' })
+		})
+
+	it('does not fill omitted filters or accept a missing required limit', async () => {
+		const app = new Elysia().get('/', ({ query }) => query, {
+			query: t.Object({
+				limit: t.Integer(),
+				page: t.Optional(t.Numeric()),
+				active: t.Optional(t.BooleanString())
+			})
+		})
+
+		const response = await app.handle(req('/?limit=0'))
+		expect(await response.json()).toEqual({ limit: 0 })
+		expect((await app.handle(req('/'))).status).toBe(422)
+		expect((await app.handle(req('/?limit=1.5'))).status).toBe(422)
+	})
+
+	it('cleans a frozen query before decoding numeric fields', async () => {
+		const app = new Elysia({ normalize: 'typebox' }).get(
+			'/',
+			({ query }) => query,
+			{
+				query: t.Object({ limit: t.Numeric() }),
+				transform({ query }) {
+					Object.freeze(query)
+				}
+			}
+		)
+
+		const response = await app.handle(req('/?limit=2&extra=1'))
+		expect(await response.json()).toEqual({ limit: 2 })
+	})
+
+	it('initializes a query removed by a transform before validation', async () => {
+		const app = new Elysia().get('/', ({ query }) => query, {
+			query: t.Object({ page: t.Optional(t.Numeric()) }),
+			transform(context) {
+				Reflect.deleteProperty(context, 'query')
+			}
+		})
+
+		const response = await app.handle(req('/?page=2'))
+		expect(await response.json()).toEqual({})
+	})
+
+	it('distinguishes optional coercion from explicit numeric defaults', async () => {
+		const app = new Elysia().get('/', ({ query }) => query, {
+			query: t.Object({
+				page: t.Optional(t.Numeric()),
+				limit: t.Numeric({ default: 20 })
+			})
+		})
+
+		const empty = await app.handle(req('/'))
+		expect(await empty.json()).toEqual({ limit: 20 })
+		const response = await app.handle(req('/?limit=0&page=2'))
+		expect(await response.json()).toEqual({ limit: 0, page: 2 })
+	})
+
 	it('create default string query', async () => {
 		const app = new Elysia().get('/', ({ query }) => query, {
 			query: t.Object({

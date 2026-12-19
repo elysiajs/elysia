@@ -451,6 +451,244 @@ describe('Body Validator', () => {
 		expect(invalid.status).toBe(200)
 	})
 
+	for (const precompile of [false, true])
+		for (const options of [
+			{ patternProperties: { '^extra': false } },
+			{ items: true }
+		])
+			it(`handles boolean subschemas in ${Object.keys(options)[0]} with precompile: ${precompile}`, async () => {
+				const app = new Elysia({ precompile }).post(
+					'/',
+					({ body }) => body,
+					{
+						body: t.Object({ count: t.Numeric() }, options)
+					}
+				)
+
+				const response = await app.handle(post('/', { count: '2' }))
+				expect(await response.json()).toEqual({ count: 2 })
+			})
+
+	it('matches dynamic validation without passing an array intersection as an object', async () => {
+		const validate = (aot: boolean) =>
+			new Elysia({ aot })
+				.post('/', ({ body }) => body.tags, {
+					body: t.Object({
+						count: t.Numeric(),
+						tags: t.Intersect([
+							t.Array(t.String()),
+							t.Array(t.String(), { minItems: 1 })
+						])
+					})
+				})
+				.handle(post('/', { count: 2, tags: ['abc'] }))
+
+		const dynamic = await validate(false)
+		const compiled = await validate(true)
+		expect(compiled.status).toBe(dynamic.status)
+		if (compiled.ok) expect(await compiled.json()).toEqual(['abc'])
+		else expect(compiled.status).toBe(422)
+	})
+
+	it('keeps a valid string default in a custom numeric transform', async () => {
+		const app = new Elysia().post('/', ({ body }) => body, {
+			body: t.Object({
+				value: t
+					.Transform(
+						t.Union([
+							t.String({ format: 'numeric', default: '7' }),
+							t.Number()
+						])
+					)
+					.Decode(Number)
+					.Encode(String)
+			})
+		})
+
+		const response = await app.handle(post('/', {}))
+		expect(await response.json()).toEqual({ value: 7 })
+	})
+
+	it('preserves defaults on non-enumerable schema properties', async () => {
+		const properties = {
+			count: t.Numeric(),
+			lang: t.String({ default: 'id' })
+		}
+		Object.defineProperty(properties, 'lang', { enumerable: false })
+		const app = new Elysia().post('/', ({ body }) => body, {
+			body: t.Object(properties)
+		})
+
+		const response = await app.handle(post('/', { count: '2' }))
+		expect(await response.json()).toEqual({ count: 2, lang: 'id' })
+	})
+
+	it('preserves defaults in imported and recursive models', async () => {
+		const settings = t
+			.Module({
+				Settings: t.Object({ lang: t.String({ default: 'id' }) })
+			})
+			.Import('Settings')
+		const app = new Elysia().post('/', ({ body }) => body, {
+			body: t.Object({
+				count: t.Numeric(),
+				tree: t.Recursive((Self) =>
+					t.Object({ settings, children: t.Array(Self) })
+				)
+			})
+		})
+
+		const leaf = { settings: {}, children: [] }
+		const response = await app.handle(
+			post('/', {
+				count: 2,
+				tree: { settings: { lang: 'en' }, children: [leaf] }
+			})
+		)
+		expect(await response.json()).toEqual({
+			count: 2,
+			tree: {
+				settings: { lang: 'en' },
+				children: [{ settings: { lang: 'id' }, children: [] }]
+			}
+		})
+	})
+
+	it('applies defaults inside the record branch of a union', async () => {
+		const entry = t.Object(
+			{ lang: t.String({ default: 'id' }) },
+			{ default: {} }
+		)
+		const app = new Elysia({ normalize: false }).post(
+			'/',
+			({ body }) => body,
+			{
+				body: t.Object({
+					count: t.Numeric(),
+					data: t.Union([t.Record(t.String(), entry), t.String()])
+				})
+			}
+		)
+
+		const response = await app.handle(
+			post('/', { count: 2, data: { a: {} } })
+		)
+		expect(await response.json()).toEqual({
+			count: 2,
+			data: { a: { lang: 'id' } }
+		})
+	})
+
+	it('keeps defaults in schema-valued additional properties', async () => {
+		const entry = t.Object(
+			{ lang: t.String({ default: 'id' }) },
+			{ default: {} }
+		)
+		const app = new Elysia({ normalize: false }).post(
+			'/',
+			({ body }) => body,
+			{
+				body: t.Object(
+					{ count: t.Numeric() },
+					{ additionalProperties: entry }
+				)
+			}
+		)
+
+		const response = await app.handle(post('/', { count: 2, extra: {} }))
+		expect(await response.json()).toEqual({
+			count: 2,
+			extra: { lang: 'id' }
+		})
+	})
+
+	for (const normalize of [false, 'typebox'] as const)
+		it(`merges object defaults into partial array entries (normalize: ${normalize})`, async () => {
+			const app = new Elysia({ normalize }).post(
+				'/',
+				({ body }) => body,
+				{
+					body: t.Object({
+						count: t.Numeric(),
+						rows: t.Array(
+							t.Object(
+								{ name: t.String(), lang: t.String() },
+								{
+									default: { name: 'guest', lang: 'id' }
+								}
+							)
+						)
+					})
+				}
+			)
+
+			const response = await app.handle(
+				post('/', { count: 1, rows: [{ name: 'alice' }] })
+			)
+			expect(await response.json()).toEqual({
+				count: 1,
+				rows: [{ name: 'alice', lang: 'id' }]
+			})
+		})
+
+	for (const normalize of [false, 'typebox'] as const)
+		it(`decodes a frozen body without mutating it (normalize: ${normalize})`, async () => {
+			const app = new Elysia({ normalize }).post(
+				'/',
+				({ body }) => body,
+				{
+					body: t.Object({ count: t.Numeric() }),
+					transform({ body }) {
+						Object.freeze(body)
+					}
+				}
+			)
+
+			const input = normalize ? { count: '2', extra: 1 } : { count: '2' }
+			const response = await app.handle(post('/', input))
+			expect(await response.json()).toEqual({ count: 2 })
+		})
+
+	for (const keyword of ['patternProperties', 'allOf'])
+		it(`keeps ${keyword} defaults alongside numeric coercion`, async () => {
+			const settings = t.Object({ lang: t.String({ default: 'id' }) })
+			const app = new Elysia().post('/', ({ body }) => body, {
+				body: t.Object(
+					{
+						count: t.Numeric(),
+						settings: t.Object({ lang: t.Optional(t.String()) })
+					},
+					keyword === 'patternProperties'
+						? { patternProperties: { '^settings$': settings } }
+						: { allOf: [t.Object({ settings })] }
+				)
+			})
+
+			const response = await app.handle(
+				post('/', { count: 2, settings: {} })
+			)
+			expect(await response.json()).toEqual({
+				count: 2,
+				settings: { lang: 'id' }
+			})
+		})
+
+	it('initializes an absent body without filling optional coercion fields', async () => {
+		const app = new Elysia().post('/', ({ body }) => body, {
+			body: t.Object({
+				count: t.Optional(t.Integer()),
+				active: t.Optional(t.BooleanString())
+			})
+		})
+
+		const empty = await app.handle(post('/'))
+		expect(await empty.json()).toEqual({})
+		const response = await app.handle(
+			post('/', { count: '0', active: 'false' })
+		)
+		expect(await response.json()).toEqual({ count: 0, active: false })
+	})
+
 	it('create default object body', async () => {
 		const app = new Elysia().post('/', ({ body }) => body, {
 			body: t.Object({
