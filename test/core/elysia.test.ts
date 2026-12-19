@@ -5,6 +5,34 @@ import { req } from '../utils'
 import z from 'zod'
 
 describe('Edge Case', () => {
+	// https://github.com/elysiajs/elysia/issues/2005
+	// A handler returning a Promise without `async`/`await`, whose arrow body is
+	// on the next line, must still be awaited before response-schema validation.
+	it('awaits a Promise returned by a multiline handler with a response schema', async () => {
+		const payload = () => Promise.resolve({ ok: true })
+		const schema = { response: t.Object({ ok: t.Boolean() }) }
+
+		// eval keeps the line break in the function source; Bun strips it from
+		// transpiled test source, which would hide the bug under test.
+		const multiline = eval('() =>\n\tpayload()') as () => Promise<{
+			ok: boolean
+		}>
+		const parenthesized = eval('() => (\n\tpayload()\n)') as () => Promise<{
+			ok: boolean
+		}>
+
+		const app = new Elysia()
+			.get('/inline', () => payload(), schema)
+			.get('/multiline', multiline, schema)
+			.get('/parenthesized', parenthesized, schema)
+
+		for (const path of ['/inline', '/multiline', '/parenthesized']) {
+			const response = await app.handle(req(path))
+			expect(response.status).toBe(200)
+			expect(await response.json()).toEqual({ ok: true })
+		}
+	})
+
 	it('handle state', async () => {
 		const app = new Elysia()
 			.state('a', 'a')

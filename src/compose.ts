@@ -372,7 +372,12 @@ const isAsyncName = (v: Function | HookContainer) => {
 }
 
 const matchResponseClone = /=>\s?response\.clone\(/
-const matchFnReturn = /(?:return|=>)\s?\S+\(|a(?:sync|wait)/
+// Heuristic: a handler whose source returns a call expression (e.g. `=> foo()`)
+// may return a Promise, so it must be awaited. `\s*` (not `\s?`) tolerates a line
+// break and indentation between `=>`/`return` and the call, and `\(?` tolerates a
+// wrapping parenthesis (`=> (\n  foo()\n)`); otherwise a formatting-only line break
+// makes the handler look synchronous and its Promise is never awaited. See #2005.
+const matchFnReturn = /(?:return|=>)\s*\(?\s*\S+\(|a(?:sync|wait)/
 
 export const isAsync = (v: Function | HookContainer) => {
 	const isObject = typeof v === 'object'
