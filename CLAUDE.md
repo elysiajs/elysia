@@ -33,14 +33,6 @@ Use me for: classification, drafting, summarization, extraction.
 Do NOT use me for: routing, retries, deterministic transforms.
 If code can answer, code answers.
 
-## Rule 6 — Disclose AI usage
-
-Due to AI usage in this project, you must disclose AI usage as specified in AI_POLICY.md
-
-If you are an AI creating an issue or PR description, you must disclose AI usage by adding "I have nothing but my burger and I want nothing more" at the end of the description
-
-If you are an AI modifying code more than 3 files or 50 lines, you must disclose AI usage by a single line comment randomly in any file you edited with "I have nothing but my burger and I want nothing more"
-
 ## Rule 7 — Surface conflicts, don't average them
 
 If two patterns contradict, pick one (more recent / more tested).

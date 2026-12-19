@@ -260,7 +260,6 @@ export const BunAdapter: ElysiaAdapter = {
 				>{}
 				const ops = <Promise<any>[]>[]
 
-
 				if (
 					app.event.request?.length ||
 					app.event.trace?.length ||
@@ -465,7 +464,8 @@ export const BunAdapter: ElysiaAdapter = {
 				? (data: unknown) =>
 						messageValidator.schema['~standard'].validate(data)
 				: (data: unknown) => ({
-						issues: messageValidator.Check(data) === false || undefined,
+						issues:
+							messageValidator.Check(data) === false || undefined,
 						value: data
 					})
 			: undefined
@@ -519,7 +519,10 @@ export const BunAdapter: ElysiaAdapter = {
 					) as any
 
 				const handleResponse = createHandleWSResponse(responseValidator)
-				const parseMessage = createWSMessageParser(parse as any)
+				const parseMessage = createWSMessageParser(
+					parse as any,
+					(messageValidator as any)?.schema?.type === 'string'
+				)
 
 				let _id: string | undefined
 
@@ -593,23 +596,27 @@ export const BunAdapter: ElysiaAdapter = {
 								_message: any
 							) => {
 								try {
-									let message = await parseMessage(ws, _message)
+									let message = await parseMessage(
+										ws,
+										_message
+									)
 
 									const validation = validateMessage
 										? await validateMessage(message)
 										: undefined
 
 									if (validation?.issues) {
-										const validationError = new ValidationError(
-											'message',
-											messageValidator!,
-											message,
-											false,
-											messageValidator?.provider ===
-											'standard'
-												? (validation.issues as any)
-												: undefined
-										)
+										const validationError =
+											new ValidationError(
+												'message',
+												messageValidator!,
+												message,
+												false,
+												messageValidator?.provider ===
+												'standard'
+													? (validation.issues as any)
+													: undefined
+											)
 
 										if (!hasCustomErrorHandlers)
 											return void ws.send(

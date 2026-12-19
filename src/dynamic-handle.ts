@@ -9,10 +9,11 @@ import {
 	ValidationError
 } from './error'
 import type { AnyElysia, CookieOptions } from './index'
-import { parseQuery } from './parse-query'
+import { appendQueryArray, parseQuery } from './parse-query'
 import { parseFormData } from './form-data'
 import {
 	applySchemaDefaults,
+	getQueryArrayKeys,
 	getSchemaProperties,
 	type ElysiaTypeCheck
 } from './schema'
@@ -58,6 +59,22 @@ async function validateStandardSchema(
 /**
  * Run mapResponse hooks, the first value returned replaces the response
  */
+// A Response and a stream are served as is. A generator is cleaned chunk by
+// chunk as it streams
+const pickResponseValidator = (
+	validators: Record<number, ElysiaTypeCheck<any>> | undefined,
+	status: number,
+	response: unknown
+) => {
+	if (response instanceof Response || response instanceof ReadableStream)
+		return
+
+	if (typeof (response as Generator)?.next !== 'function')
+		return validators?.[status]
+
+	if (validators) (response as any)['~chunk'] = validators
+}
+
 const runMapResponse = async (
 	hooks: NonNullable<LifeCycleStore['mapResponse']>,
 	context: any,
@@ -301,6 +318,28 @@ export const createDynamicHandler = (app: AnyElysia) => {
 			// @ts-expect-error
 			context.query = qi === -1 ? {} : parseQuery(url.substring(qi + 1))
 
+			if (qi !== -1) {
+				const { array, object } = getQueryArrayKeys(
+					validator?.createQuery?.()?.schema
+				)
+
+				if (array)
+					for (const key of Object.keys(array)) {
+						const raw = context.query[key] as
+							| string
+							| string[]
+							| undefined
+						if (raw === undefined) continue
+
+						let value: string | unknown[] | undefined
+						for (const item of Array.isArray(raw) ? raw : [raw])
+							value = appendQueryArray(value, item, object?.[key])
+
+						// @ts-expect-error
+						context.query[key] = value
+					}
+			}
+
 			context.headers = {}
 			for (const [key, value] of request.headers.entries())
 				context.headers[key] = value
@@ -421,9 +460,10 @@ export const createDynamicHandler = (app: AnyElysia) => {
 							validator.headers!,
 							_header
 						)
-				} else if (validator.headers?.Decode)
-					// @ts-ignore
-					context.headers = validator.headers.Decode(context.headers)
+					else if (headerValidator.Decode)
+						// @ts-ignore
+						context.headers = headerValidator.Decode(_header)
+				}
 
 				if (paramsValidator?.provider === 'standard') {
 					context.params = await validateStandardSchema(
@@ -525,12 +565,11 @@ export const createDynamicHandler = (app: AnyElysia) => {
 				else if (bodyValidator?.Check(body) === false)
 					throw new ValidationError('body', validator.body!, body)
 				else if (validator.body?.Decode) {
-						let decoded = validator.body.Decode(body) as any
-						if (decoded instanceof Promise)
-							decoded = await decoded
+					let decoded = validator.body.Decode(body) as any
+					if (decoded instanceof Promise) decoded = await decoded
 
-						// Zod returns { value: ... } wrapper
-						context.body = decoded?.value ?? decoded
+					// Zod returns { value: ... } wrapper
+					context.body = decoded?.value ?? decoded
 				}
 			}
 
@@ -632,8 +671,11 @@ export const createDynamicHandler = (app: AnyElysia) => {
 							.response
 					}
 
-					const responseValidator =
-						validator?.createResponse?.()?.[status]
+					const responseValidator = pickResponseValidator(
+						validator?.createResponse?.(),
+						status,
+						response
+					)
 
 					if (responseValidator?.provider === 'standard')
 						response = await validateStandardSchema(
@@ -654,7 +696,8 @@ export const createDynamicHandler = (app: AnyElysia) => {
 
 								response = temp
 							} catch (error) {
-								if (error instanceof ValidationError) throw error
+								if (error instanceof ValidationError)
+									throw error
 
 								throw new ValidationError(
 									'response',
@@ -710,8 +753,11 @@ export const createDynamicHandler = (app: AnyElysia) => {
 					response = response.response
 				}
 
-				const responseValidator =
-					validator?.createResponse?.()?.[status]
+				const responseValidator = pickResponseValidator(
+					validator?.createResponse?.(),
+					status,
+					response
+				)
 
 				if (responseValidator?.provider === 'standard')
 					response = await validateStandardSchema(

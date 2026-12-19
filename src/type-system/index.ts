@@ -26,6 +26,7 @@ import type {
 
 import {
 	compile,
+	constrain,
 	createType,
 	loadFileType,
 	tryParse,
@@ -125,8 +126,7 @@ export const ElysiaType = {
 	// @ts-ignore
 	String: (property?: ElysiaStringOptions) => Type.String(property),
 	Numeric: (property?: NumberOptions) => {
-		const schema = Type.Number(property)
-		const compiler = compile(schema)
+		const compiler = compile(constrain(Type.Number(property), property))
 
 		return t
 			.Transform(
@@ -174,8 +174,7 @@ export const ElysiaType = {
 	},
 
 	Integer: (property?: IntegerOptions): TInteger => {
-		const schema = Type.Integer(property)
-		const compiler = compile(schema)
+		const compiler = compile(constrain(Type.Integer(property), property))
 
 		return t
 			.Transform(
@@ -264,8 +263,7 @@ export const ElysiaType = {
 	},
 
 	BooleanString: (property?: SchemaOptions) => {
-		const schema = Type.Boolean(property)
-		const compiler = compile(schema)
+		const compiler = compile(constrain(Type.Boolean(property), property))
 
 		return t
 			.Transform(
@@ -281,7 +279,7 @@ export const ElysiaType = {
 				)
 			)
 			.Decode((value) => {
-				if (typeof value === 'string') return value === 'true'
+				if (typeof value === 'string') value = value === 'true'
 
 				if (value !== undefined && !compiler.Check(value))
 					throw compiler.Error(value)
@@ -425,14 +423,6 @@ export const ElysiaType = {
 		const schema = t.Array(children, options)
 		const compiler = compile(schema)
 
-		const decode = (value: string) => {
-			// has , (as used in nuqs)
-			if (value.indexOf(',') !== -1)
-				return compiler.Decode(value.split(','))
-
-			return compiler.Decode([value])
-		}
-
 		return t
 			.Transform(
 				t.Union(
@@ -448,29 +438,34 @@ export const ElysiaType = {
 				)
 			)
 			.Decode((value) => {
-				if (Array.isArray(value)) {
-					let values = <unknown[]>[]
-
-					for (let i = 0; i < value.length; i++) {
-						const v = value[i]
-						if (typeof v === 'string') {
-							const t = decode(v)
-							if (Array.isArray(t)) values = values.concat(t)
-							else values.push(t)
-
-							continue
-						}
-
-						values.push(v)
-					}
-
-					return values
-				}
-
-				if (typeof value === 'string') return decode(value)
+				const items: unknown =
+					typeof value === 'string' ? [value] : value
 
 				// Is probably transformed, unable to check schema
-				return value
+				if (!Array.isArray(items)) return value
+
+				const values = <unknown[]>[]
+				let hasString = false
+
+				for (const item of items) {
+					if (typeof item !== 'string') {
+						values.push(item)
+						continue
+					}
+
+					hasString = true
+
+					// has "," (nuqs)
+					for (const part of item.split(',')) values.push(part)
+				}
+
+				// Already decoded
+				if (!hasString) return value
+
+				// Array constraints apply to every value of the key together
+				if (!compiler.Check(values)) throw compiler.Error(values)
+
+				return compiler.Decode(values)
 			})
 			.Encode((value) => {
 				let original

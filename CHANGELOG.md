@@ -1,3 +1,23 @@
+# 1.4.34 - 19 Dec 2026
+Advisory:
+- GHSA-rx5h-rxx2-7x7r: preserve response validation for generator routes
+- GHSA-mvxc-m8w6-9q33: harden WebSocket message parsing
+- GHSA-4jj4-gv6r-5g26: enforce `const` and `enum` on coerced number and boolean
+
+Bug fix:
+- 500 on route params with default eg. `t.Number()` and `t.Boolean()` on Bun 1.5.0 (regression from 1.4.31)
+- 422 in dynamic mode from generator with response schema with return as `Response`, `ReadableStream`
+- decode header schema in dynamic mode, coerced and constraint now work
+- match behavior form a query array given one invalid value (`?state=bogus` for `t.Array(t.UnionEnum([...]))`) with 422, instead of a plain text 422 with `aot` and 500 without
+- repeated query key using comma was treated as 1 array so the constraint doesn't work
+- match behavior for a query array in brackets (`?a=[1,2]`)
+- a query array value that only starts with a bracket (`?a=[wip] fix`) is kept as-is
+
+Change:
+- chunks of a generator route are cleaned with the response schema: for `sse()` the schema describes the payload (`t.Object({ data })`), a schema that describes the data alone drops it
+- `status()` yielded from a generator is now the response when yielded first, otherwise its body is the last chunk and the stream ends
+- a WebSocket route with `body: t.String()` now receives a text frame as it was sent, without parsing
+
 # 1.4.33 - 19 Dec 2026
 Advisory:
 - GHSA-g76c-h378-xrjm: preserve macro hooks listed after a disabled macro

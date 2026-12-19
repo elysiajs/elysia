@@ -46,9 +46,9 @@ import {
 	applySchemaDefaults,
 	cloneSchemaInput,
 	getCookieValidator,
+	getQueryArrayKeys,
 	getSchemaProperties,
 	getSchemaValidator,
-	hasElysiaMeta,
 	hasType,
 	isUnion,
 	unwrapImportSchema
@@ -360,7 +360,11 @@ const composeValidationFactory = ({
 			code += 'break\n'
 		}
 
-		return code + '}'
+		// a generator is cleaned chunk by chunk as it streams
+		return (
+			code +
+			`}else if(typeof ${name}?.next==='function')${name}['~chunk']=validator.response\n`
+		)
 	}
 })
 
@@ -741,7 +745,8 @@ export const composeHandler = ({
 
 		const options = cookieMeta
 			? `{secrets:${
-					cookieMeta.secrets !== undefined && cookieMeta.secrets !== null
+					cookieMeta.secrets !== undefined &&
+					cookieMeta.secrets !== null
 						? typeof cookieMeta.secrets === 'string'
 							? JSON.stringify(cookieMeta.secrets)
 							: '[' +
@@ -782,29 +787,10 @@ export const composeHandler = ({
 	}
 
 	if (hasQuery) {
-		let arrayProperties: Record<string, true> = {}
-		let objectProperties: Record<string, true> = {}
-		let hasArrayProperty = false
-		let hasObjectProperty = false
-
-		if (validator.query?.schema) {
-			const schema = unwrapImportSchema(validator.query?.schema)
-			const properties = getSchemaProperties(schema)
-
-			if (properties) {
-				for (const [key, value] of Object.entries(properties)) {
-					if (hasElysiaMeta('ArrayQuery', value as TSchema)) {
-						arrayProperties[key] = true
-						hasArrayProperty = true
-					}
-
-					if (hasElysiaMeta('ObjectString', value as TSchema)) {
-						objectProperties[key] = true
-						hasObjectProperty = true
-					}
-				}
-			}
-		}
+		const { array: arrayProperties, object: objectProperties } =
+			getQueryArrayKeys(validator.query?.schema)
+		const hasArrayProperty = arrayProperties !== undefined
+		const hasObjectProperty = objectProperties !== undefined
 
 		fnLiteral +=
 			'if(c.qi===-1){' +
@@ -1333,8 +1319,10 @@ export const composeHandler = ({
 		}
 
 		if (validator.params) {
+			// Bun's `request.params` doesn't allow a property to be
+			// redefined, defaults are applied to a copy
 			if (validator.params.hasDefault)
-				fnLiteral += `c.params=applySchemaDefaults(validator.params,c.params,true)\n`
+				fnLiteral += `c.params=applySchemaDefaults(validator.params,{...c.params},true)\n`
 
 			if (validator.params.provider === 'standard') {
 				fnLiteral +=
@@ -1439,8 +1427,7 @@ export const composeHandler = ({
 					type: 'body',
 					normalize
 				})
-				if (cleanBody)
-					fnLiteral += `c.body=cloneSchemaInput(c.body)\n`
+				if (cleanBody) fnLiteral += `c.body=cloneSchemaInput(c.body)\n`
 				fnLiteral += cleanBody
 
 				fnLiteral += `c.body=applySchemaDefaults(validator.body,c.body)\n`

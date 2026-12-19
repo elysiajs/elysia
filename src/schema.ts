@@ -2091,3 +2091,21 @@ export const unwrapImportSchema = (schema: TSchema): TSchema =>
 	schema.$defs[schema.$ref][Kind] === 'Object'
 		? schema.$defs[schema.$ref]
 		: schema
+
+export function getQueryArrayKeys(schema: TSchema | undefined) {
+	let array: Record<string, true> | undefined
+	let object: Record<string, true> | undefined
+
+	const properties = getSchemaProperties(
+		schema && unwrapImportSchema(schema)
+	)
+
+	if (properties)
+		for (const [key, value] of Object.entries(properties)) {
+			if (hasElysiaMeta('ArrayQuery', value)) (array ??= {})[key] = true
+			if (hasElysiaMeta('ObjectString', value))
+				(object ??= {})[key] = true
+		}
+
+	return { array, object }
+}
