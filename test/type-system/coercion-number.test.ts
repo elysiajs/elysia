@@ -1,7 +1,13 @@
 import { Elysia, t } from '../../src'
 import { describe, it, expect } from 'bun:test'
+import { Value } from '@sinclair/typebox/value'
 
 describe('Coercion - Numeric -> Number', () => {
+	it('retains creation defaults for formatted numeric strings', () => {
+		expect(Value.Create(t.Numeric())).toBe(0)
+		expect(Value.Create(t.Integer())).toBe(0)
+	})
+
 	it('work', async () => {
 		const app = new Elysia().get(
 			'/:entityType',
