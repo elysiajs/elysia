@@ -3,6 +3,7 @@ import { AnyElysia, Cookie } from './index'
 import { TransformDecodeError } from '@sinclair/typebox/value'
 import {
 	Kind,
+	TransformKind,
 	TypeBoxError,
 	type TAnySchema,
 	type TSchema
@@ -208,6 +209,60 @@ const createReport = ({
 			}
 		}
 	}
+}
+
+// I have nothing but my burger and I want nothing more
+const canSkipDefaults = (schema: TSchema): boolean => {
+	// These keywords can supply defaults outside the properties visited below.
+	if (
+		'default' in schema ||
+		schema.patternProperties ||
+		schema.allOf ||
+		schema.oneOf ||
+		(schema.anyOf && schema[Kind] !== 'Union')
+	)
+		return false
+
+	switch (schema[Kind]) {
+		case 'Object':
+			return (
+				typeof schema.additionalProperties !== 'object' &&
+				Object.getOwnPropertyNames(schema.properties).every((key) =>
+					canSkipDefaults(schema.properties[key])
+				)
+			)
+		case 'Array':
+			return canSkipDefaults(schema.items)
+		case 'Union':
+			return schema.anyOf.every((member: TSchema) => {
+				// Coercion defaults support Value.Create, but 0 and false
+				// cannot pass the string branch when input is missing.
+				if (TransformKind in schema && member[Kind] === 'String') {
+					if (member.format === 'boolean' && member.default === false)
+						return true
+					if (
+						member.default === 0 &&
+						(member.format === 'numeric' || member.format === 'integer')
+					)
+						return true
+				}
+				return canSkipDefaults(member)
+			})
+		case 'String':
+		case 'Number':
+		case 'Integer':
+		case 'Boolean':
+		case 'Literal':
+			return true
+		default:
+			return false
+	}
+}
+
+const composeDefaults = (type: 'query' | 'body', schema: TSchema) => {
+	// Default processing also initializes a missing root object.
+	const guard = canSkipDefaults(schema) ? `if(c.${type}===undefined)` : ''
+	return `${guard}c.${type}=applySchemaDefaults(validator.${type},c.${type})\n`
 }
 
 const composeCleaner = ({
@@ -1357,7 +1412,7 @@ export const composeHandler = ({
 			fnLiteral += cleanQuery
 
 			if (Kind in validator.query?.schema && validator.query.hasDefault)
-				fnLiteral += `c.query=applySchemaDefaults(validator.query,c.query)\n`
+				fnLiteral += composeDefaults('query', validator.query.schema)
 
 			if (validator.query.isOptional)
 				fnLiteral += `if(isNotEmpty(c.query)){`
@@ -1430,7 +1485,7 @@ export const composeHandler = ({
 				if (cleanBody) fnLiteral += `c.body=cloneSchemaInput(c.body)\n`
 				fnLiteral += cleanBody
 
-				fnLiteral += `c.body=applySchemaDefaults(validator.body,c.body)\n`
+				fnLiteral += composeDefaults('body', validator.body.schema)
 
 				if (validator.body.hasTransform || validator.body.isOptional)
 					fnLiteral += hasBodyValue
