@@ -18,7 +18,13 @@ let emptyBooleanString: Readonly<
 		[Type.TBoolean, Type.TCodec<Type.TRefine<Type.TString>, boolean>]
 	>
 >
-export function BooleanString(property?: TSchemaOptions) {
+export function BooleanString(
+	property?: TSchemaOptions
+): Readonly<
+	Type.TUnion<
+		[Type.TBoolean, Type.TCodec<Type.TRefine<Type.TString>, boolean>]
+	>
+> {
 	StringifiedBoolean ??= pureRefine(
 		Decode(
 			Refine(

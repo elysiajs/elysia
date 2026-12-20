@@ -60,4 +60,23 @@ describe('TypeSystem - BooleanString', () => {
 		const res3 = await app.handle('/?value=aight')
 		expect(res3.status).toBe(422)
 	})
+
+	it('infers an optional query field as boolean | undefined', async () => {
+		const app = new Elysia().get(
+			'/typed',
+			{
+				query: t.Object({
+					flag: t.Optional(t.BooleanString())
+				})
+			},
+			({ query }) => {
+				const flag: boolean | undefined = query.flag
+				return flag ?? false
+			}
+		)
+
+		const res = await app.handle('/typed?flag=true')
+		expect(res.status).toBe(200)
+		expect(await res.text()).toBe('true')
+	})
 })
