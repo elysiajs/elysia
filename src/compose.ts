@@ -810,7 +810,17 @@ export const composeHandler = ({
 			'}'
 	}
 
-	const isAsyncHandler = typeof handler === 'function' && isAsync(handler)
+	// A non-async handler can still return a promise it stored in a variable
+	// (`const result = load(); return result`), which source matching in
+	// isAsync cannot see. When the result is about to be validated or passed
+	// to afterHandle/mapResponse hooks, await it either way; awaiting a
+	// plain value is harmless.
+	const isAsyncHandler =
+		typeof handler === 'function' &&
+		(isAsync(handler) ||
+			!!validator.response ||
+			!!hooks.afterHandle?.length ||
+			!!hooks.mapResponse?.length)
 
 	const saveResponse =
 		hasTrace || hooks.afterResponse?.length
@@ -823,7 +833,9 @@ export const composeHandler = ({
 		responseKeys.length === 0 ||
 		(responseKeys.length === 1 && responseKeys[0] === '200')
 	const isAsyncBeforeHandle = (hook: HookContainer) =>
-		isAsync(hook) || hook.fn.toString().includes('[native code]')
+		isAsync(hook) ||
+		!!validator.response ||
+		hook.fn.toString().includes('[native code]')
 
 	// derive and resolve are merged into context, a promise merged as-is
 	// contributes nothing, so the result is awaited at runtime when it is one
@@ -843,6 +855,11 @@ export const composeHandler = ({
 		!!hooks.transform?.some(mayResolveLater) ||
 		!!hooks.beforeHandle?.some(mayResolveLater) ||
 		!!hooks.afterHandle?.some(isAsync) ||
+		// afterHandle sites emit `await` when a response validator is set,
+		// even for a sync hook, so the composed handler must be async then
+		// too. A static (non-function) handler leaves isAsyncHandler false,
+		// which would otherwise generate `await` in a non-async function.
+		(!!validator.response && !!hooks.afterHandle?.length) ||
 		!!hooks.beforeHandle?.some(isAsyncBeforeHandle) ||
 		!!hooks.transform?.some(isAsync) ||
 		!!hooks.mapResponse?.some(isAsync) ||
@@ -1738,11 +1755,11 @@ export const composeHandler = ({
 								fnLiteral += `c.response=c.responseValue=be\n`
 
 								if (!returning) {
-									fnLiteral += isAsync(hook.fn)
+									fnLiteral += (isAsync(hook.fn) || !!validator.response)
 										? `await e.afterHandle[${i}](c, be)\n`
 										: `e.afterHandle[${i}](c, be)\n`
 								} else {
-									fnLiteral += isAsync(hook.fn)
+									fnLiteral += (isAsync(hook.fn) || !!validator.response)
 										? `af=await e.afterHandle[${i}](c)\n`
 										: `af=e.afterHandle[${i}](c)\n`
 
@@ -1854,13 +1871,13 @@ export const composeHandler = ({
 				const endUnit = reporter.resolveChild(hook.fn.name)
 
 				if (!returning) {
-					fnLiteral += isAsync(hook.fn)
+					fnLiteral += (isAsync(hook.fn) || !!validator.response)
 						? `await e.afterHandle[${i}](c)\n`
 						: `e.afterHandle[${i}](c)\n`
 
 					endUnit()
 				} else {
-					fnLiteral += isAsync(hook.fn)
+					fnLiteral += (isAsync(hook.fn) || !!validator.response)
 						? `af=await e.afterHandle[${i}](c)\n`
 						: `af=e.afterHandle[${i}](c)\n`
 
