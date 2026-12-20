@@ -121,15 +121,15 @@ export function numericString(
 
 // `base` or its string form: the string decodes to a value `base` never
 // checks, so `allows` does
-export function coerced<Value>(
+export function coerced<Value, TBase extends TSchema, TString extends TSchema>(
 	tag: ELYSIA_TYPES[keyof ELYSIA_TYPES],
-	base: TSchema,
-	stringBranch: TSchema,
+	base: TBase,
+	stringBranch: TString,
 	meta: object | undefined,
 	decode: (value: string) => Value,
 	allows: (value: Value) => boolean,
 	message: string
-) {
+): Readonly<Type.TUnion<[TBase, TString]>> {
 	const node: any = Refine(
 		Union([base, stringBranch] as any, meta as any),
 		(value) => typeof value !== 'string' || allows(decode(value)),
