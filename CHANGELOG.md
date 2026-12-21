@@ -207,6 +207,7 @@ Improvement:
 
 Bug fix:
 
+- a repeated query array key only split commas in its first value: `?ids=1&ids=2,3` gave `['1', '2,3']`, a 422 for a numeric array, instead of `['1', '2', '3']`
 - `normalize: false` with a Standard Schema merged into a TypeBox slot: a union lost the keys of its later members, an unknown key next to a codec (`t.Date`, a coerced number) was accepted instead of `422`, and `headers` / `cookie` rejected every request carrying one the schema doesn't declare. Each now behaves as without the Standard Schema
 - a schema used both as a body union's member and inside another member (`t.Union([t.Object({ n }), n])`) was not coerced at the root
 - an `Error` with a `status` and an object or `Response` `.response` (an HTTP client's failure, such as axios or a fetch wrapper) served that `.response` as the body: the upstream body, upstream headers and set-cookie, and the outgoing `Authorization` header reached the client, on HTTP and WebSocket, in development and on a production 4xx. It now answers with its status and message as documented (masked on a production 5xx); a string `.response` is still served

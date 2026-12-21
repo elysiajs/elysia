@@ -200,20 +200,17 @@ function processKeyValuePair(
 				try {
 					finalValue = JSON.parse(finalValue) as any
 				} catch {}
-			} else if (
-				currentValue === undefined &&
-				!isObject &&
-				rawValue.indexOf(',') !== -1
-			)
+			} else if (!isObject && rawValue.indexOf(',') !== -1)
 				finalValue = splitRawParts(rawValue, flags) as any
 
 			if (currentValue === undefined) {
 				result[finalKey] = Array.isArray(finalValue)
 					? finalValue
 					: [finalValue]
-			} else if (Array.isArray(currentValue))
-				currentValue.push(finalValue)
-			else result[finalKey] = [currentValue, finalValue]
+			} else if (Array.isArray(finalValue))
+				for (let i = 0; i < finalValue.length; i++)
+					currentValue.push(finalValue[i])
+			else currentValue.push(finalValue)
 		}
 	} else if (object?.[finalKey] && finalValue.charCodeAt(0) === 123) {
 		try {

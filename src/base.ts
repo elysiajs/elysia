@@ -208,16 +208,18 @@ const isFn = (v: unknown): v is Function => typeof v === 'function'
 
 const useNodesBuffer: ChainNode[] = []
 
-// instance -> key of each registration on its chain, own and propagated ->
-// the registration node it came from (a same-name twin's is another one).
-// Made by the first key the instance holds: an instance with none has no map
+// Hooks each instance already has, by `ChainNode.key`. When a named plugin
+// arrives again through another plugin, `.use()` finds its hooks here and
+// doesn't run them twice. The node tells the same plugin instance from another
+// one with the same name
 const chainKeys = new WeakMap<object, Map<string, ChainNode>>()
 
-// named instance -> its key prefix and the registrations it has named, see
-// `ChainNode.key`
+// Makes `ChainNode.key` for a named plugin: `p` is its hash, `n` counts the
+// hooks named so far, so the same plugin built twice gets the same keys
 const keyCounters = new WeakMap<object, { p: string; n: number }>()
 
-// instance -> named plugins whose `request` hooks it holds: once per app
+// Named plugins (by hash) whose `request` hooks each instance already has, as
+// those are installed only once per app
 const requestOrigins = new WeakMap<object, Set<number>>()
 
 // stand-ins for a sealed route's owner, which would otherwise stay in memory
