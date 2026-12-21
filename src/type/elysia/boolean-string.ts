@@ -12,13 +12,15 @@ import { coerced } from './numeric'
 import { StringType } from './string'
 import { Union } from './union'
 
-let StringifiedBoolean: Type.TCodec<Type.TRefine<Type.TString>, boolean>
-let emptyBooleanString: Readonly<
-	Type.TUnion<
-		[Type.TBoolean, Type.TCodec<Type.TRefine<Type.TString>, boolean>]
-	>
+type BooleanStringSchema = Type.TUnion<
+	[Type.TBoolean, Type.TCodec<Type.TRefine<Type.TString>, boolean>]
 >
-export function BooleanString(property?: TSchemaOptions) {
+
+let StringifiedBoolean: Type.TCodec<Type.TRefine<Type.TString>, boolean>
+let emptyBooleanString: Readonly<BooleanStringSchema>
+export function BooleanString(
+	property?: TSchemaOptions
+): Readonly<BooleanStringSchema> {
 	StringifiedBoolean ??= pureRefine(
 		Decode(
 			Refine(

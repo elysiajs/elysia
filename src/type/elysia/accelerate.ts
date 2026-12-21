@@ -1,6 +1,14 @@
-import type { StandardJSONSchemaV1Like } from '../types'
+import type { Type } from 'typebox'
 
-export function Accelerate(schema: StandardJSONSchemaV1Like) {
+import type { StandardJSONSchemaV1Like, StandardSchemaV1Like } from '../types'
+
+export function Accelerate<Schema extends StandardJSONSchemaV1Like>(
+	schema: Schema
+): Type.TUnsafe<
+	Schema extends StandardSchemaV1Like
+		? NonNullable<Schema['~standard']['types']>['output']
+		: unknown
+> {
 	const raw =
 		// @ts-expect-error
 		schema.toJSONSchema?.() ??
