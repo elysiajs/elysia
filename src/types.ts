@@ -3075,9 +3075,8 @@ export type DeriveResponse<Derivative> = 0 extends 1 & Derivative
 /**
  * Merge two `Metadata` whose hooks all apply. `&` would intersect what both
  * sides respond with at a status, and their `~error`, which must union.
- * `base.ts` keeps a copy for `.use()`
  */
-type MergeMetadata<
+export type MergeMetadata<
 	A extends MetadataBase,
 	B extends MetadataBase
 > = {} extends A['response']
@@ -4135,11 +4134,44 @@ export type WrapFn<
 	app: AnyElysia
 ) => Callback
 
-type RouteHookCapture = {
+export type IgnoresApp<Factory> = Factory extends (...a: infer A) => any
+	? A extends []
+		? true
+		: false
+	: false
+
+export type NotTheParent = {
+	'~notTheParent': true
+}
+
+export type RouteHookCapture = {
 	beforeHandle?: unknown
 	afterHandle?: unknown
 	error?: unknown
 }
+
+export type WSHookCapture = {
+	beforeHandle?: unknown
+	error?: unknown
+}
+
+export type HookObjectKey =
+	| keyof InputSchema
+	| 'detail'
+	| 'parse'
+	| 'transform'
+	| 'derive'
+	| 'beforeHandle'
+	| 'afterHandle'
+	| 'mapResponse'
+	| 'afterResponse'
+	| 'error'
+	| 'trace'
+	| 'tags'
+
+export type UnknownHookKey<Key extends PropertyKey> = [Key] extends [never]
+	? unknown
+	: { [K in NoInfer<Key>]: never }
 
 // A hook object that names at least one lifecycle hook
 type LifecycleHookObject =

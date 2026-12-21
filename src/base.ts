@@ -182,7 +182,14 @@ import type {
 	ScopedHookReturn,
 	ScopedMapDeriveReturn,
 	LegacyScope,
-	GuardHookSingleton
+	GuardHookSingleton,
+	MergeMetadata,
+	IgnoresApp,
+	NotTheParent,
+	RouteHookCapture,
+	WSHookCapture,
+	HookObjectKey,
+	UnknownHookKey
 } from './types'
 import type { ElysiaStatus } from './error'
 import { internalServerErrorResponse } from './error'
@@ -195,100 +202,28 @@ import {
 
 export type AnyElysia = Elysia<any, any, any, any, any, any, any, any>
 
-/**
- * Merge two `Metadata` whose hooks all apply. `&` would intersect what both
- * sides respond with at a status, and their `~error`, which must union.
- * Same as in `types.ts`, kept off its public module
- */
-type MergeMetadata<
-	A extends MetadataBase,
-	B extends MetadataBase
-> = {} extends A['response']
-	? A & B
-	: {} extends B['response']
-		? A & B
-		: Omit<A & B, 'response'> & {
-				response: UnionResponseStatus<A['response'], B['response']>
-			}
-
-// A factory declaring no parameter: one declaring one, even optional, is
-// handed the parent
-type IgnoresApp<Factory> = Factory extends (...a: infer A) => any
-	? A extends []
-		? true
-		: false
-	: false
-
-// What `.use()` types an async factory's parameter as when the factory takes
-// none, so one declaring a parameter, even an optional one, falls through to
-// the overload that hands it the parent. A `type`, not an `interface`: a
-// consumer's d.ts prints it inline, where an unexported interface can't be
-// named (TS4023)
-type NotTheParent = {
-	'~notTheParent': true
-}
-
-// Same as in `types.ts`, kept off its public module
-type RouteHookCapture = {
-	beforeHandle?: unknown
-	afterHandle?: unknown
-	error?: unknown
-}
-
-// A WebSocket route's own `beforeHandle` and `error` hooks, captured like
-// `RouteHookCapture`
-type WSHookCapture = {
-	beforeHandle?: unknown
-	error?: unknown
-}
-
-// Keys a route's hook object can have besides its macros'. `derive` and
-// `trace` run on a route too (`trace` needs `.use(trace())`), though
-// `LocalHook` doesn't type them
-type HookObjectKey =
-	| keyof InputSchema
-	| 'detail'
-	| 'parse'
-	| 'transform'
-	| 'derive'
-	| 'beforeHandle'
-	| 'afterHandle'
-	| 'mapResponse'
-	| 'afterResponse'
-	| 'error'
-	| 'trace'
-	| 'tags'
-
-// `Input` takes in the whole hook object once it names a schema, macro or
-// lifecycle key, which turns off the excess property check: a key left over
-// is a typo. The verbs work the keys out once, in a defaulted type parameter
-// (`NoInfer`: never from the hook object), so a valid hook object adds
-// nothing to the parameter
-type UnknownHookKey<Key extends PropertyKey> = [Key] extends [never]
-	? unknown
-	: { [K in NoInfer<Key>]: never }
-
 const { isArray } = Array
 const { assign } = Object
 const isFn = (v: unknown): v is Function => typeof v === 'function'
 
 const useNodesBuffer: ChainNode[] = []
+
 // instance -> key of each registration on its chain, own and propagated ->
 // the registration node it came from (a same-name twin's is another one).
 // Made by the first key the instance holds: an instance with none has no map
 const chainKeys = new WeakMap<object, Map<string, ChainNode>>()
+
 // named instance -> its key prefix and the registrations it has named, see
 // `ChainNode.key`
 const keyCounters = new WeakMap<object, { p: string; n: number }>()
+
 // instance -> named plugins whose `request` hooks it holds: once per app
 const requestOrigins = new WeakMap<object, Set<number>>()
+
 // stand-ins for a sealed route's owner, which would otherwise stay in memory
 const foreignOwner = {} as AnyElysia
 const foreignScopeOwner = { '~scopeChild': true } as AnyElysia
 
-// a `hoc` entry's plugin: its registrant's hash, or an unnamed registration
-// whose plugin is set once, by the first named plugin it passes through.
-// A registration made with a context listener carries it here, with its wrap
 type HocOrigin =
 	| number
 	| {
@@ -319,12 +254,7 @@ interface HocIndex {
 	m: HocMap
 }
 
-const addHoc = (
-	m: HocMap,
-	fn: WrapFn<any>,
-	reg: HocOrigin,
-	sync?: boolean
-) => {
+const addHoc = (m: HocMap, fn: WrapFn<any>, reg: HocOrigin, sync?: boolean) => {
 	if (!m.has(fn)) return m.set(fn, reg), true
 
 	const origin = hocOriginOf(reg)
@@ -352,32 +282,28 @@ const addHoc = (
 			: (set.add(origin), true)
 }
 
-// registers nothing: every value is nullish or an empty array. A hollow node
-// takes no key, so it shifts no ordinal and installs nothing
 const hasHook = (v: unknown) => v != null && (!isArray(v) || v.length > 0)
 
-const stripDangerous = (obj: Record<string, any>) => {
+function stripDangerous(obj: Record<string, any>) {
 	for (const key of dangerousKeys) delete obj[key]
 }
 
 const duplicateMacroError = (name: string) =>
 	new Error(`[Elysia] Macro "${name}" can be only define once`)
 
-const hollow = (added: object) => {
+function hollow(added: object) {
 	for (const key in added)
 		if (key !== 'schema' && hasHook((added as any)[key])) return false
 
 	return true
 }
 
-const mergeExtCallbacks = <T>(target: T[] | undefined, incoming: T[]) => {
+function mergeExtCallbacks<T>(target: T[] | undefined, incoming: T[]) {
 	if (!target) return incoming.slice()
 
 	let seen = extCallbackIndexes.get(target) as Set<unknown> | undefined
 	if (!seen) extCallbackIndexes.set(target, (seen = new Set()))
 
-	// `seen` holds only entries of `target`, so never more than its indexed
-	// prefix: from `seen.size` on covers every entry pushed since
 	for (let i = seen.size; i < target.length; i++) seen.add(target[i])
 
 	for (const fn of incoming)
@@ -389,7 +315,7 @@ const mergeExtCallbacks = <T>(target: T[] | undefined, incoming: T[]) => {
 	return target
 }
 
-const markStoredSingletons = (table: object | undefined, source: object) => {
+function markStoredSingletons(table: object | undefined, source: object) {
 	if (!table) return
 
 	for (const key in source)
@@ -423,10 +349,7 @@ const isSchemaValue = (value: unknown) => {
 	// A Standard Schema can also be a function.
 	if (typeof value !== 'object' && !isFn(value)) return false
 
-	return (
-		isSingleSchema(value) ||
-		isFn((value as { Check?: unknown }).Check)
-	)
+	return isSingleSchema(value) || isFn((value as { Check?: unknown }).Check)
 }
 
 const snapshotHook = <T extends Record<string, any> | undefined>(
@@ -459,28 +382,14 @@ const toModel = (key: string, value: AnySchema) => {
 	return value
 }
 
-// Any other value would register as local: a 1.x `'scoped'` auth hook or
-// guard silently stops guarding the parent
-const assertScope = (scope: unknown) => {
-	if (
-		scope !== undefined &&
-		scope !== 'local' &&
-		scope !== 'plugin' &&
-		scope !== 'global'
-	)
-		throw new Error(
-			`[Elysia] Invalid hook scope ${JSON.stringify(scope)}, expected 'local', 'plugin' or 'global' (1.x 'scoped' is 'plugin')`
-		)
-}
-
 let warnedLegacyScope = false
 
 // 1.x `{ as }` hook options, still accepted
-const legacyScope = ({ as }: { as?: string }) => {
+function legacyScope({ as }: { as?: string }) {
 	if (!warnedLegacyScope) {
 		warnedLegacyScope = true
 		console.warn(
-			"[Elysia] { as: scope } is deprecated, pass the scope as the first argument instead ('scoped' is now 'plugin')"
+			'[Elysia] { as: scope } is deprecated, use literal string instead'
 		)
 	}
 
@@ -501,21 +410,14 @@ const hasHookKeys = (value: object) => {
 	return false
 }
 
-// 1.x `resolve` is gone: left in a hook it is never installed, so an auth
-// gate written as `resolve` silently stops guarding. Only its 1.x shape (a
-// function or a list of them) is refused: a macro the app named `resolve`
-// may be defined after its first use, and takes its option as a value
-const assertNoResolve = (
+function assertNoResolve(
 	hook: Record<string, unknown>,
 	where: string,
 	macro?: object
-) => {
+) {
 	const resolve = hook.resolve
 
-	if (
-		(isFn(resolve) || isArray(resolve)) &&
-		!(macro && 'resolve' in macro)
-	)
+	if ((isFn(resolve) || isArray(resolve)) && !(macro && 'resolve' in macro))
 		throw new Error(
 			`[Elysia] ${where}: "resolve" was removed in 2.0, use "derive" instead`
 		)
@@ -535,13 +437,8 @@ function assertHookShape(
 		if (key === 'response' && isPlainObject(value)) {
 			let isStatusMap = true
 
-			// `default`, OpenAPI's "any other status", is documentation: no
-			// response is validated with it
 			for (const status in value)
-				if (
-					(status !== 'default' && isNaN(+status)) ||
-					!isSchemaValue(value[status])
-				) {
+				if (isNaN(+status) || !isSchemaValue(value[status])) {
 					isStatusMap = false
 					break
 				}
@@ -550,20 +447,13 @@ function assertHookShape(
 		}
 
 		throw new Error(
-			`[Elysia] ${where}: "${key}" is not a schema — use t.Object({ ... })`
+			`[Elysia] ${where}: "${key}" is not a schema — use t.Object({ ... })${key === 'response' ? ' or { 200: schema }' : ''}`
 		)
 	}
 
 	assertNoResolve(hook, where, macro)
 }
 
-/**
- * Every key a single route must answer to, in registration order.
- *
- * `registerLoose` is the caller's call, not this helper's: HTTP gates it on
- * `canRegisterLoose` because its lookup retries the trailing slash, while WS
- * has no such retry and must own both directions outright
- */
 function expandPaths(
 	path: string,
 	needsEncode: boolean,
@@ -573,6 +463,7 @@ function expandPaths(
 	// Bun always percent-encodes the request target, so a path that
 	// needs encoding is only ever reachable by its encoded twin
 	const variants = [path]
+
 	if (needsEncode) {
 		const encoded = encodeURI(path)
 		if (encoded !== path) variants.push(encoded)
@@ -865,9 +756,11 @@ export class Elysia<
 					} as Partial<AppHook>,
 					'local'
 				)
-				;(this['~hookChain'] as unknown as ChainNode & {
-					pinned?: true
-				}).pinned = true
+				;(
+					this['~hookChain'] as unknown as ChainNode & {
+						pinned?: true
+					}
+				).pinned = true
 			}
 		} else this['~Prefix'] = undefined as any
 	}
@@ -1133,8 +1026,6 @@ export class Elysia<
 		}
 
 		this.#assertTableMutable(field === 'store' ? 'state' : 'decorate')
-		// the keys `mergeDeep` skips: an own `__proto__` in either table turns
-		// a spread or assign copy of it, or the context prototype, into a swap
 		if (dangerousKeys.has(name)) return this
 
 		const ext = this.#ext
@@ -1157,9 +1048,8 @@ export class Elysia<
 					const existing = target[name]
 
 					// `mergeDeep` returns the target unchanged when either side
-					// is not a plain object (primitive/null/array/class-like),
-					// so a cross-kind `override` would silently no-op. When the
-					// kinds are incompatible, replace instead of merge.
+					// is not a plain object,
+					// When the type isn't match, replace instead of merge.
 					target[name] =
 						isObject(existing) && isObject(value)
 							? mergeDeep(
@@ -1177,8 +1067,6 @@ export class Elysia<
 
 				if (fresh) {
 					assign(target, value)
-					// the keys `mergeDeep` skips on a later call: an own
-					// `__proto__` here would reach the context prototype
 					stripDangerous(target)
 				} else
 					ext[field] = mergeDeep(
@@ -1390,8 +1278,6 @@ export class Elysia<
 		// `{}` falls back to the instance default, like an omitted scope
 		if (scope && typeof scope === 'object')
 			scope = (legacyScope(scope) ?? this['~config']?.as) as EventScope
-
-		assertScope(scope)
 
 		const added: Partial<AppHook> = nullObject()
 		;(added as any)[type] = fn
@@ -2857,11 +2743,7 @@ export class Elysia<
 					}
 				>
 	onError(
-		a:
-			| EventScope
-			| { as: string }
-			| EventFn<'error'>
-			| AnyErrorConstructor,
+		a: EventScope | { as: string } | EventFn<'error'> | AnyErrorConstructor,
 		b?: AnyErrorConstructor | EventFn<'error'> | unknown,
 		c?: EventFn<'error'> | unknown
 	): AnyElysia {
@@ -2877,7 +2759,7 @@ export class Elysia<
 
 			case 2:
 				// Any class counts, Error or not (zod v4 `ZodError`). An arrow has no
-				// prototype, so it fails as a scope here instead of in `instanceof`
+				// prototype, `instanceof` would throw on it
 				return isFn(a) && a.prototype instanceof Object
 					? this.#onErrorClass(a, b)
 					: this.#onBranch(
@@ -4259,8 +4141,6 @@ export class Elysia<
 	}
 
 	#guard(scope: EventScope, hook: Partial<AnyLocalHook>): this {
-		assertScope(scope)
-
 		// Invalid guard schemas would disable every nested route.
 		if (hook)
 			assertHookShape(
@@ -4606,9 +4486,7 @@ export class Elysia<
 
 	group(
 		prefix: string,
-		schemaOrRun:
-			| Partial<AnyLocalHook>
-			| ((group: AnyElysia) => AnyElysia),
+		schemaOrRun: Partial<AnyLocalHook> | ((group: AnyElysia) => AnyElysia),
 		run?: (group: AnyElysia) => AnyElysia
 	) {
 		this.#assertTableMutable('group')
@@ -4938,6 +4816,7 @@ export class Elysia<
 				)
 				hookToGuard(hook)
 			}
+
 			const own: unknown[] = []
 			seen.set(seed, own)
 			const nested: [unknown[], number][] = [
@@ -6026,8 +5905,7 @@ export class Elysia<
 
 		const appHook = this['~hookChain']
 
-		const verb =
-			this['~generation'] === undefined ? 'route' : verbName()
+		const verb = this['~generation'] === undefined ? 'route' : verbName()
 
 		this.#assertMutable(verb in this ? verb : 'route')
 		const row: any[] = [method, path, handler, this]
@@ -6099,7 +5977,8 @@ export class Elysia<
 
 		const routes: InternalRoute[] = []
 		if (table)
-			for (let i = 0; i < table.length; i++) routes.push(routeRow(table, i))
+			for (let i = 0; i < table.length; i++)
+				routes.push(routeRow(table, i))
 
 		// a sealed production app rebuilds the rows on every read
 		if (create || this['~generation'] === undefined || !isProduction())
@@ -8234,9 +8113,7 @@ export class Elysia<
 		return Elysia.#walkSchemaSlots(h, (v) => {
 			if (typeof v === 'string') v = models?.[v]
 			return (
-				!!v &&
-				typeof v === 'object' &&
-				('~kind' in v || '~elyAcl' in v)
+				!!v && typeof v === 'object' && ('~kind' in v || '~elyAcl' in v)
 			)
 		})
 	}
@@ -8518,14 +8395,13 @@ export class Elysia<
 					const candidate = ((macroScope?.get(i) as AnyElysia) ??
 						(owner[i] as AnyElysia) ??
 						this) as AnyElysia
-					const localRoot = (
-						candidate === (this as unknown as AnyElysia)
-							? this
-							: localMacroRoot(
-									candidate,
-									this as unknown as AnyElysia
-								)
-					) as unknown as { '~ext'?: { macro?: unknown } }
+					const localRoot = (candidate ===
+					(this as unknown as AnyElysia)
+						? this
+						: localMacroRoot(
+								candidate,
+								this as unknown as AnyElysia
+							)) as unknown as { '~ext'?: { macro?: unknown } }
 
 					if (
 						!localRoot['~ext']?.macro &&

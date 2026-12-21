@@ -2,33 +2,15 @@ import { describe, expect, it } from 'bun:test'
 import { resolve } from 'node:path'
 import { Elysia } from '../../src'
 
-// An unrecognised scope used to register the hook as local, so a plugin's
-// 1.x-style `'scoped'` auth hook silently stopped guarding the routes of the
-// app that used it
+// `test/types/lifecycle/hook-scope-literal.ts` covers unknown scopes: types
+// reject them, so nothing checks them at runtime
 describe('hook scope', () => {
-	for (const scope of ['scoped', 'Global', { as: 'bogus' }])
-		it(`rejects ${JSON.stringify(scope)}`, () => {
-			expect(() =>
-				new Elysia().onBeforeHandle(scope as any, () => {})
-			).toThrow('[Elysia] Invalid hook scope')
-
-			expect(() => new Elysia().derive(scope as any, () => ({}))).toThrow(
-				'[Elysia] Invalid hook scope'
-			)
-		})
-
 	// hook methods accept the 1.x `{ as }` object (below), guard does not
-	for (const scope of [
-		{ as: 'scoped' },
-		{ as: 'global' },
-		'scoped',
-		'Global'
-	])
+	for (const scope of [{ as: 'scoped' }, { as: 'global' }])
 		it(`guard rejects ${JSON.stringify(scope)}`, () => {
-			// the object form hits guard's own 1.x migration error first
 			expect(() =>
 				new Elysia().guard(scope as any, { beforeHandle() {} })
-			).toThrow(/Invalid hook scope|was removed in 2\.0/)
+			).toThrow(/was removed in 2\.0/)
 		})
 
 	it('accepts every 2.0 scope', async () => {

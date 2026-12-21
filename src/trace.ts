@@ -207,22 +207,106 @@ function logRejection(result: unknown) {
 		)
 }
 
-class TraceRecorder {
+// `[callback]` is sized for the usual one listener, an empty array grown by
+// `push` is not
+function append(callbacks: Function[] | undefined, callback: Function) {
+	if (!callbacks) return [callback]
+
+	callbacks.push(callback)
+	return callbacks
+}
+
+/** One traced span. A child is this alone, a phase is a `TraceRecorder` */
+class TraceSpan {
 	begun?: TraceStream
-	remaining = 0
-	childIndex = 0
-	groupError: Error | null = null
 	ended = false
 	endTime = 0
 	endError: Error | null = null
-	callbacksBegin?: Function[]
 	callbacksEnd?: Function[]
-	callbacksChild?: Function[]
-	pendingResolve?: (result: TraceProcess<'begin'>) => void
 	endPromise?: Promise<number>
 	endResolve?: (end: number) => void
 	errorPromise?: Promise<Error | null>
 	errorResolve?: (error: Error | null) => void
+
+	// most listeners only take `onStop`: promises are made on first read
+	end() {
+		if (this.endPromise) return this.endPromise
+		if (this.ended) return (this.endPromise = Promise.resolve(this.endTime))
+
+		const { promise, resolve } = Promise.withResolvers<number>()
+		this.endPromise = promise
+		this.endResolve = resolve
+
+		return promise
+	}
+
+	error() {
+		if (this.errorPromise) return this.errorPromise
+		if (this.ended)
+			return (this.errorPromise = Promise.resolve(this.endError))
+
+		const { promise, resolve } = Promise.withResolvers<Error | null>()
+		this.errorPromise = promise
+		this.errorResolve = resolve
+
+		return promise
+	}
+
+	onStop(callback?: Function) {
+		if (callback && !this.ended)
+			this.callbacksEnd = append(this.callbacksEnd, callback)
+
+		return this.end()
+	}
+
+	resolve(error: Error | null = null, at?: number) {
+		if (this.ended) return
+		this.ended = true
+
+		const end = at ?? performance.now()
+
+		this.endTime = end
+		this.endError = error
+
+		const callbacks = this.callbacksEnd
+		if (callbacks) {
+			const detail = { end, error, elapsed: end - this.begun!.begin }
+
+			for (let i = 0; i < callbacks.length; i++)
+				logRejection(callbacks[i](detail))
+		}
+
+		this.endResolve?.(end)
+		this.errorResolve?.(error)
+	}
+}
+
+const childProcess = (
+	span: TraceSpan,
+	{ id, event, name, begin }: TraceStream,
+	index: number
+) => ({
+	id,
+	event,
+	name,
+	begin,
+	get end() {
+		return span.end()
+	},
+	get error() {
+		return span.error()
+	},
+	index,
+	onStop: (callback?: Function) => span.onStop(callback)
+})
+
+class TraceRecorder extends TraceSpan {
+	remaining = 0
+	childIndex = 0
+	groupError: Error | null = null
+	callbacksBegin?: Function[]
+	callbacksChild?: Function[]
+	pendingResolve?: (result: TraceProcess<'begin'>) => void
 	result?: TraceProcess<'begin'>
 	listenFn?: (callback?: Function) => Promise<TraceProcess<'begin'>>
 	childBegin?: (process: TraceStream) => (error?: Error | null) => void
@@ -243,7 +327,8 @@ class TraceRecorder {
 		this.pendingResolve = resolve
 
 		return (this.listenFn = (callback?: Function) => {
-			if (callback) (this.callbacksBegin ??= []).push(callback)
+			if (callback)
+				this.callbacksBegin = append(this.callbacksBegin, callback)
 
 			return promise
 		})
@@ -252,46 +337,27 @@ class TraceRecorder {
 	#result(): TraceProcess<'begin'> {
 		if (this.result) return this.result
 
-		const slot = this
+		const span = this
+		const { id, event, name, begin, total } = this.begun!
 
 		return (this.result = {
-			...this.begun!,
+			id,
+			event,
+			name,
+			begin,
+			total,
 			get end() {
-				return slot.#end()
+				return span.end()
 			},
 			get error() {
-				if (slot.errorPromise) return slot.errorPromise
-				if (slot.ended)
-					return (slot.errorPromise = Promise.resolve(slot.endError))
-
-				const { promise, resolve } =
-					Promise.withResolvers<Error | null>()
-				slot.errorPromise = promise
-				slot.errorResolve = resolve
-
-				return promise
+				return span.error()
 			},
 			onEvent(callback?: Function) {
-				if (callback) (slot.callbacksChild ??= []).push(callback)
+				if (callback)
+					span.callbacksChild = append(span.callbacksChild, callback)
 			},
-			onStop(callback?: Function) {
-				if (callback && !slot.ended)
-					(slot.callbacksEnd ??= []).push(callback)
-
-				return slot.#end()
-			}
+			onStop: (callback?: Function) => span.onStop(callback)
 		} as any)
-	}
-
-	#end() {
-		if (this.endPromise) return this.endPromise
-		if (this.ended) return (this.endPromise = Promise.resolve(this.endTime))
-
-		const { promise, resolve } = Promise.withResolvers<number>()
-		this.endPromise = promise
-		this.endResolve = resolve
-
-		return promise
 	}
 
 	begin(process: TraceStream) {
@@ -330,84 +396,25 @@ class TraceRecorder {
 				})
 
 		const index = this.childIndex++
-		const recorder = this
 
 		return (process: TraceStream) => {
-			const { promise: end, resolve: resolveEnd } =
-				Promise.withResolvers<number>()
-			const { promise: error, resolve: resolveError } =
-				Promise.withResolvers<Error | null>()
-			const callbacksEnd: Function[] = []
+			const span = new TraceSpan()
+			span.begun = process
 
-			const result = {
-				...process,
-				end,
-				error,
-				index,
-				onStop(callback?: Function) {
-					if (callback) callbacksEnd.push(callback)
-
-					return end
-				}
-			} as any
-
+			const result = childProcess(span, process, index)
 			for (let i = 0; i < children.length; i++)
 				logRejection(children[i](result))
 
-			let resolved = false
-			return (err: Error | null = null) => {
-				if (resolved) return
-				resolved = true
+			return (error: Error | null = null) => {
+				if (error && !span.ended) this.groupError = error
 
-				const endAt = performance.now()
-
-				if (err) recorder.groupError = err
-
-				const detail = {
-					end: endAt,
-					error: err,
-					get elapsed() {
-						return endAt - process.begin
-					}
-				}
-
-				for (let i = 0; i < callbacksEnd.length; i++)
-					logRejection(callbacksEnd[i](detail))
-
-				resolveEnd(endAt)
-				resolveError(err)
+				span.resolve(error)
 			}
 		}
 	}
 
-	resolve(error: Error | null = null, at?: number) {
-		if (this.ended) return
-		this.ended = true
-
-		const end = at ?? performance.now()
-
-		if (!error && this.groupError) error = this.groupError
-
-		this.endTime = end
-		this.endError = error
-
-		const callbacks = this.callbacksEnd
-		if (callbacks) {
-			const begun = this.begun!
-			const detail = {
-				end,
-				error,
-				get elapsed() {
-					return end - begun.begin
-				}
-			}
-
-			for (let i = 0; i < callbacks.length; i++)
-				logRejection(callbacks[i](detail))
-		}
-
-		this.endResolve?.(end)
-		this.errorResolve?.(error)
+	override resolve(error: Error | null = null, at?: number) {
+		super.resolve(!error && this.groupError ? this.groupError : error, at)
 	}
 }
 

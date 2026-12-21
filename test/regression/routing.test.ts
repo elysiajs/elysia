@@ -285,15 +285,15 @@ describe('model references', () => {
 		)
 	})
 
-	it('unknown default response ref reports its status key', () => {
+	it('unknown response ref reports its status key', () => {
 		const app = new Elysia().get(
 			'/r',
-			{ response: { default: 'BadRef' as any } },
+			{ response: { 404: 'BadRef' as any } },
 			() => 'x'
 		)
 
 		expect(() => app.compile()).toThrow(/Unknown model reference "BadRef"/)
-		expect(() => app.compile()).toThrow(/response default/)
+		expect(() => app.compile()).toThrow(/response 404/)
 	})
 
 	it('accepts an inline response schema with a `default` property', () => {

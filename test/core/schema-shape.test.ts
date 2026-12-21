@@ -96,48 +96,23 @@ describe('schema shape at registration', () => {
 			).toThrow('[Elysia] GET /bad: "response" is not a schema')
 		})
 
-		it('accepts a `default` keyed record', () => {
-			const app = new Elysia()
-				.model({ user: t.Object({ name: t.String() }) })
-				.get('/d', { response: { default: 'user' } } as any, () => ({
-					name: 'a'
-				}))
+		// a `default` nobody validates broke the map around it: OpenAPI lost
+		// every status, and merging it with another map failed valid responses
+		it('rejects `default`, on its own or beside a status', () => {
+			for (const response of [
+				{ default: t.String() },
+				{ 200: t.String(), default: t.String() }
+			]) {
+				expect(() =>
+					new Elysia().get('/d', { response } as any, () => 'a')
+				).toThrow(
+					'[Elysia] GET /d: "response" is not a schema — use t.Object({ ... }) or { 200: schema }'
+				)
 
-			expect(app.routes.length).toBe(1)
-		})
-
-		// decided for GHSA-rx5h-rxx2-7x7r: `default` is OpenAPI's "any other
-		// status", for documentation only. A status needs its own schema to be
-		// checked, changing this is a behaviour change to announce
-		it('documents with `default`, never validates with it', async () => {
-			const app = new Elysia().get(
-				'/d',
-				{
-					response: {
-						200: t.Object({ name: t.String() }),
-						500: t.Object({ message: t.String() }),
-						default: t.Object({ message: t.String() })
-					}
-				} as any,
-				({ query, status }: any) =>
-					query.own
-						? status(500, { message: 'a', internal: 'b' })
-						: status(418, { message: 'a', internal: 'b' })
-			)
-
-			// its own schema cleans the body
-			expect(
-				await app
-					.handle(new Request('http://localhost/d?own=1'))
-					.then((response) => response.json())
-			).toEqual({ message: 'a' })
-
-			// `default` does not stand in for a status without one
-			expect(
-				await app
-					.handle(new Request('http://localhost/d'))
-					.then((response) => response.json())
-			).toEqual({ message: 'a', internal: 'b' })
+				expect(() => new Elysia().guard({ response } as any)).toThrow(
+					'[Elysia] .guard(): "response" is not a schema'
+				)
+			}
 		})
 	})
 

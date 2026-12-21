@@ -78,3 +78,29 @@ traced.trace('global', () => {})
 traced.trace('scoped', () => {})
 // @ts-expect-error not an EventScope
 app.onParse('scoped', () => {})
+
+// Nothing checks a scope at runtime: an unknown one registers as local, so a
+// 1.x `'scoped'` auth hook would stop guarding the parent
+{
+	const widened: string = 'plugin'
+
+	// @ts-expect-error not an EventScope
+	app.onBeforeHandle('scoped', () => {})
+	// @ts-expect-error not an EventScope
+	app.onBeforeHandle(widened, () => {})
+	// @ts-expect-error not a 1.x scope either
+	app.onBeforeHandle({ as: 'bogus' }, () => {})
+	// @ts-expect-error not an EventScope
+	app.derive('scoped', () => ({}))
+	// @ts-expect-error not an EventScope
+	app.onError('scoped', () => {})
+	// @ts-expect-error not an EventScope
+	app.guard('scoped', { beforeHandle() {} })
+	// @ts-expect-error not an EventScope
+	app.guard(widened, { beforeHandle() {} })
+	// @ts-expect-error not an EventScope
+	new Elysia({ as: 'scoped' })
+	const arrow = () => 1
+	// @ts-expect-error neither a scope nor an error class
+	app.onError(arrow, () => 'x')
+}

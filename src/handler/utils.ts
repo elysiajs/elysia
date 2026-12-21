@@ -176,12 +176,38 @@ export function registerDeriveDisposable(
 	stack.push(release)
 }
 
-async function runAfterHooks(
-	list: readonly ((context: any) => unknown)[],
+type AfterHooks = readonly ((context: any) => unknown)[]
+
+// sync until a hook returns a thenable: usually no Promise is made
+function runAfterHooks(
+	list: AfterHooks,
 	length: number,
 	context: any
-) {
+): Promise<void> | undefined {
 	for (let i = 0; i < length; i++)
+		try {
+			const r = list[i](context)
+			if (isThenable(r))
+				return resumeAfterHooks(r, list, length, context, i + 1)
+		} catch (e) {
+			console.error(e)
+		}
+}
+
+async function resumeAfterHooks(
+	pending: PromiseLike<unknown>,
+	list: AfterHooks,
+	length: number,
+	context: any,
+	i: number
+) {
+	try {
+		await pending
+	} catch (e) {
+		console.error(e)
+	}
+
+	for (; i < length; i++)
 		try {
 			const r = list[i](context)
 			if (isThenable(r)) await r
@@ -190,31 +216,50 @@ async function runAfterHooks(
 		}
 }
 
-export async function drainDeferred(
+export function drainDeferred(
 	context: any,
 	warn?: number | boolean,
-	hooks?: readonly ((context: any) => unknown)[] | null
-) {
-	if (hooks) await runAfterHooks(hooks, hooks.length, context)
+	hooks?: AfterHooks | null
+): Promise<void> | undefined {
+	const pending = hooks && runAfterHooks(hooks, hooks.length, context)
 
-	const queue = context['~afterResponse'] as
-		| ((context: any) => unknown)[]
-		| undefined
+	return pending
+		? pending.then(drainQueue.bind(null, context, warn))
+		: drainQueue(context, warn)
+}
+
+function drainQueue(
+	context: any,
+	warn?: number | boolean
+): Promise<void> | undefined {
+	const queue = context['~afterResponse'] as AfterHooks | undefined
 	if (!queue) return
 
 	const total = queue.length
-	await runAfterHooks(queue, total, context)
+	const pending = runAfterHooks(queue, total, context)
+	if (pending)
+		return pending.then(warnLateDefer.bind(null, queue, total, warn))
 
+	warnLateDefer(queue, total, warn)
+}
+
+function warnLateDefer(
+	queue: AfterHooks,
+	total: number,
+	warn?: number | boolean
+) {
 	if (warn && queue.length !== total)
 		console.warn(
 			'[elysia] defer() called from inside the afterResponse drain is ignored'
 		)
 }
 
-export async function drainDisposables(context: any) {
+export function drainDisposables(context: any): Promise<void> | undefined {
 	const stack = context['~dispose'] as (() => unknown)[] | undefined
-	if (!stack) return
+	if (stack) return releaseDisposables(stack)
+}
 
+async function releaseDisposables(stack: (() => unknown)[]) {
 	try {
 		if (!Array.isArray(stack))
 			throw new TypeError('Invalid disposable stack')
