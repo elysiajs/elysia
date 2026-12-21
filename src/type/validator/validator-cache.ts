@@ -271,8 +271,6 @@ const makeBucket = (c: Coercions, v: BaseTypeBoxValidator): Bucket =>
 		? { k: c, v }
 		: { m: new WeakMap([[c, v]]) }
 
-const bucketHas = (b: Bucket, c: Coercions) => (b.m ? b.m.has(c) : b.k === c)
-
 const bucketGet = (b: Bucket, c: Coercions) =>
 	b.m ? b.m.get(c) : b.k === c ? b.v : undefined
 
@@ -347,9 +345,12 @@ export class TypeBoxValidatorCache {
 
 		const entry = this.#referenceCache.get(schema)
 		const refBucket = getRefBucket(entry, normalize)
-		if (refBucket && bucketHas(refBucket, coercions)) {
-			if (entry!.m) touch(entry!.m, normalize, refBucket)
-			return bucketGet(refBucket, coercions)
+		if (refBucket) {
+			const hit = bucketGet(refBucket, coercions)
+			if (hit !== undefined) {
+				if (entry!.m) touch(entry!.m, normalize, refBucket)
+				return hit
+			}
 		}
 
 		if (meta.special) return
@@ -386,9 +387,7 @@ export class TypeBoxValidatorCache {
 		normalize = '',
 		models?: object
 	) {
-		if (!isCloudflareWorker) {
-			if (this.#gc) clearTimeout(this.#gc)
-
+		if (!isCloudflareWorker && !this.#gc) {
 			// global-scope callback: a closure from this module pins the module
 			// graph under `bun --hot` for gcTime; the arrow is the no-eval fallback
 			this.#gc = setTimeout(

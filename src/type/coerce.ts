@@ -95,6 +95,8 @@ export function coerce(
 		if (options?.rootPropertiesOnly && !isRoot && !isRootProperty)
 			return node
 
+		if (rootOption === true && !isRoot && !options?.emptyString) return node
+
 		memo.set(node, null)
 
 		const kind = node['~kind'] as string | undefined

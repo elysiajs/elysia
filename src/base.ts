@@ -282,6 +282,9 @@ const chainKeys = new WeakMap<object, Map<string, ChainNode>>()
 const keyCounters = new WeakMap<object, { p: string; n: number }>()
 // instance -> named plugins whose `request` hooks it holds: once per app
 const requestOrigins = new WeakMap<object, Set<number>>()
+// stand-ins for a sealed route's owner, which would otherwise stay in memory
+const foreignOwner = {} as AnyElysia
+const foreignScopeOwner = { '~scopeChild': true } as AnyElysia
 
 // a `hoc` entry's plugin: its registrant's hash, or an unnamed registration
 // whose plugin is set once, by the first named plugin it passes through.
@@ -778,7 +781,7 @@ export class Elysia<
 	declare '~generation'?: Generation
 
 	declare '~scopeChild'?: boolean
-	declare '~scopeChildren'?: AnyElysia[]
+	declare '~scopeChildren'?: boolean
 
 	// `group()` marks its child here: the adapter's setup runs in the constructor
 	// eslint-disable-next-line sonarjs/public-static-readonly -- private, written per group child
@@ -899,7 +902,9 @@ export class Elysia<
 					merged,
 					this as any,
 					route,
-					this.declaredRoutes?.[index]?.[4]
+					this.declaredRoutes
+						? this.declaredRoutes[index]?.[4]
+						: route[4]
 				)
 
 			if (merged?.schemas?.length)
@@ -4632,7 +4637,6 @@ export class Elysia<
 		const child = new Elysia(config) as AnyElysia
 
 		child.scopeParent = this as unknown as AnyElysia
-		;(this['~scopeChildren'] ??= []).push(child)
 
 		const src = this['~ext']
 		if (src) {
@@ -4704,6 +4708,14 @@ export class Elysia<
 	}
 
 	#ensureMacroTable(): NonNullable<NonNullable<this['~ext']>['macro']> {
+		if (this['~scopeChild'])
+			for (
+				let cur: AnyElysia | undefined = this.scopeParent;
+				cur;
+				cur = cur['~scopeChild'] ? cur.scopeParent : undefined
+			)
+				cur['~scopeChildren'] = true
+
 		const ext = this.#ext
 		if (ext.macro) return ext.macro
 
@@ -5479,17 +5491,21 @@ export class Elysia<
 		if (app['~hasTrace']) this['~hasTrace'] = true
 
 		if (!below) {
-			if (
-				app.declaredRoutes?.length ||
-				(app['~routeTable']?.length && app['~routes'].length)
-			) {
+			const childRoutes =
+				app.declaredRoutes ??
+				(app['~routeTable']?.length ? app['~routes'] : undefined)
+			if (childRoutes?.length) {
 				if (app['~hasWS']) this['~hasWS'] = true
 
-				this.#emitChildRoutes(app, this['~hookChain'], name)
+				this.#emitChildRoutes(
+					app,
+					childRoutes,
+					this['~hookChain'],
+					name
+				)
 			}
 
-			if (app['~scopeChildren'])
-				(this['~scopeChildren'] ??= []).push(...app['~scopeChildren'])
+			if (app['~scopeChildren']) this['~scopeChildren'] = true
 		}
 
 		const hookChain = app['~hookChain']
@@ -5817,10 +5833,10 @@ export class Elysia<
 
 	#emitChildRoutes(
 		app: AnyElysia,
+		declared: readonly InternalRoute[],
 		preChain: ChainNode | undefined,
 		name: string | undefined
 	) {
-		const declared = app.declaredRoutes!
 		const limit = declared.length
 
 		const callback = app['~scopeChild'] ? app['~hookChain'] : undefined
@@ -6076,25 +6092,20 @@ export class Elysia<
 	}
 
 	#declared(create?: boolean) {
-		if (
-			this.declaredRoutes === undefined &&
-			(create || this['~routeTable']?.length)
-		)
-			this.#materializeDeclaredRoutes()
-
-		return this.declaredRoutes
-	}
-
-	#materializeDeclaredRoutes() {
-		if (this.declaredRoutes !== undefined) return this.declaredRoutes
+		if (this.declaredRoutes) return this.declaredRoutes
 
 		const table = this['~routeTable']
-		if (!table) return (this.declaredRoutes = [])
+		if (!create && !table?.length) return
 
-		const routes = new Array<InternalRoute>(table.length)
-		for (let i = 0; i < table.length; i++) routes[i] = routeRow(table, i)
+		const routes: InternalRoute[] = []
+		if (table)
+			for (let i = 0; i < table.length; i++) routes.push(routeRow(table, i))
 
-		return (this.declaredRoutes = routes)
+		// a sealed production app rebuilds the rows on every read
+		if (create || this['~generation'] === undefined || !isProduction())
+			this.declaredRoutes = routes
+
+		return routes
 	}
 
 	#registerRoute(
@@ -8111,6 +8122,7 @@ export class Elysia<
 		// build-time memos keyed by route functions the table still pins
 		releaseAnalysisCaches()
 		releaseProgram(this['~programId'])
+		clearFlattenChainMemo(this)
 		this.jitColdRemaining = this.jitRoute = this.jitTable = undefined
 	}
 
@@ -8390,14 +8402,19 @@ export class Elysia<
 				const { owner, inheritedChain, appHook, macroScope, length } =
 					table
 
+				macroScope?.clear()
+
 				for (let i = 0; i < length; i++)
 					if (
 						!owner[i]['~scopeChild'] &&
 						!inheritedChain[i] &&
-						!appHook[i] &&
-						!macroScope?.has(i)
+						!appHook[i]
 					)
 						owner[i] = this as unknown as AnyElysia
+					else if (owner[i] !== (this as unknown as AnyElysia))
+						owner[i] = owner[i]['~scopeChild']
+							? foreignScopeOwner
+							: foreignOwner
 			}
 		}
 
@@ -8412,6 +8429,10 @@ export class Elysia<
 			if (ext.decorator) markSingletons(ext.decorator, 4, true)
 			if (ext.store) markSingletons(ext.store, 4, true)
 		}
+
+		chainKeys.delete(this)
+		keyCounters.delete(this)
+		requestOrigins.delete(this)
 	}
 
 	#registerWSRoute(

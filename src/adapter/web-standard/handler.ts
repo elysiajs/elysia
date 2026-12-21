@@ -61,19 +61,13 @@ function handleElysiaFile(
 	return handleFile(file.value as any, set, request)
 }
 
-function responseTag(response: unknown) {
-	// typeof first: Object.getPrototypeOf on a string primitive is slow
-	if (typeof response === 'string') return 'String'
-	if (response == null) return
-
-	const constructor = Object.getPrototypeOf(response)?.constructor
-	// a generator's `constructor` is non-callable and already reaches `mapFallback`
-	if (typeof constructor !== 'function')
-		// @ts-expect-error
-		return typeof response.next === 'function' ? '' : undefined
-
-	return constructor.name
-}
+// a plain object or array, which needs no lookup by class name
+const isPlainJSON = (value: any, proto: unknown) =>
+	proto === Array.prototype ||
+	((proto === Object.prototype ||
+		proto === EmptyObject.prototype ||
+		proto === null) &&
+		typeof value.next !== 'function')
 
 const textHeaders = isBun ? undefined : textPlainInit
 
@@ -86,17 +80,32 @@ function mapByTag(
 ): Response {
 	const activeSet = hasSet ? set : undefined
 
-	switch (responseTag(response)) {
-		case 'String':
-			if (!hasSet) return new Response(response as string, textHeaders)
-			if (!isBun && !hget(set!.headers, 'content-type'))
-				hput(materializeSetHeaders(set!), 'content-type', 'text/plain')
+	if (typeof response === 'string') {
+		if (!hasSet) return new Response(response, textHeaders)
+		if (!isBun && !hget(set!.headers, 'content-type'))
+			hput(materializeSetHeaders(set!), 'content-type', 'text/plain')
 
-			return new Response(response as string, set as ResponseInit)
+		return new Response(response, set as ResponseInit)
+	}
 
-		case 'Array':
-			return Response.json(response, activeSet as ResponseInit)
+	if (response == null)
+		return new Response(hasSet ? null : '', activeSet as ResponseInit)
 
+	if (typeof response === 'number' || typeof response === 'boolean')
+		return new Response(response + '', activeSet as ResponseInit)
+
+	const proto = Object.getPrototypeOf(response)
+	if (isPlainJSON(response, proto))
+		return Response.json(response, activeSet as ResponseInit)
+
+	const ctor = proto?.constructor
+	switch (
+		typeof ctor === 'function'
+			? ctor.name
+			: typeof (response as any).next === 'function'
+				? ''
+				: undefined
+	) {
 		case 'ElysiaForm':
 			if (typeof (response as any)[ELYSIA_TO_FORM_DATA] === 'function')
 				return new Response(
@@ -106,8 +115,7 @@ function mapByTag(
 			break
 
 		case 'Object':
-			// @ts-expect-error
-			if (typeof response?.next === 'function')
+			if (typeof (response as any)?.next === 'function')
 				return handleStream(
 					response as any,
 					set,
@@ -117,10 +125,6 @@ function mapByTag(
 				) as any
 
 			return Response.json(response, activeSet as ResponseInit)
-
-		case 'Number':
-		case 'Boolean':
-			return new Response(response + '', activeSet as ResponseInit)
 
 		case 'ElysiaFile':
 			return handleElysiaFile(response as ElysiaFile, activeSet, request)
@@ -137,10 +141,9 @@ function mapByTag(
 				owned
 			)
 
+		case 'Array':
 		case undefined:
-			return response
-				? Response.json(response, activeSet as ResponseInit)
-				: new Response(hasSet ? null : '', activeSet as ResponseInit)
+			return Response.json(response, activeSet as ResponseInit)
 
 		case 'Response':
 			return hasSet || owned
@@ -199,10 +202,16 @@ function withStatus(
 	const extra = response.headers
 	if (set) set.status = status
 	else {
-		// Bun: a bare string needs no header record
+		// Bun: a bare string, plain object, or array needs no header record
 		if (isBun && !extra) {
 			const body = response.response
 			if (typeof body === 'string') return new Response(body, { status })
+			if (
+				body !== null &&
+				typeof body === 'object' &&
+				isPlainJSON(body, Object.getPrototypeOf(body))
+			)
+				return Response.json(body, { status })
 
 			return mapResponseWithSet(
 				body,
@@ -363,8 +372,7 @@ function mapFallback(
 	if (typeof response?.toResponse === 'function')
 		return next((response as any).toResponse())
 
-	if (responseTag(response) === 'Cookie' && Cookie.isCookie(response))
-		return next((response as any).value)
+	if (Cookie.isCookie(response)) return next(response.value)
 
 	return new Response(response as any, activeSet as ResponseInit)
 }

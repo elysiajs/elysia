@@ -41,6 +41,39 @@ describe('WebSocket connection', () => {
 		app.stop()
 	})
 
+	// a sync close hook must not delay the close: what follows is dropped, as
+	// it is on a route without the hook
+	for (const [name, hook] of [
+		['no close hook', {}],
+		['a sync close hook', { close() {} }]
+	] as const)
+		it(`drops frames after ws.close() with ${name}`, async () => {
+			const app = new Elysia()
+				.use(websocket())
+				.ws('/ws', {
+					...hook,
+					message(ws) {
+						ws.close(4001, 'bye')
+						ws.send('sent late')
+						return 'returned late'
+					}
+				})
+				.listen(0)
+
+			const ws = newWebsocket(app.server!)
+			const frames: unknown[] = []
+			ws.addEventListener('message', (e) => frames.push(e.data))
+
+			await wsOpen(ws)
+			ws.send('close me!')
+
+			const { code } = await wsClose(ws)
+			await app.stop(true)
+
+			expect(code).toBe(4001)
+			expect(frames).toEqual([])
+		})
+
 	it('should terminate by server', async () => {
 		const app = new Elysia()
 			.use(websocket())

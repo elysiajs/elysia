@@ -1,9 +1,22 @@
 import Type from 'typebox'
-import { coerce } from '../../src/type/coerce'
+import { Check } from 'typebox/value'
+import { applyCoercions, coerce, coerceBody } from '../../src/type/coerce'
 import { type BaseSchema } from '../../src/type'
 import { describe, expect, it } from 'bun:test'
 
 describe('coerce schema', () => {
+	// the nested use, walked first, must not mark the shared node as done
+	it('coerces a root union member that a sibling also nests', () => {
+		const count = Type.Number()
+		const schema = applyCoercions(
+			Type.Union([Type.Object({ count }), count]),
+			coerceBody()
+		) as any
+
+		expect(Check(schema, '1')).toBe(true)
+		expect(Check(schema, { count: '1' })).toBe(false)
+	})
+
 	it('transforms a matching nested schema', () => {
 		const schema = Type.Object({
 			name: Type.String()

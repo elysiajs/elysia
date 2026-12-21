@@ -100,6 +100,8 @@ function buildEmptyContext(members: object, headers: object | null) {
 		declare params?: Record<string, string>
 		declare headers?: Record<string, string>
 		declare qi: number
+		declare path: string
+		declare server: Server | null
 		declare set: {
 			headers: Record<string, string>
 			status?: number | string
@@ -127,6 +129,7 @@ function buildEmptyContext(members: object, headers: object | null) {
 				status: undefined,
 				cookie: undefined
 			}
+			this.server = this.path = this.qi = undefined as any
 		}
 	}
 
@@ -138,6 +141,8 @@ class DefaultContext extends Decorator {
 	declare params?: Record<string, string>
 	declare headers?: Record<string, string>
 	declare qi: number
+	declare path: string
+	declare server: Server | null
 	declare set: {
 		headers: Record<string, string>
 		status?: number | string
@@ -158,6 +163,7 @@ class DefaultContext extends Decorator {
 			status: undefined,
 			cookie: undefined
 		}
+		this.server = this.path = this.qi = undefined as any
 	}
 }
 Object.assign(DefaultContext.prototype, decoratorMembers(emptyMembers))

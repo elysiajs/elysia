@@ -14,10 +14,12 @@ import { assignOwn, requestId } from '../utils'
 import { hasClosedObject, stripRejected } from '../type/validator/clean-safe'
 
 export const isBufferSource = (value: unknown): value is BufferSource =>
-	ArrayBuffer.isView(value) ||
-	value instanceof ArrayBuffer ||
-	(typeof SharedArrayBuffer !== 'undefined' &&
-		value instanceof SharedArrayBuffer)
+	typeof value === 'object' &&
+	value !== null &&
+	(ArrayBuffer.isView(value) ||
+		value instanceof ArrayBuffer ||
+		(typeof SharedArrayBuffer !== 'undefined' &&
+			value instanceof SharedArrayBuffer))
 
 type WSFrame = string | BufferSource | null
 
@@ -32,6 +34,7 @@ const serialize = (
 		})
 
 	if (value === undefined) return null
+	if (typeof value === 'string') return value
 	if (isBufferSource(value)) return value
 	if (typeof value === 'object') return JSON.stringify(value)
 
@@ -327,7 +330,8 @@ export class ElysiaWS<Route extends RouteSchema = {}> {
 		compress?: boolean
 	): ServerWebSocketSendStatus {
 		if (data === undefined) return 0
-		if (isBufferSource(data)) return this.raw.send(data, compress)
+		if (typeof data !== 'string' && isBufferSource(data))
+			return this.raw.send(data, compress)
 
 		const frame = this.#frame(data)
 		if (frame instanceof ValidationError)
@@ -342,7 +346,8 @@ export class ElysiaWS<Route extends RouteSchema = {}> {
 		data?: WSResponsePayload<Route['response']> | BufferSource
 	): ServerWebSocketSendStatus {
 		if (data === undefined) return this.raw[kind]()
-		if (isBufferSource(data)) return this.raw[kind](data)
+		if (typeof data !== 'string' && isBufferSource(data))
+			return this.raw[kind](data)
 
 		const frame = this.#frame(data)
 		if (frame instanceof ValidationError)
@@ -358,7 +363,8 @@ export class ElysiaWS<Route extends RouteSchema = {}> {
 		compress?: boolean
 	): ServerWebSocketSendStatus {
 		if (data === undefined) return 0
-		if (isBufferSource(data)) return this.raw.publish(topic, data, compress)
+		if (typeof data !== 'string' && isBufferSource(data))
+			return this.raw.publish(topic, data, compress)
 
 		// validate before stringifying (matches #control)
 		const frame = this.#frame(data)
@@ -394,9 +400,8 @@ export class ElysiaWS<Route extends RouteSchema = {}> {
 					closing
 						.then(() => this.raw.close(code, reason))
 						.catch(() => this.raw.close(code, reason))
+					return
 				}
-
-				return
 			} catch {}
 		}
 		this.raw.close(code, reason)
@@ -425,11 +430,9 @@ for (const key of rawPassthroughKeys)
 			const raw = this.raw
 			const value = (raw as any)[key]
 
-			return memoize(
-				this,
-				key,
-				typeof value === 'function' ? value.bind(raw) : value
-			)
+			return typeof value === 'function'
+				? memoize(this, key, value.bind(raw))
+				: value
 		}
 	})
 

@@ -37,6 +37,10 @@ function internSet(key: string, value: object) {
 	interned.set(key, value)
 }
 
+export function clearSchemaInternCache() {
+	interned.clear()
+}
+
 // snapshots produced for idempotency
 const produced = new WeakSet<object>()
 const clonableProtos = new WeakMap<object, boolean>()

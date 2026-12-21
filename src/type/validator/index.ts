@@ -397,6 +397,27 @@ function restoreHidden(src: any, dst: any, models: Record<string, any>) {
 	for (const key in dst) restoreHidden(src[key], dst[key], models)
 }
 
+function collectReachableModels(
+	root: unknown,
+	source: Record<string, TSchema>
+): Record<string, TSchema> {
+	const subset: Record<string, TSchema> = nullObject()
+	const seen = new WeakSet<object>()
+	const walk = (n: any) => {
+		if (!n || typeof n !== 'object' || seen.has(n)) return
+		seen.add(n)
+		if (
+			typeof n.$ref === 'string' &&
+			Object.hasOwn(source, n.$ref) &&
+			!(n.$ref in subset)
+		)
+			walk((subset[n.$ref] = snapshotSchema(source[n.$ref] as TSchema)))
+		for (const k in n) walk(n[k])
+	}
+	walk(root)
+	return subset
+}
+
 function module(models: Record<string, TSchema>) {
 	const instantiated: any = mutableTypes(() => Module(models))
 
@@ -668,9 +689,10 @@ export class TypeBoxValidator<
 				: schemaSome(schema, (n) => !!n.$ref)
 			if (schemaHasRef) {
 				const id = `inline@${++inlineRefId}`
-				const models: Record<string, TSchema> = nullObject()
-				for (const key in options.models)
-					models[key] = snapshotSchema(options.models[key] as TSchema)
+				const models = collectReachableModels(
+					schema,
+					options.models as Record<string, TSchema>
+				)
 				models[id] = schema as TSchema
 				schema = module(models)[id]
 			}
@@ -694,11 +716,9 @@ export class TypeBoxValidator<
 			: undefined
 
 		this.schema = (
-			plan
-				? rebuild && !planHasObjStr(plan)
-					? rebuild(schema as any, plan)
-					: applyCoercions(schema as any, options?.coerces)
-				: isFrozen && !this.hasCodec
+			plan && rebuild && !planHasObjStr(plan)
+				? rebuild(schema as any, plan)
+				: isFrozen && !plan && !this.hasCodec
 					? schema
 					: applyCoercions(schema as any, options?.coerces)
 		) as T
@@ -707,18 +727,22 @@ export class TypeBoxValidator<
 			this.schema = nonAdditionalProperties(this.schema as any) as T
 
 		const capturing = inAotBuild()
+		let hasCustomError: boolean | undefined
 		if (!isFrozen) {
 			this.hasCodec = HasCodec(this.schema)
 			this.hasDefault = hasProperty('default', this.schema as any)
 
+			const mayHaveAsync = schemaMayHaveAsyncRefine(this.schema as any)
+			hasCustomError = schemaSome(
+				this.schema as any,
+				(node) => node.error !== undefined
+			)
+
 			const deferrable =
 				!capturing &&
 				!options?.eager &&
-				!schemaMayHaveAsyncRefine(this.schema as any) &&
-				!schemaSome(
-					this.schema as any,
-					(node) => node.error !== undefined
-				)
+				!mayHaveAsync &&
+				!hasCustomError
 
 			if (deferrable) {
 				this.#deferred = true
@@ -731,28 +755,34 @@ export class TypeBoxValidator<
 							)
 						: Compile(this.schema as TSchema)
 
-				// TypeBox >= 1.3.24 no longer keeps `buildResult` on the
-				// Validator (sinclairzx81/typebox#1680): rebuild for externals
-				const build: any =
-					(this.tb as any).buildResult ??
-					Build(this.schema as TSchema)
+				if (!capturing && !mayHaveAsync) {
+					this.isAsync = false
+					dropCompiledSource(this.tb)
+				} else {
+					// TypeBox >= 1.3.24 no longer keeps `buildResult` on the
+					// Validator (sinclairzx81/typebox#1680): rebuild for externals
+					const build: any =
+						(this.tb as any).buildResult ??
+						Build(this.schema as TSchema)
 
-				this.isAsync = build.external.variables.some(isAsyncPredicate)
+					this.isAsync =
+						build.external.variables.some(isAsyncPredicate)
 
-				if (capturing && captureImpl && aot && slot)
-					captureImpl.maybeCapture({
-						aot,
-						slot,
-						hasRef: schemaHasRef,
-						originalSchema: schema,
-						schema: this.schema,
-						hasCodec: this.hasCodec,
-						hasDefault: this.hasDefault,
-						coerces: options!.coerces,
-						normalize: norm,
-						buildResult: build
-					})
-				else if (!capturing) dropCompiledSource(this.tb)
+					if (capturing && captureImpl && aot && slot)
+						captureImpl.maybeCapture({
+							aot,
+							slot,
+							hasRef: schemaHasRef,
+							originalSchema: schema,
+							schema: this.schema,
+							hasCodec: this.hasCodec,
+							hasDefault: this.hasDefault,
+							coerces: options!.coerces,
+							normalize: norm,
+							buildResult: build
+						})
+					else if (!capturing) dropCompiledSource(this.tb)
+				}
 			}
 		}
 
@@ -788,7 +818,7 @@ export class TypeBoxValidator<
 				objectTemplate,
 				clone: fromFrozen
 					? (def as FrozenValidator).dc
-					: def.pd !== undefined
+					: def.pd !== null && typeof def.pd === 'object'
 						? createDefaultCloner(def.pd)
 						: undefined,
 				merge: fromFrozen
@@ -828,6 +858,7 @@ export class TypeBoxValidator<
 				value
 			)
 
+		const useMirror = norm !== false && norm !== 'typebox'
 		const dangerous =
 			norm !== false && schemaHasDangerousProperties(this.schema)
 
@@ -852,18 +883,10 @@ export class TypeBoxValidator<
 						: EMPTY_EXTERNALS
 				)
 
-			const createMirror =
-				norm !== false && norm !== 'typebox' && !dangerous && !frozen?.m
-					? getExactMirror()
-					: undefined
+			const wantMirror = useMirror && !dangerous && !frozen?.m
+			const createMirror = wantMirror ? getExactMirror() : undefined
 
-			if (
-				!frozen?.m &&
-				!dangerous &&
-				norm !== false &&
-				norm !== 'typebox' &&
-				!createMirror
-			) {
+			if (wantMirror && !createMirror) {
 				// A named implementation or sanitize is a hard requirement,
 				// `normalize: true` only asks for normalization
 				if (norm === 'exactMirror' || sanitize)
@@ -971,23 +994,82 @@ export class TypeBoxValidator<
 			!dangerous &&
 			!this.#isForm &&
 			!this.#noValidate &&
-			norm !== false &&
-			norm !== 'typebox'
+			useMirror
 		) {
 			const isResp = !!slot?.startsWith('r')
-			const mirror = this.#setupCodecMirror(
-				this.schema as TSchema,
-				options,
-				frozen,
-				isResp ? 'encode' : 'decode',
-				isFrozen,
-				capturing
-			)
+			const dir = isResp ? 'encode' : 'decode'
+			const frozenMirror = isResp ? frozen?.em : frozen?.dm
+			const codecSchema = this.schema as TSchema
+			const codecFallback = (v: unknown) => {
+				const out = isResp
+					? Encode(codecSchema, v as any)
+					: DecodeUnsafe(nullObject(), codecSchema, v)
+				return this.Clean ? this.Clean(out) : out
+			}
+
+			let mirror: ((value: unknown) => unknown) | undefined
+			if (aot && slot && frozenMirror) {
+				let run: ((value: unknown) => unknown) | undefined
+				mirror = (value: unknown) => {
+					if (run === undefined)
+						try {
+							run = reconstruct().instantiateFrozenDecodeMirror(
+								frozenMirror,
+								codecSchema,
+								sanitize,
+								dir
+							)
+						} catch {
+							run = codecFallback
+						}
+
+					return run(value)
+				}
+			} else {
+				if (aot && slot && capturing && captureImpl)
+					captureImpl.captureCodecMirror(
+						codecSchema,
+						aot,
+						slot,
+						sanitize,
+						dir
+					)
+
+				const createMirror = getExactMirror()
+				if (createMirror) {
+					const build = () =>
+						createMirror(codecSchema, {
+							Compile,
+							sanitize,
+							[dir]: true
+						}) as (value: unknown) => unknown
+
+					if (!isFrozen && !capturing && !sanitize)
+						mirror = (value: unknown) => {
+							let fn: (value: unknown) => unknown
+							try {
+								fn = build()
+							} catch {
+								fn = codecFallback
+							}
+
+							if (isResp) this.#encodeMirror = fn
+							else this.#decodeMirror = fn
+
+							return fn(value)
+						}
+					else
+						try {
+							mirror = build()
+						} catch {}
+				}
+			}
+
 			if (isResp) this.#encodeMirror = mirror
 			else this.#decodeMirror = mirror
 		}
 
-		if (!this.#noValidate)
+		if (!this.#noValidate && hasCustomError !== false)
 			this.#findCustomError = buildFindCustomError(this.schema, frozen)
 
 		if (aot && slot && capturing && captureImpl)
@@ -1050,95 +1132,6 @@ export class TypeBoxValidator<
 			activeRefineValidation = previous
 			if (usingPool) pool.active = false
 		}
-	}
-
-	// decode (request) / encode (response) codec mirror. Frozen → instantiate
-	// lazily (with a JIT fallback when unsealed); else capture the emit + JIT.
-	#setupCodecMirror(
-		schema: TSchema,
-		options: ValidatorOptions | undefined,
-		frozen: FrozenValidator | undefined,
-		dir: 'decode' | 'encode',
-		isFrozen: boolean,
-		capturing: boolean
-	): ((value: unknown) => unknown) | undefined {
-		const aot = options?.aot
-		const slot = options?.slot
-		const isDecode = dir === 'decode'
-		const frozenMirror = isDecode ? frozen?.dm : frozen?.em
-
-		const codecFallback = (v: unknown) => {
-			const out = isDecode
-				? DecodeUnsafe(nullObject(), schema, v)
-				: Encode(schema, v as any)
-			return this.Clean ? this.Clean(out) : out
-		}
-
-		if (aot && slot && frozenMirror) {
-			let run: ((value: unknown) => unknown) | undefined
-
-			return (value: unknown) => {
-				if (run === undefined)
-					try {
-						run = reconstruct().instantiateFrozenDecodeMirror(
-							frozenMirror,
-							schema,
-							options?.sanitize,
-							dir
-						)
-					} catch {
-						run = codecFallback
-					}
-
-				return run(value)
-			}
-		}
-
-		// decode freezes non-response slots, encode freezes response slots
-		if (
-			aot &&
-			slot &&
-			capturing &&
-			captureImpl &&
-			isDecode !== slot.startsWith('response')
-		)
-			captureImpl.captureCodecMirror(
-				schema,
-				aot,
-				slot,
-				options?.sanitize,
-				dir
-			)
-
-		const createMirror = getExactMirror()
-		if (!createMirror) return
-
-		const sanitize = options?.sanitize
-		const build = () =>
-			createMirror(schema, {
-				Compile,
-				sanitize,
-				[dir]: true
-			}) as (value: unknown) => unknown
-
-		if (!isFrozen && !capturing && !sanitize)
-			return (value: unknown) => {
-				let fn: (value: unknown) => unknown
-				try {
-					fn = build()
-				} catch {
-					fn = codecFallback
-				}
-
-				if (isDecode) this.#decodeMirror = fn
-				else this.#encodeMirror = fn
-
-				return fn(value)
-			}
-
-		try {
-			return build()
-		} catch {}
 	}
 
 	Check(value: Static<T>): boolean {

@@ -88,23 +88,30 @@ const isCodec = (s: any) =>
 	isFn(s['~codec'].encode)
 const isOptional = (s: any) => isObj(s) && '~optional' in s
 
-const getPatterns = (s: any): [RegExp, any][] =>
-	keysOf(s.patternProperties).map((p) => [
-		new RegExp(p),
-		s.patternProperties[p]
-	])
+const patternCache = new WeakMap<object, [RegExp, any][]>()
+const getPatterns = (s: any): [RegExp, any][] => {
+	const pp = s.patternProperties
+	let cached = patternCache.get(pp)
+	if (!cached) {
+		cached = keysOf(pp).map((p) => [new RegExp(p), pp[p]])
+		patternCache.set(pp, cached)
+	}
+	return cached
+}
 const matchPattern = (patterns: [RegExp, any][], key: string) => {
 	for (const [re, v] of patterns) if (re.test(key)) return v
 }
 
-const w3 =
-	(fn: (c: any, t: any, v: any) => any) =>
-	(...a: any[]) =>
-		a.length === 3 ? fn(a[0], a[1], a[2]) : fn({}, a[0], a[1])
-const w2 =
-	(fn: (c: any, t: any) => any) =>
-	(...a: any[]) =>
-		a.length === 2 ? fn(a[0], a[1]) : fn({}, a[0])
+const EMPTY_CTX: Record<string, any> = Object.freeze({})
+
+const w3 = (fn: (c: any, t: any, v: any) => any) =>
+	function (a: any, b: any, c?: any) {
+		return arguments.length === 3 ? fn(a, b, c) : fn(EMPTY_CTX, a, b)
+	}
+const w2 = (fn: (c: any, t: any) => any) =>
+	function (a: any, b?: any) {
+		return arguments.length === 2 ? fn(a, b) : fn(EMPTY_CTX, a)
+	}
 
 function deepEqual(a: unknown, b: unknown): boolean {
 	if (a === b) return true

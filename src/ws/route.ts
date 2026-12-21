@@ -928,7 +928,50 @@ export function buildWSRoute(
 		const hooks = concatHooks(fns)
 		if (hooks.length === 0) return
 
-		return async (connection: ElysiaWS<any>, a?: unknown, b?: unknown) => {
+		const call = (fn: AnyFn, ws: ElysiaWS<any>, a: unknown, b: unknown) =>
+			kind === 'close' ? fn(ws, a, b) : kind ? fn(ws, a) : fn(ws)
+
+		const finishAsync = async (
+			ws: ElysiaWS<any>,
+			a: unknown,
+			b: unknown,
+			start: number,
+			pending: Promise<void> | undefined,
+			firstResult: unknown,
+			isThenable: boolean
+		): Promise<void> => {
+			if (pending) await pending
+			else
+				try {
+					const resolved = isThenable
+						? forward(await firstResult)
+						: firstResult
+					if (resolved !== undefined)
+						await handleWSResponse(ws, resolved, mapResponses)
+				} catch (error) {
+					await handleError(ws, error)
+				}
+
+			for (let i = start; i < hooks.length; i++) {
+				try {
+					const result = forward(call(hooks[i], ws, a, b))
+					const resolved =
+						typeof (result as any)?.then === 'function'
+							? forward(await result)
+							: result
+					if (resolved !== undefined)
+						await handleWSResponse(ws, resolved, mapResponses)
+				} catch (error) {
+					await handleError(ws, error)
+				}
+			}
+		}
+
+		return (
+			connection: ElysiaWS<any>,
+			a?: unknown,
+			b?: unknown
+		): void | Promise<void> => {
 			const ws: ElysiaWS<any> = Object.create(connection)
 			if (kind === 'body') ws.body = a as any
 			else if (kind === 'close') {
@@ -937,23 +980,33 @@ export function buildWSRoute(
 			}
 
 			for (let i = 0; i < hooks.length; i++) {
-				const fn = hooks[i]
+				let result: unknown
+				let isThenable: boolean
 				try {
-					const result = forward(
-						kind === 'close'
-							? fn(ws, a, b)
-							: kind
-								? fn(ws, a)
-								: fn(ws)
-					)
-					const resolved =
-						typeof (result as any)?.then === 'function'
-							? forward(await result)
-							: result
-					await handleWSResponse(ws, resolved, mapResponses)
+					result = forward(call(hooks[i], ws, a, b))
+					isThenable = typeof (result as any)?.then === 'function'
 				} catch (error) {
-					await handleError(ws, error)
+					return finishAsync(
+						ws,
+						a,
+						b,
+						i + 1,
+						handleError(ws, error),
+						undefined,
+						false
+					)
 				}
+
+				if (isThenable || result !== undefined)
+					return finishAsync(
+						ws,
+						a,
+						b,
+						i + 1,
+						undefined,
+						result,
+						isThenable
+					)
 			}
 		}
 	}

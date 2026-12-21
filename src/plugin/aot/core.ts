@@ -955,10 +955,12 @@ export const STUB_SOURCES: Record<
 			filter: /[\\/]elysia[\\/](dist|src)[\\/]memory\.(m?js|ts)$/,
 			source:
 				`import { clearContextCache } from './context'\n` +
+				`import { clearSchemaInternCache } from './schema-snapshot'\n` +
 				`import { isBun } from './universal/constants'\n` +
 				`import { Validator } from './validator'\n` +
 				`export function flushMemory() {\n` +
 				`	clearContextCache()\n` +
+				`	clearSchemaInternCache()\n` +
 				`	Validator.clear()\n` +
 				`	if (isBun) Bun.gc()\n` +
 				`	else globalThis.gc?.()\n` +
@@ -993,6 +995,7 @@ export const STUB_SOURCES: Record<
 				`export function snapshotHookSchemas(h){return h&&(s(h)||Array.isArray(h.schemas)&&h.schemas.some(s))?e():h}\n` +
 				// a direct validator built after the build keeps the caller's schema
 				`export const ownSchema=(v)=>v\n` +
+				`export function clearSchemaInternCache(){}\n` +
 				// imported by the AOT plugin, which a bundle may keep
 				`export let snapshotCalls=0\n`
 		}

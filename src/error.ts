@@ -243,10 +243,13 @@ const FOUND_ECHO_LIMIT = 8192
 const FOUND_ECHO_OMITTED = `[value exceeds ${FOUND_ECHO_LIMIT} byte echo limit]`
 export const MAX_ERRORS = 64
 
+const ASCII_SAFE = /^[\x20\x21\x23-\x5b\x5d-\x7e]*$/
 const jsonStringLengthWithin = (value: string, budget: number) =>
 	value.length + 2 > budget
 		? -1
-		: budget - textEncoder.encode(JSON.stringify(value)).length
+		: ASCII_SAFE.test(value)
+			? budget - value.length - 2
+			: budget - textEncoder.encode(JSON.stringify(value)).length
 
 const jsonLengthWithin = (value: unknown, budget: number): number => {
 	if (budget < 0) return -1

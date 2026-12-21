@@ -57,8 +57,6 @@ function scanQuery(
 			// '='
 			case 61:
 				if (equalityIndex <= startingIndex) equalityIndex = i
-				// If '=' character occurs again, we should decode the input
-				else flags |= VALUE_NEEDS_DECODE
 
 				break
 
@@ -132,34 +130,31 @@ function processKeyValuePair(
 		? equalityIndex
 		: endIndex
 
-	const keySlice = input.slice(startingIndex + 1, effectiveEqualityIndex)
-
 	// Skip processing if key is empty
-	if (!hasBothKeyValuePair && keySlice.length === 0) return
+	if (!hasBothKeyValuePair && effectiveEqualityIndex === startingIndex + 1)
+		return
+
+	const keySlice = input.slice(startingIndex + 1, effectiveEqualityIndex)
 
 	let finalKey = keySlice
 	if (flags & KEY_HAS_PLUS) finalKey = finalKey.replace(/\+/g, ' ')
 	if (flags & KEY_NEEDS_DECODE)
 		finalKey = decodeComponent(finalKey) || finalKey
 
+	let rawValue = ''
 	let finalValue = ''
 	if (hasBothKeyValuePair) {
-		let valueSlice = input.slice(equalityIndex + 1, endIndex)
-		if (flags & VALUE_HAS_PLUS) valueSlice = valueSlice.replace(/\+/g, ' ')
-		if (flags & VALUE_NEEDS_DECODE)
-			valueSlice = decodeComponent(valueSlice) || valueSlice
-		finalValue = valueSlice
+		rawValue = input.slice(equalityIndex + 1, endIndex)
+		if (flags & VALUE_HAS_PLUS) rawValue = rawValue.replace(/\+/g, ' ')
+		finalValue =
+			flags & VALUE_NEEDS_DECODE
+				? decodeComponent(rawValue) || rawValue
+				: rawValue
 	}
 
-	const currentValue = result[finalKey]
-
 	if (array?.[finalKey]) {
+		const currentValue = result[finalKey]
 		const isObject = object?.[finalKey]
-		let rawValue = hasBothKeyValuePair
-			? input.slice(equalityIndex + 1, endIndex)
-			: ''
-
-		if (flags & VALUE_HAS_PLUS) rawValue = rawValue.replace(/\+/g, ' ')
 
 		const rawBracket =
 			rawValue.charCodeAt(0) === 91 &&
@@ -227,6 +222,7 @@ function processKeyValuePair(
 			result[finalKey] = finalValue
 		}
 	} else if (multi) {
+		const currentValue = result[finalKey]
 		if (currentValue === undefined) result[finalKey] = finalValue
 		else if (Array.isArray(currentValue)) currentValue.push(finalValue)
 		else result[finalKey] = [currentValue, finalValue]

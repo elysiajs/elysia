@@ -1258,6 +1258,8 @@ export function compileHandlerJit(
 				}
 				pick += 'undefined'
 
+				if (!tailPass) factoryHelpers += `function _pk(_st){return ${pick}}\n`
+
 				const encodeResponse = (expr: string) => {
 					const sync = `_vr.EncodeFrom(${expr},'response')`
 					return responseValiAsync
@@ -1270,13 +1272,13 @@ export function compileHandlerJit(
 
 				// a generator's chunks are cleaned by the stream handler, once
 				// the status it sends them with is known
-				const streamClean = `c.set['~chunk']=_st=>${pick}\n`
+				const streamClean = `c.set['~chunk']=_pk\n`
 				const validateTarget = (target: string) =>
 					`{\nc['~validated']=_st\n${target}=${encodeResponse(target)}\n}\n`
 
 				code += plain(
 					`if(_r instanceof es){\n` +
-						`const _st=_r.status,_vr=${pick}\n` +
+						`const _st=_r.status,_vr=_pk(_st)\n` +
 						// form() with a file is a promise off Bun
 						(isAsync && !tail
 							? `if(_vr&&_r.response instanceof Promise)_r.response=${awaitValue('_r.response', arm)}\n`
@@ -1287,7 +1289,7 @@ export function compileHandlerJit(
 						`else if(!(_r instanceof Response)` +
 						`&&!(_r instanceof ReadableStream)){\n` +
 						// a named status ('Created') validates as the code it is sent with
-						`const _sr=c.set.status??200,_st=typeof _sr==='string'?(sm[_sr]??_sr):_sr,_vr=${pick}\n` +
+						`const _sr=c.set.status??200,_st=typeof _sr==='string'?(sm[_sr]??_sr):_sr,_vr=_pk(_st)\n` +
 						`if(_vr)${validateTarget('_r')}` +
 						`}\n`
 				)

@@ -6,7 +6,7 @@ import {
 	type FrozenValidator
 } from '../../compile/aot'
 import { nullObject } from '../../utils'
-import { escapePointerSegment } from '../shared'
+import { dropCompiledSource, escapePointerSegment } from '../shared'
 
 type Segment = string | number | { items: any }
 
@@ -188,6 +188,7 @@ export function buildFindCustomError(
 		if (!fn)
 			try {
 				const uc = Compile(node)
+				dropCompiledSource(uc)
 				checkCache.set(node, (fn = (v: unknown) => uc.Check(v)))
 			} catch {}
 		return fn

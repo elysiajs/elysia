@@ -566,6 +566,27 @@ const htmlBundleHandler = (method: string, path: string) => () => {
 	)
 }
 
+const createMountHandler =
+	(
+		handle: (request: Request) => unknown,
+		rawRoot: string,
+		encRoot: string
+	) =>
+	(c: Context) =>
+		handle(
+			new Request(
+				replaceUrlPath(
+					c.request.url,
+					c.path.slice(
+						c.path.startsWith(encRoot)
+							? encRoot.length
+							: rawRoot.length
+					) || '/'
+				),
+				c.request
+			)
+		)
+
 /** Whether a hook can be skipped by a native static response. */
 function isEmptyPipelineHook(hook: AnyLocalHook | undefined) {
 	if (!hook) return true
@@ -690,22 +711,8 @@ export function compileHandler(
 	if (mountMeta) {
 		const { handle, suffixLen } = mountMeta
 		const rawRoot = suffixLen ? path.slice(0, -suffixLen) : path
-		const encRoot = encodeURI(rawRoot)
 
-		handler = (c: Context) =>
-			handle(
-				new Request(
-					replaceUrlPath(
-						c.request.url,
-						c.path.slice(
-							c.path.startsWith(encRoot)
-								? encRoot.length
-								: rawRoot.length
-						) || '/'
-					),
-					c.request
-				)
-			)
+		handler = createMountHandler(handle, rawRoot, encodeURI(rawRoot))
 	}
 
 	const reconstructed = liveOnly

@@ -92,6 +92,10 @@ describe('no automatic GC', () => {
 				'export function clearContextCache() {}\n'
 			)
 			writeFileSync(
+				join(dir, 'schema-snapshot.ts'),
+				'export function clearSchemaInternCache() {}\n'
+			)
+			writeFileSync(
 				join(dir, 'validator.ts'),
 				'export const Validator = { clear() {} }\n'
 			)

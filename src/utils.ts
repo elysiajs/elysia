@@ -1773,7 +1773,7 @@ interface FrozenRootView {
 	readonly '~config': AnyElysia['~config']
 	readonly '~ext': AnyElysia['~ext']
 	readonly '~hookChain': ChainNode | undefined
-	readonly '~scopeChildren': AnyElysia[] | undefined
+	readonly '~scopeChildren': boolean | undefined
 	readonly '~applyMacro': AnyElysia['~applyMacro']
 	readonly '~programId': ProgramId
 }

@@ -3,14 +3,15 @@ import type { TLocalizedValidationError } from 'typebox/error'
 
 import { ValidationError } from '../error'
 import type { MaybePromise } from '../types'
+import { nullObject } from '../utils'
 import type { ValidatorOptions } from '../validator'
 import { Compile } from './bridge'
 import { applyCoercions } from './coerce'
 import { Intersect } from './elysia/intersect'
-import { nonAdditionalProperties } from './shared'
-import { Clone, HasCodec } from './typebox-value'
+import { dropCompiledSource, nonAdditionalProperties } from './shared'
+import { Clone, DecodeUnsafe, HasCodec } from './typebox-value'
 import { hasProperty } from './utils'
-import { TypeBoxValidator } from './validator'
+import { shallowMergeObjects, TypeBoxValidator } from './validator'
 import { hasClosedObject, stripRejected } from './validator/clean-safe'
 
 export interface CompiledMultiTypeBoxMember {
@@ -41,20 +42,27 @@ export function compileMultiTypeBoxMember(
 		? raw.some((s) => hasProperty('default', s as any))
 		: hasProperty('default', raw as any)
 
+	const strict = options?.normalize === false
 	const rawSchema = TypeBoxValidator.own(
-		Array.isArray(raw) ? (Intersect(raw) as TSchema) : raw
+		Array.isArray(raw)
+			? // decoding an Intersect cleans each member
+				((strict &&
+					(raw.length === 1 ? raw[0] : shallowMergeObjects(raw))) ||
+				(Intersect(raw) as TSchema))
+			: raw
 	)
 	let coercedSchema = applyCoercions(rawSchema, options?.coerces)
-	const shouldClose = options?.normalize === false
 
-	if (shouldClose)
+	// a client always sends headers and cookies no route declares
+	if (strict && options.slot !== 'headers' && options.slot !== 'cookie')
 		coercedSchema = nonAdditionalProperties(
 			coercedSchema as any
 		) as TSchema
 
 	const compiled = Compile(coercedSchema)
+	dropCompiledSource(compiled)
 	const hasCodec = HasCodec(coercedSchema)
-	const stripsRejected = !shouldClose && hasClosedObject(coercedSchema)
+	const stripsRejected = !strict && hasClosedObject(coercedSchema)
 	const asyncTbv = TypeBoxValidator.isAsyncMember(coercedSchema, compiled)
 		? createValidator(rawSchema, {
 				coerces: options?.coerces,
@@ -64,13 +72,22 @@ export function compileMultiTypeBoxMember(
 			})
 		: null
 
+	// `Decode` cleans and converts before it checks: a closed schema would
+	// accept unknown keys and drop a union's
+	const decode = (value: unknown) => {
+		if (!strict) return compiled.Clean(compiled.Decode(value))
+		if (!compiled.Check(value)) throw new Error('Invalid value')
+
+		return DecodeUnsafe(nullObject(), coercedSchema, Clone(value))
+	}
+
 	return {
 		isAsync: asyncTbv !== null,
 		check(value: unknown) {
 			if (!hasCodec) return compiled.Check(value)
 
 			try {
-				;(compiled as any).Decode(value)
+				decode(value)
 				return true
 			} catch {
 				return false
@@ -92,7 +109,7 @@ export function compileMultiTypeBoxMember(
 
 			if (hasCodec)
 				try {
-					return compiled.Clean(compiled.Decode(v))
+					return decode(v)
 				} catch {
 					throw new ValidationError(type, value, () =>
 						compiled.Errors(value)
@@ -117,7 +134,7 @@ export function compileMultiTypeBoxMember(
 				v = stripped
 			}
 
-			return compiled.Clean(v)
+			return strict ? v : compiled.Clean(v)
 		}
 	}
 }

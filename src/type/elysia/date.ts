@@ -5,6 +5,7 @@ import type { Type } from 'typebox'
 
 import { isEmpty } from '../../utils'
 import { ELYSIA_TYPES } from '../constants'
+import { pureRefine } from '../shared'
 import type { DateOptions } from '../types'
 import { StringType } from './string'
 import { Union } from './union'
@@ -39,15 +40,19 @@ let sharedDate: ReturnType<
 export function DateType(property?: DateOptions): DateSchema {
 	StringifiedDate ??= Codec(
 		Union([
-			Refine(
-				Unsafe<Date>({ '~kind': 'Date' }),
-				(value) => value instanceof Date,
-				() => 'must be Date'
+			pureRefine(
+				Refine(
+					Unsafe<Date>({ '~kind': 'Date' }),
+					(value) => value instanceof Date,
+					() => 'must be Date'
+				)
 			),
-			Refine(
-				StringType(),
-				(value) => !isNaN(toDate(value).getTime()),
-				() => 'must be Date'
+			pureRefine(
+				Refine(
+					StringType(),
+					(value) => !isNaN(toDate(value).getTime()),
+					() => 'must be Date'
+				)
 			),
 			NumberType()
 		])
@@ -76,17 +81,23 @@ export function DateType(property?: DateOptions): DateSchema {
 }
 
 function DateWithProperty(options: DateOptions) {
-	const checks: [bad: (t: number) => boolean, msg: string][] = []
+	let schema: any = StringifiedDate
+	const toTimestamp = (value: Date | string | number) =>
+		(value instanceof Date ? value : toDate(value)).getTime()
 	const bound = (
 		v: unknown,
 		bad: (t: number, b: number) => boolean,
 		label: string
 	) => {
-		if (typeof v === 'number')
-			checks.push([
-				(t) => bad(t, v),
-				`date must be ${label} ${new Date(v).toISOString()}`
-			])
+		if (typeof v !== 'number') return
+		const msg = `date must be ${label} ${new Date(v).toISOString()}`
+		schema = pureRefine(
+			Refine(
+				schema,
+				(value: Date | string | number) => !bad(toTimestamp(value), v),
+				() => msg
+			)
+		)
 	}
 
 	bound(options.minimumTimestamp, (t, b) => t < b, 'after or equal to')
@@ -95,33 +106,14 @@ function DateWithProperty(options: DateOptions) {
 	bound(options.exclusiveMaximumTimestamp, (t, b) => t >= b, 'before')
 	if (typeof options.multipleOfTimestamp === 'number') {
 		const step = options.multipleOfTimestamp
-		checks.push([
-			(t) => t % step !== 0,
-			`date timestamp must be a multiple of ${step}`
-		])
-	}
-
-	let schema: any = StringifiedDate
-
-	if (checks.length) {
-		let failed = 'must be Date'
-
-		schema = Refine(
-			schema,
-			(value: Date | string | number) => {
-				const t = (
-					value instanceof Date ? value : toDate(value)
-				).getTime()
-
-				for (const [bad, msg] of checks)
-					if (bad(t)) {
-						failed = msg
-						return false
-					}
-
-				return true
-			},
-			() => failed
+		const msg = `date timestamp must be a multiple of ${step}`
+		schema = pureRefine(
+			Refine(
+				schema,
+				(value: Date | string | number) =>
+					toTimestamp(value) % step === 0,
+				() => msg
+			)
 		)
 	}
 
