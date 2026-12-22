@@ -10,11 +10,12 @@ import {
 	ValidationError
 } from './error'
 import type { AnyElysia, CookieOptions } from './index'
-import { parseQuery } from './parse-query'
+import { appendQueryArray, parseQuery } from './parse-query'
 import { parseFormData } from './form-data'
 import { coercePrimitiveRoot } from './replace-schema'
 import {
 	applySchemaDefaults,
+	getQueryArrayKeys,
 	getSchemaProperties,
 	getSchemaValidator,
 	hasType,
@@ -25,6 +26,7 @@ import {
 import { fileType } from './type-system/utils'
 import type { Handler, LifeCycleStore, SchemaValidator } from './types'
 import {
+	getPathStart,
 	hasSetImmediate,
 	mergeCookie,
 	redirect,
@@ -125,6 +127,43 @@ const validateFileTypes = async (
 				)
 }
 
+/**
+ * Run mapResponse hooks, the first value returned replaces the response
+ */
+// A Response and a stream are served as is. A generator is cleaned chunk by
+// chunk as it streams
+const pickResponseValidator = (
+	validators: Record<number, ElysiaTypeCheck<any>> | undefined,
+	status: number,
+	response: unknown
+) => {
+	if (response instanceof Response || response instanceof ReadableStream)
+		return
+
+	if (typeof (response as Generator)?.next !== 'function')
+		return validators?.[status]
+
+	if (validators) (response as any)['~chunk'] = validators
+}
+
+const runMapResponse = async (
+	hooks: NonNullable<LifeCycleStore['mapResponse']>,
+	context: any,
+	response: unknown
+) => {
+	context.response = context.responseValue = response
+
+	for (let i = 0; i < hooks.length; i++) {
+		let mapped: unknown = hooks[i].fn(context)
+		if (mapped instanceof Promise) mapped = await mapped
+
+		if (mapped !== undefined)
+			return (context.response = context.responseValue = mapped)
+	}
+
+	return response
+}
+
 export const createDynamicHandler = (app: AnyElysia) => {
 	const { mapResponse, mapEarlyResponse } = app['~adapter'].handler
 
@@ -177,7 +216,7 @@ export const createDynamicHandler = (app: AnyElysia) => {
 
 	return async (request: Request): Promise<Response> => {
 		const url = request.url,
-			s = url.indexOf('/', 11),
+			s = getPathStart(url),
 			qi = url.indexOf('?', s + 1),
 			path = qi === -1 ? url.substring(s) : url.substring(s, qi)
 
@@ -394,6 +433,28 @@ export const createDynamicHandler = (app: AnyElysia) => {
 			// @ts-expect-error
 			context.query = qi === -1 ? {} : parseQuery(url.substring(qi + 1))
 
+			if (qi !== -1) {
+				const { array, object } = getQueryArrayKeys(
+					validator?.createQuery?.()?.schema
+				)
+
+				if (array)
+					for (const key of Object.keys(array)) {
+						const raw = context.query[key] as
+							| string
+							| string[]
+							| undefined
+						if (raw === undefined) continue
+
+						let value: string | unknown[] | undefined
+						for (const item of Array.isArray(raw) ? raw : [raw])
+							value = appendQueryArray(value, item, object?.[key])
+
+						// @ts-expect-error
+						context.query[key] = value
+					}
+			}
+
 			context.headers = {}
 			for (const [key, value] of request.headers.entries())
 				context.headers[key] = value
@@ -514,9 +575,10 @@ export const createDynamicHandler = (app: AnyElysia) => {
 							validator.headers!,
 							_header
 						)
-				} else if (validator.headers?.Decode)
-					// @ts-ignore
-					context.headers = validator.headers.Decode(context.headers)
+					else if (headerValidator.Decode)
+						// @ts-ignore
+						context.headers = headerValidator.Decode(_header)
+				}
 
 				if (paramsValidator?.provider === 'standard') {
 					context.params = await validateStandardSchema(
@@ -634,12 +696,11 @@ export const createDynamicHandler = (app: AnyElysia) => {
 					bodyValidator?.provider !== 'standard' &&
 					validator.body?.Decode
 				) {
-						let decoded = validator.body.Decode(body) as any
-						if (decoded instanceof Promise)
-							decoded = await decoded
+					let decoded = validator.body.Decode(body) as any
+					if (decoded instanceof Promise) decoded = await decoded
 
-						// Zod returns { value: ... } wrapper
-						context.body = decoded?.value ?? decoded
+					// Zod returns { value: ... } wrapper
+					context.body = decoded?.value ?? decoded
 				}
 			}
 
@@ -650,6 +711,14 @@ export const createDynamicHandler = (app: AnyElysia) => {
 					if (response instanceof Promise) response = await response
 
 					if (response instanceof ElysiaCustomStatusResponse) {
+						// a status from resolve ends the request as is
+						if (!hook.subType && hooks.mapResponse?.length)
+							response = await runMapResponse(
+								hooks.mapResponse,
+								context,
+								response
+							)
+
 						const result = mapEarlyResponse(response, context.set)
 						if (result)
 							return (context.response = result) as Response
@@ -681,6 +750,13 @@ export const createDynamicHandler = (app: AnyElysia) => {
 								if (newResponse) response = newResponse
 							}
 
+						if (hooks.mapResponse?.length)
+							response = await runMapResponse(
+								hooks.mapResponse,
+								context,
+								response
+							)
+
 						const result = mapEarlyResponse(response, context.set)
 						// @ts-expect-error
 						if (result) return (context.response = result)
@@ -691,7 +767,107 @@ export const createDynamicHandler = (app: AnyElysia) => {
 				typeof handle === 'function' ? handle(context) : handle
 			if (response instanceof Promise) response = await response
 
-			if (!hooks.afterHandle?.length) {
+			if (hooks.afterHandle?.length) {
+				;(
+					context as Context & {
+						response: unknown
+					}
+				).response = response
+
+				for (let i = 0; i < hooks.afterHandle.length; i++) {
+					let response: unknown = hooks.afterHandle[i].fn(
+						context as Context & {
+							response: unknown
+						}
+					)
+					if (response instanceof Promise) response = await response
+
+					// a hook that returns nothing leaves the response as is
+					if (response === undefined) continue
+
+					const isCustomStatuResponse =
+						response instanceof ElysiaCustomStatusResponse
+
+					const status = isCustomStatuResponse
+						? (response as ElysiaCustomStatusResponse<any>).code
+						: set.status
+							? typeof set.status === 'string'
+								? StatusMap[set.status]
+								: set.status
+							: 200
+
+					if (isCustomStatuResponse) {
+						set.status = status
+						response = (response as ElysiaCustomStatusResponse<any>)
+							.response
+					}
+
+					const responseValidator = pickResponseValidator(
+						validator?.createResponse?.(),
+						status,
+						response
+					)
+
+					if (responseValidator?.provider === 'standard')
+						response = await validateStandardSchema(
+							'response',
+							responseValidator,
+							response
+						)
+					else if (responseValidator?.Check(response) === false) {
+						if (responseValidator?.Clean) {
+							try {
+								const temp = responseValidator.Clean(response)
+								if (responseValidator?.Check(temp) === false)
+									throw new ValidationError(
+										'response',
+										responseValidator,
+										response
+									)
+
+								response = temp
+							} catch (error) {
+								if (error instanceof ValidationError)
+									throw error
+
+								throw new ValidationError(
+									'response',
+									responseValidator,
+									response
+								)
+							}
+						} else
+							throw new ValidationError(
+								'response',
+								responseValidator,
+								response
+							)
+					}
+
+					if (responseValidator?.Encode)
+						context.response = response =
+							responseValidator.Encode(response)
+
+					if (responseValidator?.Clean)
+						try {
+							context.response = response =
+								responseValidator.Clean(response)
+						} catch {}
+
+					if (hooks.mapResponse?.length)
+						response = await runMapResponse(
+							hooks.mapResponse,
+							context,
+							response
+						)
+
+					const result = mapEarlyResponse(response, context.set)
+					// @ts-expect-error
+					if (result !== undefined) return (context.response = result)
+				}
+			}
+
+			{
 				const isCustomStatuResponse =
 					response instanceof ElysiaCustomStatusResponse
 
@@ -708,8 +884,11 @@ export const createDynamicHandler = (app: AnyElysia) => {
 					response = response.response
 				}
 
-				const responseValidator =
-					validator?.createResponse?.()?.[status]
+				const responseValidator = pickResponseValidator(
+					validator?.createResponse?.(),
+					status,
+					response
+				)
 
 				if (responseValidator?.provider === 'standard')
 					response = await validateStandardSchema(
@@ -753,90 +932,6 @@ export const createDynamicHandler = (app: AnyElysia) => {
 					try {
 						response = responseValidator.Clean(response)
 					} catch {}
-			} else {
-				;(
-					context as Context & {
-						response: unknown
-					}
-				).response = response
-
-				for (let i = 0; i < hooks.afterHandle.length; i++) {
-					let response: unknown = hooks.afterHandle[i].fn(
-						context as Context & {
-							response: unknown
-						}
-					)
-					if (response instanceof Promise) response = await response
-
-					const isCustomStatuResponse =
-						response instanceof ElysiaCustomStatusResponse
-
-					const status = isCustomStatuResponse
-						? (response as ElysiaCustomStatusResponse<any>).code
-						: set.status
-							? typeof set.status === 'string'
-								? StatusMap[set.status]
-								: set.status
-							: 200
-
-					if (isCustomStatuResponse) {
-						set.status = status
-						response = (response as ElysiaCustomStatusResponse<any>)
-							.response
-					}
-
-					const responseValidator =
-						validator?.createResponse?.()?.[status]
-
-					if (responseValidator?.provider === 'standard')
-						response = await validateStandardSchema(
-							'response',
-							responseValidator,
-							response
-						)
-					else if (responseValidator?.Check(response) === false) {
-						if (responseValidator?.Clean) {
-							try {
-								const temp = responseValidator.Clean(response)
-								if (responseValidator?.Check(temp) === false)
-									throw new ValidationError(
-										'response',
-										responseValidator,
-										response
-									)
-
-								response = temp
-							} catch (error) {
-								if (error instanceof ValidationError) throw error
-
-								throw new ValidationError(
-									'response',
-									responseValidator,
-									response
-								)
-							}
-						} else
-							throw new ValidationError(
-								'response',
-								responseValidator,
-								response
-							)
-					}
-
-					if (responseValidator?.Encode)
-						context.response = response =
-							responseValidator.Encode(response)
-
-					if (responseValidator?.Clean)
-						try {
-							context.response = response =
-								responseValidator.Clean(response)
-						} catch {}
-
-					const result = mapEarlyResponse(response, context.set)
-					// @ts-expect-error
-					if (result !== undefined) return (context.response = result)
-				}
 			}
 
 			if (context.set.cookie && cookieMeta?.sign) {
@@ -875,6 +970,13 @@ export const createDynamicHandler = (app: AnyElysia) => {
 				}
 			}
 
+			if (hooks.mapResponse?.length)
+				response = await runMapResponse(
+					hooks.mapResponse,
+					context,
+					response
+				)
+
 			// @ts-expect-error
 			return mapResponse((context.response = response), context.set)
 		} catch (error) {
@@ -886,6 +988,9 @@ export const createDynamicHandler = (app: AnyElysia) => {
 			// ? Since error is reconciled in mergeResponseWithHeaders, this is not needed (if I'm not drunk)
 			// if ((reportedError as ElysiaErrors).status)
 			// 	set.status = (reportedError as ElysiaErrors).status
+
+			// what the handler returned is not the response of its error
+			context.response = undefined
 
 			// @ts-expect-error private
 			return app.handleError(context, reportedError)

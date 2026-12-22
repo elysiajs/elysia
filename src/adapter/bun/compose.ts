@@ -2,7 +2,13 @@ import { mapEarlyResponse } from './handler'
 import { sucrose, type Sucrose } from '../../sucrose'
 import { createHoc, createOnRequestHandler, isAsync } from '../../compose'
 
-import { randomId, ELYSIA_REQUEST_ID, redirect, isNotEmpty } from '../../utils'
+import {
+	randomId,
+	ELYSIA_REQUEST_ID,
+	redirect,
+	isNotEmpty,
+	pathStart
+} from '../../utils'
 import { status } from '../../error'
 import { ELYSIA_TRACE } from '../../trace'
 
@@ -36,11 +42,9 @@ const createContext = (
 
 	const isDynamic = /[:*]/.test(route.path)
 
-	const standardHostname = app.config.handler?.standardHostname ?? true
-
 	const getQi =
 		`const u=request.url,` +
-		`s=u.indexOf('/',${standardHostname ? 11 : 7}),` +
+		`s=${pathStart('u')},` +
 		`qi=u.indexOf('?',s+1)\n`
 
 	const needsQuery =
@@ -90,7 +94,7 @@ const createContext = (
 		let decoratorsLiteral = ''
 		// @ts-expect-error private
 		for (const key of Object.keys(app.singleton.decorator))
-			decoratorsLiteral += `,'${key}':decorator['${key}']`
+			decoratorsLiteral += `,${JSON.stringify(key)}:decorator[${JSON.stringify(key)}]`
 
 		fnLiteral += decoratorsLiteral
 	}

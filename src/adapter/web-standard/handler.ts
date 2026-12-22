@@ -1,6 +1,7 @@
 /* eslint-disable sonarjs/no-nested-switch */
 /* eslint-disable sonarjs/no-duplicate-string */
 import {
+	constructorName,
 	createResponseHandler,
 	createStreamHandler,
 	handleFile,
@@ -57,7 +58,7 @@ export const mapResponse = (
 	if (isNotEmpty(set.headers) || set.status !== 200 || set.cookie) {
 		handleSet(set)
 
-		switch (response?.constructor?.name) {
+		switch (constructorName(response)) {
 			case 'String':
 				if (!set.headers['content-type'])
 					set.headers['content-type'] = 'text/plain'
@@ -211,7 +212,7 @@ export const mapEarlyResponse = (
 	if (isNotEmpty(set.headers) || set.status !== 200 || set.cookie) {
 		handleSet(set)
 
-		switch (response?.constructor?.name) {
+		switch (constructorName(response)) {
 			case 'String':
 				if (!set.headers['content-type'])
 					set.headers['content-type'] = 'text/plain'
@@ -342,7 +343,7 @@ export const mapEarlyResponse = (
 				return new Response(response as any, set as any)
 		}
 	} else
-		switch (response?.constructor?.name) {
+		switch (constructorName(response)) {
 			case 'String':
 				if (!set.headers['content-type'])
 					set.headers['content-type'] = 'text/plain'
@@ -479,7 +480,7 @@ export const mapCompactResponse = (
 	response: unknown,
 	request?: Request
 ): Response => {
-	switch (response?.constructor?.name) {
+	switch (constructorName(response)) {
 		case 'String':
 			return new Response(response as string, {
 				headers: {

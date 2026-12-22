@@ -6,6 +6,47 @@ const KEY_NEEDS_DECODE = 2
 const VALUE_HAS_PLUS = 4
 const VALUE_NEEDS_DECODE = 8
 
+// Join a value of an array key with the ones already read
+// A lone value is kept as a string for the schema to coerce
+export function appendQueryArray(
+	current: string | unknown[] | undefined,
+	value: string,
+	isObject?: unknown
+) {
+	let values: unknown[]
+
+	if (
+		value.charCodeAt(0) === 91 &&
+		value.charCodeAt(value.length - 1) === 93
+	) {
+		if (isObject)
+			try {
+				values = JSON.parse(value)
+			} catch {
+				// malformed value is kept as is for validation to reject
+				values = [value]
+			}
+		else values = value.slice(1, -1).split(',')
+
+		if (current === undefined) return values
+	} else {
+		if (current === undefined) return value
+
+		// has , (as used in nuqs), a JSON item has its own commas
+		values = isObject ? [value] : value.split(',')
+	}
+
+	const joined = Array.isArray(current)
+		? current
+		: isObject
+			? [current]
+			: current.split(',')
+
+	for (let i = 0; i < values.length; i++) joined.push(values[i])
+
+	return joined
+}
+
 // Parse query without array
 export function parseQueryFromURL(
 	input: string,
@@ -89,28 +130,13 @@ export function parseQueryFromURL(
 
 		const currentValue = result[finalKey]
 
-		if (array && array?.[finalKey]) {
-			if (finalValue.charCodeAt(0) === 91) {
-				if (object && object?.[finalKey])
-					finalValue = JSON.parse(finalValue) as any
-				else finalValue = finalValue.slice(1, -1).split(',') as any
-
-				if (currentValue === undefined) result[finalKey] = finalValue
-				else if (Array.isArray(currentValue))
-					currentValue.push(...finalValue)
-				else {
-					result[finalKey] = finalValue
-					result[finalKey].unshift(currentValue)
-				}
-			} else {
-				if (currentValue === undefined) result[finalKey] = finalValue
-				else if (Array.isArray(currentValue))
-					currentValue.push(finalValue)
-				else result[finalKey] = [currentValue, finalValue]
-			}
-		} else {
-			result[finalKey] = finalValue
-		}
+		if (array && array?.[finalKey])
+			result[finalKey] = appendQueryArray(
+				currentValue,
+				finalValue,
+				object?.[finalKey]
+			)
+		else result[finalKey] = finalValue
 	}
 }
 

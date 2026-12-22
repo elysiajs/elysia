@@ -189,8 +189,7 @@ describe.each([true, false])('core security boundaries (aot: %s)', (aot) => {
 		const input = { toString: Object.prototype.toString }
 		const app = new Elysia({ aot }).post(
 			'/',
-			({ body }) =>
-				(body as any).toString === Object.prototype.toString,
+			({ body }) => (body as any).toString === Object.prototype.toString,
 			{
 				parse: () => input,
 				body: t.Object({
@@ -225,16 +224,57 @@ describe.each([true, false])('core security boundaries (aot: %s)', (aot) => {
 				const nestedParams = (params as any).nested
 				const nestedQuery = (query as any).nested
 				return {
-					body: [(body as any).toString, (body as any).constructor, (body as any).__proto__],
-					nested: [nested.toString, nested.constructor, nested.__proto__],
-					header: [(headers as any).toString, (headers as any).constructor, (headers as any).__proto__],
-					nestedHeader: [nestedHeader.toString, nestedHeader.constructor, nestedHeader.__proto__],
-					params: [(params as any).toString, (params as any).constructor, (params as any).__proto__],
-					nestedParams: [nestedParams.toString, nestedParams.constructor, nestedParams.__proto__],
-					query: [(query as any).toString, (query as any).constructor, (query as any).__proto__],
-					nestedQuery: [nestedQuery.toString, nestedQuery.constructor, nestedQuery.__proto__],
+					body: [
+						(body as any).toString,
+						(body as any).constructor,
+						(body as any).__proto__
+					],
+					nested: [
+						nested.toString,
+						nested.constructor,
+						nested.__proto__
+					],
+					header: [
+						(headers as any).toString,
+						(headers as any).constructor,
+						(headers as any).__proto__
+					],
+					nestedHeader: [
+						nestedHeader.toString,
+						nestedHeader.constructor,
+						nestedHeader.__proto__
+					],
+					params: [
+						(params as any).toString,
+						(params as any).constructor,
+						(params as any).__proto__
+					],
+					nestedParams: [
+						nestedParams.toString,
+						nestedParams.constructor,
+						nestedParams.__proto__
+					],
+					query: [
+						(query as any).toString,
+						(query as any).constructor,
+						(query as any).__proto__
+					],
+					nestedQuery: [
+						nestedQuery.toString,
+						nestedQuery.constructor,
+						nestedQuery.__proto__
+					],
 					normal: (body as any).normal,
-					own: [body, nested, headers, nestedHeader, params, nestedParams, query, nestedQuery].every((value) =>
+					own: [
+						body,
+						nested,
+						headers,
+						nestedHeader,
+						params,
+						nestedParams,
+						query,
+						nestedQuery
+					].every((value) =>
 						['toString', 'constructor', '__proto__'].every((key) =>
 							Object.prototype.hasOwnProperty.call(value, key)
 						)
@@ -248,7 +288,10 @@ describe.each([true, false])('core security boundaries (aot: %s)', (aot) => {
 					normal: t.String({ default: 'default' })
 				}),
 				headers: t.Object(
-					{ ...defaults, nested: t.Object(defaults, { default: {} }) },
+					{
+						...defaults,
+						nested: t.Object(defaults, { default: {} })
+					},
 					{ additionalProperties: true }
 				),
 				params: t.Object({
@@ -294,8 +337,12 @@ describe.each([true, false])('core security boundaries (aot: %s)', (aot) => {
 					t.Object({ right: t.String({ default: 'right' }) })
 				]),
 				union: t.Union([
-					t.Object({ selected: t.Literal('first', { default: 'first' }) }),
-					t.Object({ selected: t.Literal('second', { default: 'second' }) })
+					t.Object({
+						selected: t.Literal('first', { default: 'first' })
+					}),
+					t.Object({
+						selected: t.Literal('second', { default: 'second' })
+					})
 				]),
 				tuple: t.Tuple([t.String({ default: 'tuple' })], {
 					default: []

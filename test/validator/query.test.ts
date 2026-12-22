@@ -1196,4 +1196,160 @@ describe('Query Validator', () => {
 
 		expect(response.page).toBe(5)
 	})
+
+	// A single value reaches ArrayQuery as a string, so the route-level Check
+	// passes and the item is only validated inside the transform
+	it('reject invalid single value query array the same with and without aot', async () => {
+		const cases = [
+			[t.Array(t.UnionEnum(['open', 'closed'])), 'bogus'],
+			[t.Array(t.UnionEnum(['open', 'closed'])), 'open,bogus'],
+			[t.Array(t.Numeric()), 'x'],
+			[t.Array(t.String(), { minItems: 2 }), 'x']
+		] as const
+
+		for (const [state, value] of cases) {
+			const [compiled, dynamic] = await Promise.all(
+				[true, false].map(async (aot) => {
+					const response = await new Elysia({ aot })
+						.get('/', ({ query }) => query, {
+							query: t.Object({ state })
+						})
+						.handle(req(`/?state=${value}`))
+
+					return {
+						status: response.status,
+						body: (await response.json()) as { type: string }
+					}
+				})
+			)
+
+			expect(compiled.status).toBe(422)
+			expect(compiled.body.type).toBe('validation')
+			expect(dynamic).toEqual(compiled)
+		}
+	})
+
+	// Each repeated key used to be checked alone against the array schema,
+	// and commas inside repeated keys were expanded after the last check
+	it('apply query array constraints after repeated keys and commas are joined', async () => {
+		const cases = [
+			[t.Array(t.String(), { minItems: 2 }), 'state=x&state=y', ['x', 'y']],
+			[t.Array(t.String(), { minItems: 2 }), 'state=x,y', ['x', 'y']],
+			[t.Array(t.String(), { minItems: 2 }), 'state=x,y&state=z', ['x', 'y', 'z']],
+			[t.Array(t.Numeric(), { minItems: 2 }), 'state=1&state=2', [1, 2]],
+			[t.Array(t.Numeric(), { minItems: 2 }), 'state=1,2', [1, 2]],
+			[t.Array(t.String(), { maxItems: 2 }), 'state=x,y&state=z', null],
+			[t.Array(t.String(), { maxItems: 2 }), 'state=x,y,z', null],
+			[t.Array(t.String(), { uniqueItems: true }), 'state=x,y&state=x', null]
+		] as const
+
+		for (const [state, query, expected] of cases) {
+			const [compiled, dynamic] = await Promise.all(
+				[true, false].map(async (aot) => {
+					const response = await new Elysia({ aot })
+						.get('/', ({ query }) => query, {
+							query: t.Object({ state })
+						})
+						.handle(req(`/?${query}`))
+
+					return {
+						status: response.status,
+						body: (await response.json()) as {
+							type?: string
+							state?: unknown
+						}
+					}
+				})
+			)
+
+			if (expected) {
+				expect(compiled.status).toBe(200)
+				expect(compiled.body.state).toEqual(expected)
+			} else {
+				expect(compiled.status).toBe(422)
+				expect(compiled.body.type).toBe('validation')
+			}
+
+			expect(dynamic).toEqual(compiled)
+		}
+	})
+
+	// The route validates what the handler receives: a repeated key with
+	// commas or brackets is one array before the schema is checked
+	it('expand commas and brackets of a repeated query array before validation', async () => {
+		const state = t.UnionEnum(['open', 'closed'])
+		const point = t.Object({ x: t.Number(), y: t.Number() })
+		const json = (value: unknown) =>
+			encodeURIComponent(JSON.stringify(value))
+
+		const cases = [
+			[t.Array(t.String(), { minItems: 3 }), 'state=x,y&state=z', ['x', 'y', 'z']],
+			[t.Array(state), 'state=open,closed&state=open', ['open', 'closed', 'open']],
+			[t.Array(t.Numeric()), 'state=1,2&state=3', [1, 2, 3]],
+			[t.Array(state), 'state=open,bogus&state=closed', null],
+			[t.Array(state), 'state=[open,closed]', ['open', 'closed']],
+			[t.Array(state), 'state=open&state=[closed]', ['open', 'closed']],
+			[t.Array(t.Numeric(), { minItems: 2 }), 'state=[1,2]', [1, 2]],
+			[t.Array(t.Numeric()), 'state=[1,2]&state=3,4', [1, 2, 3, 4]],
+			[t.Array(state), 'state=[bogus]', null],
+			// a value that only starts with a bracket is not a list
+			[t.Array(t.String()), 'state=[wip]%20fix', ['[wip] fix']],
+			[t.Array(t.String()), 'state=[wip]%20fix&state=x', ['[wip] fix', 'x']],
+			// a lone value of a string or array union stays a string
+			[t.Union([t.String(), t.Array(t.String())]), 'state=x,y', 'x,y'],
+			// commas of a JSON item are not separators
+			[
+				t.Array(point),
+				`state=${json({ x: 1, y: 2 })}&state=${json({ x: 3, y: 4 })}`,
+				[
+					{ x: 1, y: 2 },
+					{ x: 3, y: 4 }
+				]
+			],
+			[
+				t.Array(point),
+				`state=${json([{ x: 1, y: 2 }])}&state=${json({ x: 3, y: 4 })}`,
+				[
+					{ x: 1, y: 2 },
+					{ x: 3, y: 4 }
+				]
+			]
+		] as const
+
+		for (const [schema, query, expected] of cases) {
+			const [compiled, dynamic] = await Promise.all(
+				[true, false].map(async (aot) => {
+					let transformed: unknown
+
+					const response = await new Elysia({ aot })
+						.get('/', ({ query }) => query, {
+							query: t.Object({ state: schema }),
+							transform({ query }) {
+								transformed = structuredClone(query.state)
+							}
+						})
+						.handle(req(`/?${query}`))
+
+					return {
+						status: response.status,
+						body: (await response.json()) as {
+							type?: string
+							state?: unknown
+						},
+						transformed
+					}
+				})
+			)
+
+			if (expected) {
+				expect(compiled.status).toBe(200)
+				expect(compiled.body.state).toEqual(expected)
+			} else {
+				expect(compiled.status).toBe(422)
+				expect(compiled.body.type).toBe('validation')
+			}
+
+			expect(dynamic).toEqual(compiled)
+		}
+	})
 })

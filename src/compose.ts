@@ -46,9 +46,9 @@ import {
 	applySchemaDefaults,
 	cloneSchemaInput,
 	getCookieValidator,
+	getQueryArrayKeys,
 	getSchemaProperties,
 	getSchemaValidator,
-	hasElysiaMeta,
 	hasType,
 	isUnion,
 	unwrapImportSchema
@@ -148,7 +148,7 @@ const createReport = ({
 				`${alias ? 'const ' : ''}${alias ?? reporter}${i}=trace${i}.${event}({` +
 					`id,` +
 					`event:'${event}',` +
-					`name:'${name}',` +
+					`name:${JSON.stringify(name)},` +
 					`begin:performance.now(),` +
 					`total:${total}` +
 					`})\n`
@@ -181,7 +181,7 @@ const createReport = ({
 						`${reporter}Child${i}=${reporter}${i}.resolveChild?.shift()?.({` +
 							`id,` +
 							`event:'${event}',` +
-							`name:'${name}',` +
+							`name:${JSON.stringify(name)},` +
 							`begin:performance.now()` +
 							`})\n`
 					)
@@ -360,7 +360,11 @@ const composeValidationFactory = ({
 			code += 'break\n'
 		}
 
-		return code + '}'
+		// a generator is cleaned chunk by chunk as it streams
+		return (
+			code +
+			`}else if(typeof ${name}?.next==='function')${name}['~chunk']=validator.response\n`
+		)
 	}
 })
 
@@ -396,10 +400,55 @@ export const isAsync = (v: Function | HookContainer) => {
 		return false
 	}
 
-	const result = matchFnReturn.test(literal)
+	// bound function and Proxy has no source to read, so it may be async
+	const result =
+		matchFnReturn.test(literal) || literal.includes('[native code]')
 	if (isObject) v.isAsync = result
 
 	return result
+}
+
+const matchNonLiteralReturn = /\breturn\b(?!\s*[{;}])/
+const matchObjectLiteral = /^\(\s*\{[^]*\}\s*\)$/
+
+/**
+ * Whether a function can be read to return an object literal or nothing,
+ * so its result is known not to be a promise without running it
+ *
+ * Anything else, eg. `return decision`, has to be checked at runtime
+ */
+const returnsObjectLiteral = (fn: Function) => {
+	const literal = fn.toString()
+
+	// `c => c.value` has no parenthesis around its parameter to skip
+	const arrow = literal.indexOf(
+		'=>',
+		literal.charCodeAt(0) === 40 ? literal.indexOf(')') : 0
+	)
+
+	if (arrow !== -1) {
+		const body = literal.slice(arrow + 2).trim()
+
+		// `=> ({ ... })`
+		if (body.charCodeAt(0) !== 123) {
+			if (!matchObjectLiteral.test(body)) return false
+
+			// the object has to be the whole body, not `({}) || promise()`
+			const end = body.lastIndexOf('}')
+			let depth = 0
+
+			for (let i = body.indexOf('{'); i < end; i++) {
+				const char = body.charCodeAt(i)
+
+				if (char === 123) depth++
+				else if (char === 125 && --depth === 0) return false
+			}
+
+			return true
+		}
+	}
+
+	return !matchNonLiteralReturn.test(literal)
 }
 
 const hasReturn = (v: string | HookContainer<any> | Function) => {
@@ -444,7 +493,9 @@ const hasReturn = (v: string | HookContainer<any> | Function) => {
 		}
 	}
 
-	const result = fnLiteral.includes('return')
+	// bound function and Proxy has no source to read, so it may return
+	const result =
+		fnLiteral.includes('return') || fnLiteral.includes('[native code]')
 
 	if (isObject) v.hasReturn = result
 
@@ -511,24 +562,6 @@ export const composeHandler = ({
 			// @ts-ignore If it's not instanceof Response, it might be a polyfill (only on Node)
 			(handler?.constructor?.name === 'Response' &&
 				typeof (handler as Response)?.clone === 'function')
-
-		if (
-			hooks.parse?.length &&
-			hooks.transform?.length &&
-			hooks.beforeHandle?.length &&
-			hooks.afterHandle?.length
-		) {
-			if (isResponse)
-				return Function(
-					'a',
-					'"use strict";\n' + `return function(){return a.clone()}`
-				)(handler)
-
-			return Function(
-				'a',
-				'"use strict";\n' + 'return function(){return a}'
-			)(handler)
-		}
 
 		if (isResponse) {
 			const response = handler as Response
@@ -712,7 +745,8 @@ export const composeHandler = ({
 
 		const options = cookieMeta
 			? `{secrets:${
-					cookieMeta.secrets !== undefined && cookieMeta.secrets !== null
+					cookieMeta.secrets !== undefined &&
+					cookieMeta.secrets !== null
 						? typeof cookieMeta.secrets === 'string'
 							? JSON.stringify(cookieMeta.secrets)
 							: '[' +
@@ -753,29 +787,10 @@ export const composeHandler = ({
 	}
 
 	if (hasQuery) {
-		let arrayProperties: Record<string, true> = {}
-		let objectProperties: Record<string, true> = {}
-		let hasArrayProperty = false
-		let hasObjectProperty = false
-
-		if (validator.query?.schema) {
-			const schema = unwrapImportSchema(validator.query?.schema)
-			const properties = getSchemaProperties(schema)
-
-			if (properties) {
-				for (const [key, value] of Object.entries(properties)) {
-					if (hasElysiaMeta('ArrayQuery', value as TSchema)) {
-						arrayProperties[key] = true
-						hasArrayProperty = true
-					}
-
-					if (hasElysiaMeta('ObjectString', value as TSchema)) {
-						objectProperties[key] = true
-						hasObjectProperty = true
-					}
-				}
-			}
-		}
+		const { array: arrayProperties, object: objectProperties } =
+			getQueryArrayKeys(validator.query?.schema)
+		const hasArrayProperty = arrayProperties !== undefined
+		const hasObjectProperty = objectProperties !== undefined
 
 		fnLiteral +=
 			'if(c.qi===-1){' +
@@ -810,11 +825,23 @@ export const composeHandler = ({
 	const isAsyncBeforeHandle = (hook: HookContainer) =>
 		isAsync(hook) || hook.fn.toString().includes('[native code]')
 
+	// derive and resolve are merged into context, a promise merged as-is
+	// contributes nothing, so the result is awaited at runtime when it is one
+	const mayResolveLater = (hook: HookContainer) =>
+		(hook.subType === 'derive' ||
+			hook.subType === 'mapDerive' ||
+			hook.subType === 'resolve' ||
+			hook.subType === 'mapResolve') &&
+		!isAsync(hook) &&
+		!returnsObjectLiteral(hook.fn)
+
 	const maybeAsync =
 		hasCookie ||
 		hasBody ||
 		isAsyncHandler ||
 		!!hooks.parse?.length ||
+		!!hooks.transform?.some(mayResolveLater) ||
+		!!hooks.beforeHandle?.some(mayResolveLater) ||
 		!!hooks.afterHandle?.some(isAsync) ||
 		!!hooks.beforeHandle?.some(isAsyncBeforeHandle) ||
 		!!hooks.transform?.some(isAsync) ||
@@ -995,7 +1022,7 @@ export const composeHandler = ({
 							`if(index!==-1)contentType=contentType.substring(0,index)}\n` +
 							`else{contentType=''}` +
 							`c.contentType=contentType\n` +
-							`let result=parser['${parser}'](c, contentType)\n` +
+							`let result=parser[${JSON.stringify(parser)}](c, contentType)\n` +
 							`if(result instanceof Promise)result=await result\n` +
 							`if(result instanceof ElysiaCustomStatusResponse)throw result\n` +
 							`if(result!==undefined)c.body=result\n` +
@@ -1027,8 +1054,12 @@ export const composeHandler = ({
 				hasDefaultParser = true
 				const isOptionalBody = !!validator.body?.isOptional
 
+				// parameters are not part of the media type, `text/plain; j=1`
+				// is still text
 				fnLiteral +=
-					`if(contentType)` +
+					`if(contentType){` +
+					`const index=contentType.indexOf(';')\n` +
+					`if(index!==-1)contentType=contentType.substring(0,index)\n` +
 					`switch(contentType.charCodeAt(12)){` +
 					`\ncase 106:` +
 					adapter.parser.json(isOptionalBody) +
@@ -1051,7 +1082,7 @@ export const composeHandler = ({
 					adapter.parser.text(isOptionalBody) +
 					`}` +
 					`break\n` +
-					`}`
+					`}}`
 			}
 
 			const reporter = report('parse', {
@@ -1111,7 +1142,7 @@ export const composeHandler = ({
 
 							default:
 								fnLiteral +=
-									`let ${name}=parser['${hooks.parse[i].fn}'](c,contentType)\n` +
+									`let ${name}=parser[${JSON.stringify(hooks.parse[i].fn)}](c,contentType)\n` +
 									`if(${name} instanceof Promise)${name}=await ${name}\n` +
 									`if(${name}!==undefined){c.body=${name};used=true;}\n`
 						}
@@ -1165,17 +1196,23 @@ export const composeHandler = ({
 					`break` +
 					'\n'
 
-				for (const key of Object.keys(app['~parser']))
+				// a parser name is data, it is never written as code
+				const parsers = Object.keys(app['~parser'])
+				for (let i = 0; i < parsers.length; i++) {
+					const key = JSON.stringify(parsers[i])
+					const name = `bp${i}`
+
 					fnLiteral +=
-						`case '${key}':` +
-						`let bo${key}=parser['${key}'](c,contentType)\n` +
-						`if(bo${key} instanceof Promise)bo${key}=await bo${key}\n` +
-						`if(bo${key} instanceof ElysiaCustomStatusResponse){` +
-						mapResponse(`bo${key}`) +
+						`case ${key}:` +
+						`let ${name}=parser[${key}](c,contentType)\n` +
+						`if(${name} instanceof Promise)${name}=await ${name}\n` +
+						`if(${name} instanceof ElysiaCustomStatusResponse){` +
+						mapResponse(name) +
 						`}` +
-						`if(bo${key}!==undefined)c.body=bo${key}\n` +
+						`if(${name}!==undefined)c.body=${name}\n` +
 						`break` +
 						'\n'
+				}
 
 				if (hooks.parse?.length) fnLiteral += '}'
 
@@ -1206,6 +1243,9 @@ export const composeHandler = ({
 				fnLiteral += isAsync(transform)
 					? `transformed=await e.transform[${i}](c)\n`
 					: `transformed=e.transform[${i}](c)\n`
+
+				if (mayResolveLater(transform))
+					fnLiteral += `if(transformed instanceof Promise)transformed=await transformed\n`
 
 				if (transform.subType === 'mapDerive')
 					fnLiteral +=
@@ -1279,8 +1319,10 @@ export const composeHandler = ({
 		}
 
 		if (validator.params) {
+			// Bun's `request.params` doesn't allow a property to be
+			// redefined, defaults are applied to a copy
 			if (validator.params.hasDefault)
-				fnLiteral += `c.params=applySchemaDefaults(validator.params,c.params,true)\n`
+				fnLiteral += `c.params=applySchemaDefaults(validator.params,{...c.params},true)\n`
 
 			if (validator.params.provider === 'standard') {
 				fnLiteral +=
@@ -1354,7 +1396,18 @@ export const composeHandler = ({
 
 		if (hasBody && validator.body) {
 			if (validator.body.hasTransform || validator.body.isOptional)
-				fnLiteral += `let isNotEmptyObject\n`
+				fnLiteral += `let hasBodyValue\n`
+
+			// An optional body may be absent: nothing, an empty string, or
+			// an empty object when the schema is an object, as an empty form
+			// is parsed to one. Anything else is validated and decoded,
+			// including a primitive and an empty array
+			const hasBodyValue =
+				`hasBodyValue=c.body!==undefined&&c.body!==null&&c.body!==""` +
+				(unwrapImportSchema(validator.body.schema)?.type === 'object'
+					? `&&(typeof c.body!=="object"||Array.isArray(c.body)||isNotEmpty(c.body)||c.body instanceof ArrayBuffer)`
+					: '') +
+				'\n'
 
 			const hasUnion = isUnion(validator.body.schema)
 			let hasNonUnionFileWithDefault = false
@@ -1374,14 +1427,13 @@ export const composeHandler = ({
 					type: 'body',
 					normalize
 				})
-				if (cleanBody)
-					fnLiteral += `c.body=cloneSchemaInput(c.body)\n`
+				if (cleanBody) fnLiteral += `c.body=cloneSchemaInput(c.body)\n`
 				fnLiteral += cleanBody
 
 				fnLiteral += `c.body=applySchemaDefaults(validator.body,c.body)\n`
 
 				if (validator.body.hasTransform || validator.body.isOptional)
-					fnLiteral += `isNotEmptyObject=c.body&&(typeof c.body==="object"&&(isNotEmpty(c.body)||c.body instanceof ArrayBuffer))\n`
+					fnLiteral += hasBodyValue
 
 				if (validator.body.provider === 'standard') {
 					fnLiteral +=
@@ -1393,7 +1445,7 @@ export const composeHandler = ({
 				} else if (validator.body?.schema?.noValidate !== true) {
 					if (validator.body.isOptional)
 						fnLiteral +=
-							`if(isNotEmptyObject&&validator.body.Check(c.body)===false){` +
+							`if(hasBodyValue&&validator.body.Check(c.body)===false){` +
 							validation.validate('body') +
 							'}'
 					else
@@ -1411,7 +1463,7 @@ export const composeHandler = ({
 				})
 
 				if (validator.body.hasTransform || validator.body.isOptional)
-					fnLiteral += `isNotEmptyObject=c.body&&(typeof c.body==="object"&&(isNotEmpty(c.body)||c.body instanceof ArrayBuffer))\n`
+					fnLiteral += hasBodyValue
 
 				if (validator.body.provider === 'standard') {
 					fnLiteral +=
@@ -1423,7 +1475,7 @@ export const composeHandler = ({
 				} else if (validator.body?.schema?.noValidate !== true) {
 					if (validator.body.isOptional)
 						fnLiteral +=
-							`if(isNotEmptyObject&&validator.body.Check(c.body)===false){` +
+							`if(hasBodyValue&&validator.body.Check(c.body)===false){` +
 							validation.validate('body') +
 							'}'
 					else
@@ -1548,7 +1600,7 @@ export const composeHandler = ({
 
 			if (validator.body.hasTransform)
 				fnLiteral += coerceTransformDecodeError(
-					`if(isNotEmptyObject)c.body=validator.body.Decode(c.body)\n`,
+					`if(hasBodyValue)c.body=validator.body.Decode(c.body)\n`,
 					'body',
 					allowUnsafeValidationDetails
 				)
@@ -1627,6 +1679,9 @@ export const composeHandler = ({
 					fnLiteral += asyncBeforeHandle
 						? `resolved=await e.beforeHandle[${i}](c);\n`
 						: `resolved=e.beforeHandle[${i}](c);\n`
+
+					if (mayResolveLater(beforeHandle))
+						fnLiteral += `if(resolved instanceof Promise)resolved=await resolved\n`
 
 					if (beforeHandle.subType === 'mapResolve')
 						fnLiteral +=
@@ -2221,6 +2276,9 @@ export interface ComposerGeneralHandlerOptions {
 	 * assuming hostname is at minimum of 11 length of string (http://a.bc)
 	 *
 	 * setting this to true will skip the first 11 character of the hostname
+	 *
+	 * @deprecated has no effect, path is always searched after the scheme
+	 * as the hostname is written by the client
 	 *
 	 * @default true
 	 */

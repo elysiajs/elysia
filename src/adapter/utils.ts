@@ -1,5 +1,6 @@
 import { serializeCookie } from '../cookies'
-import { hasHeaderShorthand, isNotEmpty, StatusMap } from '../utils'
+import { hasHeaderShorthand, isNotEmpty, sse, StatusMap } from '../utils'
+import { ElysiaCustomStatusResponse } from '../error'
 
 import type { Context } from '../context'
 import { env } from '../universal'
@@ -243,6 +244,49 @@ const enqueueBinaryChunk = (
 	return false
 }
 
+const hasFields = (value: unknown) =>
+	Array.isArray(value) ||
+	Object.prototype.toString.call(value) === '[object Object]'
+
+const cleanChunk = (
+	validator: any,
+	chunk: any,
+	typedSSE?: boolean
+): MaybePromise<unknown> => {
+	if (!validator || !hasFields(chunk)) return chunk
+
+	const isSSE = typeof chunk.toSSE === 'function'
+	let payload = chunk
+	if (isSSE) {
+		const { sse: _sse, toSSE: _toSSE, ...rest } = chunk
+		payload = rest
+	} else if (typedSSE) payload = { data: chunk }
+
+	// toSSE reads the payload it was made with, a cleaned one needs its own
+	const unwrap = (value: any) =>
+		isSSE
+			? sse({ ...payload, ...value, data: value?.data })
+			: typedSSE
+				? (value?.data ?? chunk)
+				: value
+
+	try {
+		if (validator.provider === 'standard') {
+			const pick = (result: any) =>
+				result.issues ? chunk : unwrap(result.value)
+			const result = validator.schema['~standard'].validate(payload)
+
+			return result instanceof Promise
+				? result.then(pick, () => chunk)
+				: pick(result)
+		}
+
+		return validator.Clean ? unwrap(validator.Clean(payload)) : chunk
+	} catch {
+		return chunk
+	}
+}
+
 export const createStreamHandler =
 	({ mapResponse, mapCompactResponse }: CreateHandlerParameter) =>
 	async (
@@ -251,7 +295,12 @@ export const createStreamHandler =
 		request?: Request,
 		skipFormat?: boolean
 	) => {
-		// Since ReadableStream doesn't have next, init might be undefined
+		const validators = (generator as any)['~chunk'] as
+			| Record<number, unknown>
+			| undefined
+
+		const typedSSE = !skipFormat && (generator as any).sse === true
+
 		let init = (generator as Generator).next?.() as
 			| IteratorResult<unknown>
 			| undefined
@@ -259,14 +308,46 @@ export const createStreamHandler =
 		if (set) handleSet(set)
 		if (init instanceof Promise) init = await init
 
+		if (init?.value instanceof ElysiaCustomStatusResponse && !init.done) {
+			try {
+				await (generator as Generator).return?.(undefined)
+			} catch {}
+
+			init = { done: true, value: init.value }
+		}
+
 		// Generator or ReadableStream is returned from a generator function
 		if (init?.value instanceof ReadableStream) {
 			// @ts-ignore
 			generator = init.value
 		} else if (init && (typeof init?.done === 'undefined' || init?.done)) {
-			if (set) return mapResponse(init.value, set, request)
-			return mapCompactResponse(init.value, request)
+			let value = init.value
+
+			if (validators)
+				if (value instanceof ElysiaCustomStatusResponse)
+					value.response = await cleanChunk(
+						validators[value.code],
+						value.response
+					)
+				else
+					value = await cleanChunk(
+						validators[(set?.status as number) ?? 200],
+						value
+					)
+
+			if (set) return mapResponse(value, set, request)
+
+			return mapCompactResponse(value, request)
 		}
+
+		// a ReadableStream is sent as is
+		let validator =
+			typeof (generator as Generator).next === 'function'
+				? validators?.[(set?.status as number) ?? 200]
+				: undefined
+
+		if (validator && init)
+			init.value = await cleanChunk(validator, init.value, typedSSE)
 
 		// Check if stream is from a pre-formatted Response body
 		const isSSE =
@@ -278,8 +359,10 @@ export const createStreamHandler =
 				// User explicitly set content-type to SSE
 				set?.headers['content-type']?.startsWith('text/event-stream'))
 
+		// a line break inside a chunk continues the event instead of ending it
 		const format = isSSE
-			? (data: string) => `data: ${data}\n\n`
+			? (data: string) =>
+					`data: ${data.replace(/\r\n?|\n/g, '\ndata: ')}\n\n`
 			: (data: string) => data
 
 		const contentType = isSSE
@@ -306,10 +389,6 @@ export const createStreamHandler =
 				}
 			}
 
-		// Get an explicit async iterator so pull() can advance one step at a time.
-		// Generators already implement the iterator protocol directly (.next()),
-		// while ReadableStream (which generator may be reassigned to above) needs
-		// [Symbol.asyncIterator]() to produce one.
 		const iterator: AsyncIterator<unknown> =
 			typeof (generator as any).next === 'function'
 				? (generator as AsyncIterator<unknown>)
@@ -320,8 +399,6 @@ export const createStreamHandler =
 		return new Response(
 			new ReadableStream({
 				start(controller) {
-					// Register abort handler once — terminates the iterator and
-					// closes the stream so pull() won't be called again.
 					request?.signal?.addEventListener('abort', () => {
 						end = true
 						iterator.return?.()
@@ -331,9 +408,6 @@ export const createStreamHandler =
 						} catch {}
 					})
 
-					// Enqueue the already-extracted init value (first generator
-					// result, used above for SSE detection). Subsequent values
-					// are produced on-demand by pull().
 					if (
 						!init ||
 						init.value instanceof ReadableStream ||
@@ -368,7 +442,8 @@ export const createStreamHandler =
 					}
 
 					try {
-						const { value: chunk, done } = await iterator.next()
+						const { value, done } = await iterator.next()
+						let chunk = value
 
 						if (done || end) {
 							try {
@@ -377,9 +452,27 @@ export const createStreamHandler =
 							return
 						}
 
+						// the status line is sent: the body of a yielded
+						// status, under its own schema, is the last chunk
+						if (chunk instanceof ElysiaCustomStatusResponse) {
+							end = true
+							iterator.return?.()
+
+							validator = validators?.[chunk.code]
+							chunk = chunk.response
+
+							if (chunk === undefined || chunk === null) {
+								controller.close()
+								return
+							}
+						}
+
 						// null/undefined chunks are skipped; the runtime will
 						// call pull() again since nothing was enqueued.
 						if (chunk === undefined || chunk === null) return
+
+						if (validator)
+							chunk = await cleanChunk(validator, chunk, typedSSE)
 
 						// @ts-ignore
 						if (chunk.toSSE)
@@ -433,6 +526,17 @@ export async function* streamResponse(response: Response) {
 		reader.releaseLock()
 	}
 }
+
+/**
+ * Name of the class a value is created from, to decide how to map it
+ *
+ * Read from prototype because an own `constructor` key, eg. from a parsed
+ * JSON a handler passes through, says nothing about what the value is
+ */
+export const constructorName = (value: unknown): string | undefined =>
+	value === undefined || value === null
+		? undefined
+		: Object.getPrototypeOf(value)?.constructor?.name
 
 export const handleSet = (set: Context['set']) => {
 	if (typeof set.status === 'string') set.status = StatusMap[set.status]

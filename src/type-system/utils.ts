@@ -1,8 +1,10 @@
 import {
 	Kind,
 	TUnsafe,
+	Type,
 	TypeRegistry,
 	Unsafe,
+	type SchemaOptions,
 	type TAnySchema
 } from '@sinclair/typebox'
 import { Value } from '@sinclair/typebox/value'
@@ -33,6 +35,22 @@ export function createType<TSchema = unknown, TReturn = unknown>(
 	if (!TypeRegistry.Has(kind)) TypeRegistry.Set<TSchema>(kind, func)
 
 	return ((options = {}) => Unsafe({ ...options, [Kind]: kind })) as any
+}
+
+// TypeBox 0.34 reads `const` and `enum` from a Literal only, given as an
+// option of another type they are ignored
+export const constrain = (schema: TAnySchema, property?: SchemaOptions) => {
+	const members = [schema]
+
+	if (property?.const !== undefined)
+		members.push(Type.Literal(property.const))
+
+	if (Array.isArray(property?.enum))
+		members.push(
+			Type.Union(property.enum.map((value) => Type.Literal(value)))
+		)
+
+	return members.length > 1 ? Type.Intersect(members) : schema
 }
 
 export const compile = <T extends TAnySchema>(schema: T) => {
