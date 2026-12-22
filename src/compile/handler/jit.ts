@@ -343,9 +343,17 @@ const awaitValue = (value: string, arm = '') =>
 
 const isThen = (v: string) => `typeof ${v}?.then==='function'`
 
-const emitTee = (guard: string, onIter: string, onStream: string) =>
+const emitTee = (
+	guard: string,
+	onIter: string,
+	onStream: string,
+	onResponse?: string
+) =>
 	`if(${guard}_r&&(_r[Symbol.iterator]||_r[Symbol.asyncIterator])&&typeof _r.next==='function'){const _s=tee(_r)\n${onIter}}\n` +
-	`else if(${guard}_r instanceof ReadableStream){const _o=obs(_r)\nif(_o){${onStream}}}\n`
+	`else if(${guard}_r instanceof ReadableStream){const _o=obs(_r)\nif(_o){${onStream}}}\n` +
+	(onResponse
+		? `else if(${guard}_r instanceof Response&&_r.body instanceof ReadableStream){const _o=obs(_r.body)\nif(_o){${onResponse}}}\n`
+		: '')
 
 /**
  * @internal one factory per emitted source, each route calls it for its own
@@ -1131,7 +1139,8 @@ export function compileHandlerJit(
 				? emitTee(
 						disposeGuard,
 						`_sv=_r=_s[0]\n${traceHandleOn ? '_trs' : '_stl'}=_s[1]\n`,
-						'_r=_o[0];_stl=_o[1];_sv=_o[2]'
+						'_r=_o[0];_stl=_o[1];_sv=_o[2]',
+						`_r=new Response(_o[0],_r);_stl=_o[1];_sv=_o[2]`
 					)
 				: ''
 
@@ -1168,7 +1177,8 @@ export function compileHandlerJit(
 				emitTee(
 					'',
 					`return _fin2(c,_s[0],_s[1],_s[0])\n`,
-					`return _fin2(c,_o[0],_o[1],_o[2])`
+					`return _fin2(c,_o[0],_o[1],_o[2])`,
+					`return _fin2(c,new Response(_o[0],_r),_o[1],_o[2])`
 				) +
 				`return _fin2(c,_r)\n` +
 				`}\n` +
