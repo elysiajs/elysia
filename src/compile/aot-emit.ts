@@ -4,6 +4,8 @@
  * Kept out of `aot-reconstruct.ts` (the runtime-shipped `elysia/reconstruct`
  * module) so sealed bundles don't carry them
  */
+import { Format } from 'typebox/format'
+
 import { Compiled, type CheckBuildResult } from './aot'
 import {
 	collectExternals,
@@ -12,7 +14,9 @@ import {
 	Reconstruct
 } from './aot-reconstruct'
 import {
+	buildFindCustomError,
 	buildFrozenRouteValidator,
+	checkFileTypes,
 	replayHandler,
 	resolveHandlerParams,
 	routeShape
@@ -65,12 +69,21 @@ function externalMatches(x: any, y: any) {
 	)
 }
 
+// the function TypeBox passes for a format is the registry's own. Names sharing
+// one function may be registered apart at runtime, so that is no match
+function formatName(check: unknown) {
+	const matches = Format.Entries().filter((entry) => entry[1] === check)
+
+	return matches.length === 1 ? matches[0]![0] : undefined
+}
+
 /**
  * Align a TypeBox build's externals with the layout the runtime rebuilds from
  * the schema (`collectExternals`). Returns the build as is when they already
  * match, a copy with a prepended remap when TypeBox >= 1.3.31 passed a lone
- * refinement instead of its `~refine` array, or undefined (don't freeze) when
- * a slot can't be proven equal, e.g. a 1.3.31+ format function
+ * refinement instead of its `~refine` array or a registered format function
+ * (`requireFormat` in the manifest looks it up again), or undefined (don't
+ * freeze) when a slot can't be proven equal
  */
 export function alignBuildExternals(
 	build: CheckBuildResult,
@@ -95,7 +108,19 @@ export function alignBuildExternals(
 		else if (Array.isArray(c) && c.length === 1 && c[0] === v) {
 			slots.push(`${id}[${j++}][0]`)
 			same = false
-		} else return
+		} else if (v instanceof RegExp) {
+			// TypeBox's own, e.g. the allowed keys of a closed object
+			slots.push(
+				`new RegExp(${JSON.stringify(v.source)},${JSON.stringify(v.flags)})`
+			)
+			same = false
+		} else {
+			const name = formatName(v)
+			if (name === undefined) return
+
+			slots.push(`requireFormat(${JSON.stringify(name)})`)
+			same = false
+		}
 	}
 
 	if (j !== expected.length) return
@@ -195,6 +220,8 @@ export function installReconstructImpl() {
 	Compiled.replay = {
 		resolveHandlerParams,
 		buildFrozenRouteValidator,
+		buildFindCustomError,
+		checkFileTypes,
 		replayHandler
 	}
 }

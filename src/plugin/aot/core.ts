@@ -707,8 +707,8 @@ export const IS_PRODUCTION_FILTER =
 export const TYPEBOX_TYPE_FILTER =
 	/[\\/]elysia[\\/](dist|src)[\\/]type[\\/]typebox-type\.(m?js|ts)$/
 
-export const TYPEBOX_SYSTEM_LITE_FILTER =
-	/[\\/]elysia[\\/](dist|src)[\\/]type[\\/]typebox-system-lite\.(m?js|ts)$/
+export const TYPEBOX_SYSTEM_REQUIRE_FILTER =
+	/[\\/]elysia[\\/](dist|src)[\\/]type[\\/]typebox-system-require\.(m?js|ts)$/
 
 export const TYPEBOX_REQUIRE_FILTER =
 	/[\\/]elysia[\\/](dist|src)[\\/]type[\\/]typebox-value-require\.(m?js|ts)$/
@@ -731,7 +731,11 @@ export const TYPED_TYPEBOX_STUBS = {
 		`import type { TypeboxTypeNamespaces } from './typebox-type'\n` +
 		`export const requireTypebox = (): TypeboxNamespaces | undefined => undefined\n` +
 		`export const importTypebox = (): Promise<[TypeboxTypeNamespaces, TypeboxNamespaces]> | undefined => undefined\n`,
-	exactMirrorRequire: `export const requireExactMirror = (): unknown => undefined\n`
+	exactMirrorRequire: `export const requireExactMirror = (): unknown => undefined\n`,
+	systemRequire:
+		`import { Locale, type System } from 'typebox/system'\n` +
+		`import type { TypeboxTypeNamespaces } from './typebox-type'\n` +
+		`export const typeSystem = (system: TypeboxTypeNamespaces['system']): typeof System => system.System ?? { Arguments: system.Arguments, Environment: system.Environment, Hashing: system.Hashing, Locale, Memory: system.Memory, Settings: system.Settings }\n`
 }
 
 export const ELYSIA_MODULE_FILTER =
@@ -891,6 +895,11 @@ export const STUB_SOURCES: Record<
 		}
 	],
 	cookie: [
+		{
+			// read only by `cookie/config`, stubbed below
+			filter: /[\\/]elysia[\\/](dist|src)[\\/]type[\\/]cookie-config\.(m?js|ts)$/,
+			source: `export function gatherCookieConfig(){throw new Error("[elysia-aot] cookie support was stripped (strip mode) but a route used cookies. Rebuild with strip:false.")}\n`
+		},
 		{
 			filter: /[\\/]elysia[\\/](dist|src)[\\/]cookie[\\/]crypto\.(m?js|ts)$/,
 			source:

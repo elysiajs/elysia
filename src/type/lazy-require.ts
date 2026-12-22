@@ -7,7 +7,6 @@ import { primitiveOverrides } from './elysia/primitives'
 import { extendedOverrides } from './elysia/extended'
 import { setupTypebox } from './compat'
 import { TypeBoxValidator } from './validator/index'
-import { fileType, setFileTypeDetector } from './elysia/file-type'
 import { loadTypeNamespace, markTypeUsed } from './typebox-type'
 import { typeSystem } from './typebox-system-require'
 import { snapshotHookSchemas, snapshotSchema } from '../schema-snapshot'
@@ -17,7 +16,6 @@ export const loadExtended = () => ({ extendedOverrides })
 export const loadCompat = () => ({ setupTypebox })
 export const loadValidator = () => ({ TypeBoxValidator })
 export const isValidatorLoaded = () => true
-export const loadFileType = () => ({ fileType, setFileTypeDetector })
 export const loadTypeboxType = () => ({ loadTypeNamespace, markTypeUsed })
 export const isTypeboxTypeLoaded = () => true
 export const loadTypeboxSystemRequire = (): {

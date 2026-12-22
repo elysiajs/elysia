@@ -18,7 +18,9 @@ import type { AnyElysia } from '../../src'
 import { CheckContext } from 'typebox/schema'
 import { buildCoercedFromPlan } from '../../src/type/coerce-plan'
 import {
+	buildFindCustomError,
 	buildFrozenRouteValidator,
+	checkFileTypes,
 	resolveHandlerParams,
 	routeShape
 } from '../../src/compile/handler/route-shape'
@@ -57,14 +59,22 @@ export const claimManifest = (
 	return { '~programId': id }
 }
 
+// same contract as the helper `emitModule` writes into the manifest
+export const requireFormat = (name: string) => {
+	const check = Format.Get(name)
+	if (!check) throw new Error(`format "${name}" is not registered`)
+	return check
+}
+
 // `new Function` receives the module globals that generated imports normally bind.
 const fn = (src: string) =>
-	new Function('CheckContext', 'Guard', 'Format', 'Hashing', `return ${src}`)(
-		CheckContext,
-		Guard,
-		Format,
-		Hashing
-	)
+	new Function(
+		'CheckContext',
+		'Guard',
+		'requireFormat',
+		'Hashing',
+		`return ${src}`
+	)(CheckContext, Guard, requireFormat, Hashing)
 
 /**
  * Evaluate a generated manifest module (`compileToSource` output) in-process
@@ -90,6 +100,8 @@ export const evalRegistration = (
 		'installReplay',
 		'resolveHandlerParams',
 		'buildFrozenRouteValidator',
+		'buildFindCustomError',
+		'checkFileTypes',
 		'CheckContext',
 		'Guard',
 		'Format',
@@ -111,6 +123,8 @@ export const evalRegistration = (
 		() => {},
 		resolveHandlerParams,
 		buildFrozenRouteValidator,
+		buildFindCustomError,
+		checkFileTypes,
 		CheckContext,
 		Guard,
 		Format,
@@ -324,16 +338,18 @@ export const materialise = (
 
 		// Per-field custom error checks.
 		if (c.customErrors?.length)
-			entry.ce = c.customErrors.map((e) => ({
-				p: e.path,
-				c: fn(
-					Source.checkFactory(
-						e.identifier,
-						Source.checkCode(e.checkDefs, e.checkValue)
-					)
-				),
-				...(e.external ? { e: 1 } : {})
-			}))
+			entry.ce = c.customErrors.map(
+				(e) =>
+					e && {
+						c: fn(
+							Source.checkFactory(
+								e.identifier,
+								Source.checkCode(e.checkDefs, e.checkValue)
+							)
+						),
+						...(e.external ? { e: 1 } : {})
+					}
+			)
 
 		// Inner ObjectString and ArrayString codec nodes.
 		if (c.innerCodecs?.length)

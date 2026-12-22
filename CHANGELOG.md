@@ -58,7 +58,7 @@ Breaking Change:
 - AOT plugin `transform` hook and the rspack loader are now synchronous
 - AOT: `compileToSource` / `captureArtifacts` drop the `register` option and always emit the self-registering manifest (the `export const validators` / `handlers` / `groups` / `groupOf` / default-export form is gone)
 - AOT: remove `CompiledProgramRegistration.bf` and the `Compiled.reconstruct` getter (the setter stays)
-- AOT manifest format is now 11: an artifact built before this change is rejected at startup with `[elysia-aot] Mismatch fingerprint`, which now names the version and format of both sides; rebuild it
+- AOT manifest format is now 13: an artifact built before this change is rejected at startup with `[elysia-aot] Mismatch fingerprint`, which now names the version and format of both sides; rebuild it
 - remove `ElysiaConfig.handler` (`handler.standardHostname` was ignored; the path is taken from the request URL)
 - `.mount()` no longer takes a `{ detail }` argument; a mounted route is always `detail: { hide: true }`
 - remove the `NonResolvableMacroKey` type
@@ -204,9 +204,14 @@ Improvement:
 - a bundle without the AOT plugin no longer carries the AOT replay code (frozen validator builder, handler param resolvers): about 7 KB less minified for a hello world, and the CommonJS entry loads 9 fewer modules (about 18 KB minified)
 - a generator / ReadableStream response with `afterResponse` or `trace` streams 18–25% faster (Bun and Node): the completion side no longer buffers values
 - a static route's trailing-slash and percent-encoded spellings are no longer rewritten in the static map on first request (about 0.8 KB less minified)
+- AOT: string formats, unions, closed objects, `t.Refine`, `t.Record`, `t.File` / `t.Files` (with a `type` too) and a custom `error` no longer keep TypeBox in the bundle: about 340 KB (475 KB with a format) down to 135-180 KB minified. In such an app `error.all` and the 422 `errors` list only the first failure, with a shorter message, and `TypeSystem.Locale.Set` does not translate it. `t.Form`, `t.ArrayString` in a query, a schema merged from a guard, and `normalize: false` / `'typebox'` still ship TypeBox
+- AOT: a string format is looked up when the validator is built: an app that never registers it answers `500` instead of accepting any string
+- importing `setFileTypeDetector` or `fileType` no longer brings TypeBox into an AOT bundle (about 80 KB less minified)
 
 Bug fix:
 
+- `t.Files({ type, maxItems })` in a closed object counted each file twice when an unknown field had to be stripped, so an upload within the limit was a 422
+- `null` sent to `t.File` / `t.Files` with `minSize` / `maxSize`, or to a size-limited `t.Uint8Array` / `t.ArrayBuffer`, was a `500` instead of a `422`. A non-file sent to `t.File({ type })` lost the `property` in its error, and was a `500` when an `onError` hook read the error
 - a repeated query array key only split commas in its first value: `?ids=1&ids=2,3` gave `['1', '2,3']`, a 422 for a numeric array, instead of `['1', '2', '3']`
 - `normalize: false` with a Standard Schema merged into a TypeBox slot: a union lost the keys of its later members, an unknown key next to a codec (`t.Date`, a coerced number) was accepted instead of `422`, and `headers` / `cookie` rejected every request carrying one the schema doesn't declare. Each now behaves as without the Standard Schema
 - a schema used both as a body union's member and inside another member (`t.Union([t.Object({ n }), n])`) was not coerced at the root

@@ -13,7 +13,7 @@
  */
 import { ELYSIA_TYPES } from '../type/constants'
 import { gatherCookieConfig } from '../type/cookie-config'
-import { originalFunction, replaceFunction } from '../type/shared'
+import { guardCheck, originalFunction, replaceFunction } from '../type/shared'
 import {
 	collapseCoercionErrors,
 	findSchemaError
@@ -85,6 +85,22 @@ export function collectExternals(schema: any, out: unknown[] = []) {
 	return out
 }
 
+/**
+ * `collectExternals` for a check about to run. A live validator guarded its
+ * refinements already, a sealed one gets guarded copies here
+ */
+const runtimeExternals = (schema: unknown) =>
+	collectExternals(schema).map((external) =>
+		Array.isArray(external) &&
+		external.every((entry) => typeof entry?.check === 'function')
+			? external.map((refinement) => {
+					const check = guardCheck(refinement)
+
+					return check ? { ...refinement, check } : refinement
+				})
+			: external
+	)
+
 export function collectMirrorUnions(schema: any, out: unknown[][] = []) {
 	if (!schema || typeof schema !== 'object') return out
 
@@ -143,7 +159,7 @@ function buildUnions(u: FrozenCheckFactory[][], schema: unknown) {
 
 	return u.map((branches, ui) =>
 		branches.map((factory, i) => ({
-			Check: factory(collectExternals(branchSchemas[ui]![i]))
+			Check: factory(runtimeExternals(branchSchemas[ui]![i]))
 		}))
 	)
 }
@@ -203,7 +219,7 @@ export function instantiateFrozenBoth(
 	clean?: (value: unknown) => unknown
 } {
 	return frozen.cm!(
-		frozen.e ? collectExternals(checkSchema) : EMPTY_EXTERNALS,
+		frozen.e ? runtimeExternals(checkSchema) : EMPTY_EXTERNALS,
 		mirrorDeps(frozen.u, mirrorSchema, sanitize)
 	)
 }
@@ -266,7 +282,7 @@ export function reconstructInnerCodecs(
 		if (!entry || !node) continue
 
 		const innerSchema = node.inner
-		const innerCheck = entry.c(entry.e ? collectExternals(innerSchema) : [])
+		const innerCheck = entry.c(entry.e ? runtimeExternals(innerSchema) : [])
 		const innerMirror = entry.d.x
 			? instantiateFrozenDecodeMirror(entry.d, innerSchema)
 			: (entry.d.s as (value: unknown) => unknown)
@@ -293,7 +309,7 @@ export function reconstructInnerCodecs(
 
 /** Runtime reconstruction table the generated manifest module registers. */
 export const Reconstruct: ReconstructImpl = {
-	collectExternals,
+	collectExternals: runtimeExternals,
 	collectMirrorUnions,
 	collectStringCodecNodes,
 	instantiateFrozenMirror,

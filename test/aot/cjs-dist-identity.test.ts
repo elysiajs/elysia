@@ -123,8 +123,8 @@ afterAll(() => {
 describe('AOT CommonJS package identity', () => {
 	it('bundles only the CommonJS Elysia runtime graph', () => {
 		expect(graphInputs.some((path) => path.endsWith('.js'))).toBe(true)
-		// The build keeps this lazy shim as ESM in both formats; full AOT rewrites
-		// its contents to typebox/system without adding another Elysia runtime.
+		// The build keeps this lazy shim as ESM in both formats, without adding
+		// another Elysia runtime.
 		for (const inputs of [graphInputs, retainedInputs])
 			expect(inputs.filter((path) => path.endsWith('.mjs'))).toEqual([
 				expect.stringMatching(/\/type\/typebox-system-lite\.mjs$/)
@@ -142,6 +142,9 @@ describe('AOT CommonJS package identity', () => {
 		).toEqual([])
 		expect(code).toContain('Compiled.register(')
 		expect(code).toContain('handler compiler JIT was stripped')
+		// CommonJS output cannot tree-shake the eager `exports.TypeSystem`, so
+		// the Locale tables full-AOT ESM drops stay here (de_DE marker, ASCII)
+		expect(code).toContain('darf keine unbewerteten Elemente haben')
 	})
 
 	it('serves its first and second request under Node.js', () => {
@@ -163,6 +166,7 @@ describe('AOT CommonJS package identity', () => {
 			'ELYSIA_AOT_CJS_FORMAT_RESULTS=[[200,"valid@example.com"],'
 		)
 		expect(result.stdout).toContain('],[422,')
+		expect(result.stdout).toContain('ELYSIA_AOT_CJS_LOCALE_KEYS=41')
 	}, 35_000)
 
 	it('fails loud when the entry graph mixes Elysia edge conditions', async () => {

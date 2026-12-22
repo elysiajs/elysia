@@ -1,7 +1,7 @@
 import { Elysia, t } from '../../../src'
 
-// The union body keeps this source-importing Vite fixture wired.
-export const app = new Elysia()
+// `normalize: false` leaves no mirror to freeze, so the build stays wired
+export const app = new Elysia({ normalize: false })
 	.get('/n', { query: t.Object({ n: t.Numeric() }) }, ({ query }) => query.n)
 	.post(
 		'/u',

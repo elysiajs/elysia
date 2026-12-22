@@ -29,7 +29,8 @@ import { ELYSIA_TYPES } from '../constants'
 import {
 	cloneNode,
 	dropCompiledSource,
-	escapePointerSegment,
+	guardCheck,
+	guardedChecks,
 	isPureRefinement,
 	replaceFunction
 } from '../shared'
@@ -46,11 +47,8 @@ import {
 
 import { hasProperty } from '../utils'
 import {
-	ASYNC_REFINE,
-	collectFileTypeChecks,
-	isAsyncPredicate,
-	takeFileTypeChecks,
-	type PendingFileTypeCheck
+	checkFileTypes,
+	isAsyncPredicate
 } from '../elysia/file-type'
 import { ELYSIA_FORM_PROTOTYPE, EmptyObject, nullObject } from '../../utils'
 import { ValidationError } from '../../error'
@@ -163,36 +161,16 @@ const freshRefineValidation = (
 	}
 }
 
-const UNAWAITED_REFINE = '[Elysia] t.Refine check must be synchronous'
 const FROZEN_REFINE =
 	'[Elysia] t.Refine entry is frozen (TypeBox immutableTypes) and the schema could not be snapshotted: use a plain-object schema'
 
-const guardedChecks = new WeakSet<Function>()
-
-// TypeBox never awaits a check and reads its result as truthy or not, so an
-// async check (or one returning a Promise) passed every value. Throw instead
 function guardRefinement(refinement: Refinement) {
-	const check = refinement.check as Function
-
-	if (
-		guardedChecks.has(check) ||
-		(check as any)[ASYNC_REFINE] === true ||
-		isPureRefinement(refinement)
-	)
-		return
+	const guarded = guardCheck(refinement)
+	if (!guarded) return
 
 	if (Object.isFrozen(refinement)) throw new Error(FROZEN_REFINE)
 
-	const guarded = function (this: unknown, value: unknown) {
-		const result = check.call(this, value)
-		if (typeof result?.then === 'function')
-			throw new Error(UNAWAITED_REFINE)
-
-		return result
-	}
-
-	guardedChecks.add(guarded)
-	refinement.check = replaceFunction(guarded, check)
+	refinement.check = guarded
 }
 
 function collectRefinements(
@@ -473,57 +451,6 @@ export function schemaMayHaveAsyncRefine(
 	}
 
 	return false
-}
-
-async function enforceFileTypeChecks(
-	pending: PendingFileTypeCheck[],
-	type: string | undefined,
-	value: unknown,
-	schema: unknown
-): Promise<void> {
-	const results = await Promise.all(pending.map((x) => x.check))
-
-	for (let i = 0; i < results.length; i++)
-		if (results[i] !== true)
-			throw new ValidationError(
-				type,
-				value,
-				[
-					{
-						instancePath:
-							findInstancePath(value, pending[i].file) ?? '',
-						message: results[i]
-					}
-				],
-				schema
-			)
-}
-
-function findInstancePath(
-	value: unknown,
-	target: unknown,
-	path = ''
-): string | undefined {
-	if (value === target) return path
-	if (!value || typeof value !== 'object') return
-
-	if (Array.isArray(value)) {
-		for (let i = 0; i < value.length; i++) {
-			const found = findInstancePath(value[i], target, `${path}/${i}`)
-			if (found !== undefined) return found
-		}
-
-		return
-	}
-
-	for (const key in value) {
-		const found = findInstancePath(
-			(value as Record<string, unknown>)[key],
-			target,
-			`${path}/${escapePointerSegment(key)}`
-		)
-		if (found !== undefined) return found
-	}
 }
 
 function warnMirrorFailure(schema: unknown, error: unknown) {
@@ -1070,7 +997,16 @@ export class TypeBoxValidator<
 		}
 
 		if (!this.#noValidate && hasCustomError !== false)
-			this.#findCustomError = buildFindCustomError(this.schema, frozen)
+			this.#findCustomError = buildFindCustomError(
+				this.schema,
+				frozen,
+				(node) => {
+					const compiled = Compile(node)
+					dropCompiledSource(compiled)
+
+					return (v) => compiled.Check(v)
+				}
+			)
 
 		if (aot && slot && capturing && captureImpl)
 			captureImpl.captureBridgeFree(aot, slot, rawSchema)
@@ -1189,12 +1125,14 @@ export class TypeBoxValidator<
 	#strip(
 		value: Static<T>,
 		type: string | undefined,
-		errors: TLocalizedValidationError[]
+		errors: TLocalizedValidationError[],
+		restart?: () => void
 	) {
 		if (this.#stripClean) {
 			const stripped = stripRejected(this.#stripClean, value) as Static<T>
 
 			if (stripped !== undefined) {
+				restart?.()
 				const remaining = this.#validate(stripped, false)
 				if (!remaining) return stripped
 
@@ -1375,32 +1313,13 @@ export class TypeBoxValidator<
 		const marked = this.#isForm ? this.#markForm(value) : undefined
 		try {
 			if (!this.#noValidate) {
-				// take() MUST run even if Check throws (type-elysia-2)
-				collectFileTypeChecks()
+				const input = value
+				value = await checkFileTypes(type, this.schema, (restart) => {
+					const errors = this.#validate(input)
+					if (!errors) return input
 
-				let errors: TLocalizedValidationError[] | undefined
-				let pendingFile: ReturnType<typeof takeFileTypeChecks>
-				try {
-					errors = this.#validate(value)
-				} finally {
-					pendingFile = takeFileTypeChecks()
-				}
-
-				if (errors) {
-					collectFileTypeChecks()
-					try {
-						value = this.#strip(value, type, errors)
-					} finally {
-						pendingFile = takeFileTypeChecks()
-					}
-				}
-				if (pendingFile)
-					await enforceFileTypeChecks(
-						pendingFile,
-						type,
-						value,
-						this.schema
-					)
+					return this.#strip(input, type, errors, restart)
+				})
 			}
 
 			return this.#decodeAndClean(value, type)

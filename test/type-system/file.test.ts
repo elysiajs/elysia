@@ -301,3 +301,37 @@ describe('missing file type detector', () => {
 		expect(warned).toHaveLength(1)
 	})
 })
+
+// error collection runs every refinement, on values the instance check rejected
+describe('a refined file or buffer given another value', () => {
+	const schemas: [string, any][] = [
+		['minSize', t.File({ minSize: 1 })],
+		['maxSize', t.File({ maxSize: '1k' })],
+		['type', t.File({ type: 'image/png' })],
+		['a type prefix', t.File({ type: 'image' })],
+		['t.Files', t.Files({ type: 'image', maxSize: '1k' })],
+		['t.Uint8Array', t.Uint8Array({ minByteLength: 1 })],
+		['t.ArrayBuffer', t.ArrayBuffer({ maxByteLength: 1 })]
+	]
+
+	for (const [name, schema] of schemas)
+		it(`answers 422 naming the field: ${name}`, async () => {
+			for (const value of [null, 'x', 1, {}, [null]]) {
+				const app = new Elysia()
+					// reading the details must not throw either
+					.onError(({ error }) => void (error as any).all)
+					.post('/', { body: t.Object({ f: schema }) }, () => 'ok')
+
+				const response = await app.handle(
+					new Request('http://localhost', {
+						method: 'POST',
+						headers: { 'content-type': 'application/json' },
+						body: JSON.stringify({ f: value })
+					})
+				)
+
+				expect(response.status).toBe(422)
+				expect((await response.json()).property).toStartWith('/f')
+			}
+		})
+})

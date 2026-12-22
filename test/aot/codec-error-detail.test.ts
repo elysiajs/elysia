@@ -204,28 +204,20 @@ describe('sealed JSON-string codec errors name the decoded field', () => {
 		expect(w.errors[0].instancePath).toBe('/challenge')
 	})
 
-	it('leaves a malformed JSON string on the coarse error', () => {
+	it('points a malformed JSON string at its field', () => {
 		const { wired, sealed } = lanes('cookie', arona)
 		const value = { challenge: '{not json' }
 
 		const f = validationError(sealed, value, 'cookie')
 		const w = validationError(wired, value, 'cookie')
 
-		// unparseable input carries no field to point at, so both lanes keep
-		// exactly the message they produced before the look-through existed
-		expect(f.errors[0]).toEqual({
-			keyword: 'type',
-			schemaPath: '#/properties/challenge',
-			instancePath: '/challenge',
-			params: {},
-			message: 'must match Union'
-		})
+		// unparseable input holds no inner field to name
+		expect(f.errors[0].keyword).toBe('anyOf')
+		expect(f.errors[0].instancePath).toBe('/challenge')
 		expect(w.errors[0].message).toBe('must be object')
 	})
 
-	it('leaves a constraint-only failure on the coarse error', () => {
-		// the walker only knows types, required keys, and array recursion, so a
-		// violated `minLength` must fall through rather than invent a hit
+	it('names the inner field of a constraint-only failure', () => {
 		const { sealed } = lanes(
 			'cookie',
 			t.Cookie({
@@ -241,13 +233,8 @@ describe('sealed JSON-string codec errors name the decoded field', () => {
 			'cookie'
 		)
 
-		expect(f.errors[0]).toEqual({
-			keyword: 'type',
-			schemaPath: '#/properties/challenge',
-			instancePath: '/challenge',
-			params: {},
-			message: 'must match Union'
-		})
+		expect(f.errors[0].keyword).toBe('minLength')
+		expect(f.errors[0].instancePath).toBe('/challenge/nonce')
 	})
 
 	// The look-through's value guard decides which values are worth decoding.

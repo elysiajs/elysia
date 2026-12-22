@@ -1,8 +1,8 @@
 import { Elysia, t } from 'elysia'
 
-// #2024: a union-literal response needs the wired TypeBox bridge; nothing
-// can set a cookie, so `cookie/*` is stubbed (see wired-cookie-app.ts)
-export const app = new Elysia().get(
+// #2024: `normalize: false` keeps the build wired; nothing can set a cookie,
+// so `cookie/*` is stubbed (see wired-cookie-app.ts)
+export const app = new Elysia({ normalize: false }).get(
 	'/',
 	{
 		response: t.Object({

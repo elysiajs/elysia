@@ -1,5 +1,4 @@
 import { describe, it, expect, spyOn } from 'bun:test'
-import { Build } from 'typebox/schema'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
@@ -12,6 +11,8 @@ const ROUTE_SHAPE_FROM = resolve(
 	import.meta.dir,
 	'../../src/compile/handler/route-shape.ts'
 )
+// de_DE locale table; ASCII because Bun.build escapes non-ASCII text
+const DE_DE_LOCALE = 'darf keine unbewerteten Elemente haben'
 
 describe('AOT plugin', () => {
 	it('classifies JavaScript entries from the nearest package type', async () => {
@@ -146,16 +147,8 @@ describe('AOT plugin', () => {
 				{ body: t.Object({ v: t.String({ format: 'email' }) }) },
 				() => 'ok'
 			)
-		// TypeBox 1.3.31+ passes a format check as an external, which is never
-		// frozen (`alignBuildExternals`), so there is nothing to import
-		const frozenFormat = !(
-			Build(t.String({ format: 'email' })) as any
-		).external.variables.some((v: unknown) => typeof v === 'function')
-
 		const format = await manifest(formatApp())
-		if (frozenFormat)
-			expect(format).toContain('import { Format } from "typebox/format"')
-		else expect(format).not.toContain('typebox/format')
+		expect(format).toContain('import { Format } from "typebox/format"')
 		expect(format).not.toContain('from "typebox/guard"')
 		expect(format).not.toContain('from "typebox/system"')
 
@@ -163,10 +156,9 @@ describe('AOT plugin', () => {
 			moduleCondition: 'cjs'
 		})
 		expect(cjsFormat).toContain('const { Compiled } = require("elysia")')
-		if (frozenFormat)
-			expect(cjsFormat).toContain(
-				'const { Format } = require("typebox/format")'
-			)
+		expect(cjsFormat).toContain(
+			'const { Format } = require("typebox/format")'
+		)
 
 		// multipleOf references Guard; uniqueItems references Hashing
 		const guard = await manifest(
@@ -335,6 +327,134 @@ describe('AOT plugin', () => {
 
 			expect(run.stderr.toString()).toBe('')
 			expect(Number(run.stdout.toString())).toBe(41)
+			// positive control for the marker the next test expects to be absent
+			expect(await Bun.file(result.outputs[0]!.path).text()).toContain(
+				DE_DE_LOCALE
+			)
+		} finally {
+			await rm(directory, { recursive: true, force: true })
+		}
+	})
+
+	// The tables are kept for this: on live TypeBox validation a full-AOT app
+	// can still switch the message language
+	it('applies TypeSystem.Locale.Set to validation messages under full AOT', async () => {
+		const { aot } = await import('../../src/plugin/aot/bun')
+		const directory = await mkdtemp(
+			join(tmpdir(), 'elysia-aot-locale-set-')
+		)
+		const entry = resolve(import.meta.dir, 'fixtures/locale-message-app.ts')
+
+		try {
+			const result = await Bun.build({
+				entrypoints: [entry],
+				outdir: directory,
+				plugins: [
+					aot(entry, {
+						registerFrom: REGISTER_FROM,
+						routeShapeFrom: ROUTE_SHAPE_FROM
+					})
+				],
+				target: 'bun'
+			})
+
+			expect(result.success).toBe(true)
+			const run = Bun.spawnSync({
+				cmd: [
+					process.execPath,
+					'--no-install',
+					result.outputs[0]!.path
+				],
+				cwd: directory
+			})
+
+			expect(run.stderr.toString()).toBe('')
+			const [english, german] = JSON.parse(run.stdout.toString())
+			expect(english).toContain('must be string')
+			// de_DE; ASCII because Bun.build escapes non-ASCII text
+			expect(german).toContain('muss string sein')
+		} finally {
+			await rm(directory, { recursive: true, force: true })
+		}
+	})
+
+	// The stub must not replace an injected `system` that lacks `.System`:
+	// only Locale comes from the bundled TypeBox. Strip off, because strip
+	// mode turns `setupTypebox` into a no-op
+	it('keeps an injected system without System under full AOT', async () => {
+		const { aot } = await import('../../src/plugin/aot/bun')
+		const directory = await mkdtemp(
+			join(tmpdir(), 'elysia-aot-locale-inject-')
+		)
+		const entry = resolve(import.meta.dir, 'fixtures/locale-inject-app.ts')
+
+		try {
+			const result = await Bun.build({
+				entrypoints: [entry],
+				outdir: directory,
+				plugins: [
+					aot(entry, {
+						registerFrom: REGISTER_FROM,
+						routeShapeFrom: ROUTE_SHAPE_FROM,
+						strip: false
+					})
+				],
+				target: 'bun'
+			})
+
+			expect(result.success).toBe(true)
+			const run = Bun.spawnSync({
+				cmd: [
+					process.execPath,
+					'--no-install',
+					result.outputs[0]!.path
+				],
+				cwd: directory
+			})
+
+			expect(run.stderr.toString()).toBe('')
+			expect(JSON.parse(run.stdout.toString())).toEqual([true, 41])
+		} finally {
+			await rm(directory, { recursive: true, force: true })
+		}
+	})
+
+	// Only `TypeSystem` reaches the Locale tables, so an ESM app that never
+	// imports it must not pay ~160 KB of locale tables it cannot read
+	it('drops the locale tables from a full-AOT bundle without TypeSystem', async () => {
+		const { aot } = await import('../../src/plugin/aot/bun')
+		const directory = await mkdtemp(join(tmpdir(), 'elysia-aot-no-locale-'))
+		const entry = resolve(import.meta.dir, 'fixtures/locale-free-app.ts')
+
+		try {
+			const result = await Bun.build({
+				entrypoints: [entry],
+				outdir: directory,
+				plugins: [
+					aot(entry, {
+						registerFrom: REGISTER_FROM,
+						routeShapeFrom: ROUTE_SHAPE_FROM
+					})
+				],
+				target: 'bun'
+			})
+
+			expect(result.success).toBe(true)
+			expect(
+				await Bun.file(result.outputs[0]!.path).text()
+			).not.toContain(DE_DE_LOCALE)
+
+			const run = Bun.spawnSync({
+				cmd: [
+					process.execPath,
+					'--no-install',
+					result.outputs[0]!.path
+				],
+				cwd: directory
+			})
+
+			expect(run.stderr.toString()).toBe('')
+			expect(JSON.parse(run.stdout.toString())).toEqual([200, 422])
 		} finally {
 			await rm(directory, { recursive: true, force: true })
 		}

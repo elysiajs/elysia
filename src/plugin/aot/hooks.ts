@@ -12,7 +12,7 @@ import {
 	ADAPTER_BUN_FILTER,
 	IS_PRODUCTION_FILTER,
 	TYPEBOX_TYPE_FILTER,
-	TYPEBOX_SYSTEM_LITE_FILTER,
+	TYPEBOX_SYSTEM_REQUIRE_FILTER,
 	TYPEBOX_REQUIRE_FILTER,
 	EXACT_MIRROR_REQUIRE_FILTER,
 	TYPED_TYPEBOX_STUBS,
@@ -191,9 +191,15 @@ export const createAotPluginHooks = (
 					TYPED_TYPEBOX_STUBS.type
 				)
 
-			// Full AOT keeps every Locale table so TypeSystem.Locale works.
-			if (TYPEBOX_SYSTEM_LITE_FILTER.test(cleanId))
-				return `export * from 'typebox/system'\n`
+			// Only `TypeSystem` reaches the Locale tables: ESM output that never
+			// imports it drops them
+			if (TYPEBOX_SYSTEM_REQUIRE_FILTER.test(cleanId))
+				return stubFor(
+					cleanId,
+					asTypeScript,
+					`import { Locale } from 'typebox/system'\nexport const typeSystem = (system) => system.System ?? { Arguments: system.Arguments, Environment: system.Environment, Hashing: system.Hashing, Locale, Memory: system.Memory, Settings: system.Settings }\n`,
+					TYPED_TYPEBOX_STUBS.systemRequire
+				)
 
 			if (
 				elysia &&

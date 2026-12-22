@@ -1,7 +1,9 @@
 import '../../src/compile/aot-capture'
 import { describe, it, expect, beforeEach, afterEach } from 'bun:test'
+import { readdirSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 
-import { Elysia, t } from '../../src'
+import { Elysia, setFileTypeDetector, t } from '../../src'
 import { Validator } from '../../src/validator'
 import {
 	Compiled,
@@ -15,8 +17,10 @@ import {
 } from '../../src/compile/aot-capture'
 import { RouteValidator } from '../../src/validator/route'
 import {
+	STRUCTURAL,
 	buildFrozenRouteValidator,
-	isCapturedBridgeFree
+	isCapturedBridgeFree,
+	violated
 } from '../../src/compile/handler/frozen-validator'
 
 import { claimManifest, materialise } from './_manifest'
@@ -274,20 +278,373 @@ describe('schemas that require TypeBox', () => {
 			).toEqual({ ok: true, value: { m: { inner: { s: 'keep' } } } })
 	})
 
-	const unsupported: [string, any][] = [
-		['union member', t.Object({ v: t.Union([t.String(), t.Number()]) })],
-		['custom error', t.Object({ x: t.String({ error: 'bad' }) })],
+	it('does not reconstruct t.Form', () => {
+		const schema = t.Form({ a: t.String() })
+		freeze(schema)
+		expect(bridgeFree(schema)).toBeUndefined()
+	})
+
+	it('does not reconstruct a custom error whose check is not frozen', () => {
+		const schema = t.Object({ x: t.String({ error: 'bad' }) })
+		const { body } = freeze(schema)
+		expect(body!.bridgeFree).toBe(true)
+
+		body!.customErrors = [undefined]
+		expect(isCapturedBridgeFree(body!, schema)).toBe(false)
+	})
+})
+
+describe('unions, closed objects and refinements without TypeBox', () => {
+	it('matches wired validation for a union member', () => {
+		assertParity(t.Object({ v: t.Union([t.String(), t.Number()]) }), [
+			{ v: 'a' },
+			{ v: 1, extra: 1 },
+			{ v: true },
+			{}
+		])
+	})
+
+	it('matches wired validation for a closed object with an optional key', () => {
+		assertParity(
+			t.Object(
+				{ a: t.String(), b: t.Optional(t.Number()) },
+				{ additionalProperties: false }
+			),
+			[{ a: 'a' }, { a: 'a', b: 1 }, { a: 'a', c: 1 }, { a: 'a', b: 'x' }]
+		)
+	})
+
+	// a Promise is truthy: unguarded, the check would accept every value
+	it('fails closed on a refinement that returns a Promise', () => {
+		const promised = t.Refine(t.String(), (() =>
+			Promise.resolve(false)) as any)
+
+		for (const schema of [
+			t.Object({ a: promised }),
+			t.Object({ a: t.Union([t.Number(), promised]) })
+		]) {
+			assertParity(schema, [{ a: 'x' }])
+			expect(run(bridgeFree(schema), { a: 'x' })).toEqual({
+				ok: false,
+				status: 500
+			})
+		}
+	})
+})
+
+describe('custom errors without TypeBox', () => {
+	const messageOf = (validator: any, value: unknown) => {
+		try {
+			validator.body.From(value, 'body')
+		} catch (error: any) {
+			return error.message
+		}
+	}
+
+	const previous = process.env.NODE_ENV
+	beforeEach(() => {
+		// only production picks the error through the frozen checks
+		process.env.NODE_ENV = 'production'
+	})
+	afterEach(() => {
+		process.env.NODE_ENV = previous
+	})
+
+	const name = t.String({ minLength: 2, error: 'name' })
+	const cases: [string, any, [unknown, string | undefined][]][] = [
 		[
-			'fully closed object',
-			t.Object({ a: t.String() }, { additionalProperties: false })
+			'the failing field over an earlier one without an error',
+			t.Object({ a: t.String(), b: t.Number({ error: 'b' }) }),
+			[
+				[{ a: 1, b: 'x' }, 'b'],
+				[{ a: 'a', b: 1 }, undefined]
+			]
+		],
+		[
+			'an enclosing object when the failing field has none',
+			t.Object({ o: t.Object({ x: t.Number() }, { error: 'parent' }) }),
+			[[{ o: { x: 'a' } }, 'parent']]
+		],
+		[
+			'an array item',
+			t.Object({ list: t.Array(t.Object({ name }), { error: 'list' }) }),
+			[
+				[{ list: [{ name: 'ab' }, { name: 'a' }] }, 'name'],
+				[{ list: 1 }, 'list']
+			]
+		],
+		[
+			'the selected branch of a union, not its sibling at the same path',
+			t.Union([
+				t.Object({ k: t.Literal('a'), v: t.Number({ error: 'num' }) }),
+				t.Object({ k: t.Literal('b'), v: t.String({ error: 'str' }) })
+			]),
+			[
+				[{ k: 'a', v: 'x' }, 'num'],
+				[{ k: 'b', v: 1 }, 'str']
+			]
+		],
+		[
+			'one schema used by two fields',
+			t.Object({ a: name, b: name, c: t.Number({ error: 'c' }) }),
+			[
+				[{ a: 'ab', b: 'a', c: 1 }, 'name'],
+				[{ a: 'ab', b: 'ab', c: 'x' }, 'c']
+			]
+		],
+		[
+			'a coerced field whose error is a function',
+			t.Object({ n: t.Integer({ minimum: 2, error: () => 'fn' }) }),
+			[[{ n: 1 }, 'fn']]
 		]
 	]
 
-	for (const [name, schema] of unsupported)
-		it(`does not reconstruct a ${name}`, () => {
+	for (const [title, schema, inputs] of cases)
+		it(`reports ${title}`, () => {
 			freeze(schema)
-			expect(bridgeFree(schema)).toBeUndefined()
+			const sealed = bridgeFree(schema)
+			expect(sealed).toBeDefined()
+
+			for (const [input, message] of inputs)
+				for (const validator of [sealed, wired(schema)])
+					expect(messageOf(validator, structuredClone(input))).toBe(
+						message
+					)
 		})
+})
+
+describe('error pointers without TypeBox', () => {
+	const pointer = (validator: any, value: unknown) => {
+		try {
+			validator.body.From(value, 'body')
+		} catch (error: any) {
+			return (error.errors[0]?.instancePath ?? '') as string
+		}
+	}
+
+	const undecided = t.Refine(t.String(), () => true)
+
+	// an earlier field that passed must never take the blame
+	const cases: [string, any, unknown, string][] = [
+		[
+			'an object const',
+			t.Object({
+				a: t.Object({ x: t.Number() }, { const: { x: 1 } }),
+				b: t.Number()
+			}),
+			{ a: { x: 1 }, b: 'x' },
+			'/b'
+		],
+		[
+			'an object enum',
+			t.Object({
+				a: t.Object({ x: t.Number() }, { enum: [{ x: 1 }] }),
+				b: t.Number()
+			}),
+			{ a: { x: 1 }, b: 'x' },
+			'/b'
+		],
+		[
+			'a string measured in code points',
+			t.Object({ a: t.String({ maxLength: 2 }), b: t.Number() }),
+			{ a: '👍👍', b: 'x' },
+			'/b'
+		],
+		[
+			'a string too short in code points',
+			t.Object({ a: undecided, b: t.String({ minLength: 2 }) }),
+			{ a: 'a', b: '👍' },
+			'/b'
+		],
+		[
+			'a bound the value has no type for',
+			t.Object({ a: t.Any({ minimum: 5, minLength: 2 }), b: t.Number() }),
+			{ a: null, b: 'x' },
+			'/b'
+		],
+		[
+			'too few properties',
+			t.Object({ a: undecided, b: t.Object({}, { minProperties: 1 }) }),
+			{ a: 'a', b: {} },
+			'/b'
+		],
+		[
+			'a schema for the other properties',
+			t.Object({
+				a: undecided,
+				b: t.Object({}, { additionalProperties: t.Number() })
+			}),
+			{ a: 'a', b: { c: 'x' } },
+			'/b/c'
+		],
+		[
+			'an unknown key that is stripped',
+			t.Object(
+				{ a: t.Refine(t.String(), () => false) },
+				{ additionalProperties: false }
+			),
+			{ a: 'a', c: 1 },
+			'/a'
+		],
+		[
+			'an inherited name among the other properties',
+			t.Object({
+				a: undecided,
+				b: t.Object({}, { additionalProperties: t.Number() })
+			}),
+			{ a: 'a', b: { toString: 'x' } },
+			'/b/toString'
+		],
+		[
+			'a schema for the other items',
+			t.Object({
+				a: undecided,
+				b: t.Tuple([t.Number()], { additionalItems: t.Number() })
+			}),
+			{ a: 'a', b: [1, 'x'] },
+			'/b/1'
+		],
+		[
+			'an optional key set to undefined',
+			t.Object({ a: t.Optional(t.String()), b: t.Number() }),
+			{ a: undefined, b: 'x' },
+			'/b'
+		]
+	]
+
+	// a keyword the walker cannot check beside an undecided field: naming `/a`
+	// would blame a field that passed
+	for (const [keyword, b, value] of [
+		['dependencies', { dependencies: { x: ['y'] } }, { x: 1 }],
+		['a list of types', { type: ['string', 'null'] }, 1],
+		['type beside anyOf', { type: 'string', anyOf: [{}] }, 1],
+		['prefixItems', { type: 'array', prefixItems: [{ type: 'null' }] }, [1]]
+	] as const)
+		it(`stays vague next to ${keyword}`, () => {
+			const schema = t.Object({ a: undecided, b: t.Unsafe(b as any) })
+			freeze(schema)
+
+			expect(pointer(wired(schema), { a: 'a', b: value })).toStartWith(
+				'/b'
+			)
+			expect(pointer(bridgeFree(schema), { a: 'a', b: value })).toBe('')
+		})
+
+	it('knows every keyword TypeBox checks', () => {
+		const engine = join(
+			dirname(Bun.resolveSync('typebox/schema', import.meta.dir)),
+			'engine'
+		)
+		const keywords = readdirSync(engine)
+			.filter((file) => /^[a-zA-Z]+\.mjs$/.test(file))
+			.map((file) => file.slice(0, -4))
+			.filter((name) => !['index', 'schema', 'boolean'].includes(name))
+			.map((name) => (/ref$/i.test(name) ? `$${name}` : name))
+
+		expect(keywords).toContain('minLength')
+		for (const keyword of keywords)
+			expect([...Object.keys(violated), ...STRUCTURAL]).toContain(keyword)
+	})
+
+	for (const [title, schema, input, expected] of cases)
+		it(`names the failing field next to ${title}`, () => {
+			freeze(schema)
+			const sealed = bridgeFree(schema)
+			expect(sealed).toBeDefined()
+
+			for (const validator of [wired(schema), sealed])
+				expect(pointer(validator, structuredClone(input))).toBe(
+					expected
+				)
+		})
+
+	it('keeps the 422 when a rejected value has no length', () => {
+		const schema = t.Object({
+			a: t.Null({ minLength: 1, not: t.Null() } as any)
+		})
+		freeze(schema)
+
+		expect(run(bridgeFree(schema), { a: null })).toEqual({
+			ok: false,
+			status: 422
+		})
+		expect(pointer(bridgeFree(schema), { a: null })).toBe('/a')
+	})
+})
+
+describe('file type detection without TypeBox', () => {
+	const file = (byte: number, type = 'image/png') =>
+		new File([new Uint8Array([byte])], 'f', { type })
+	const real = 137
+
+	const status = async (validator: any, value: unknown) => {
+		try {
+			await validator.body.From(value, 'body')
+			return 200
+		} catch (error: any) {
+			return error.status ?? 500
+		}
+	}
+
+	beforeEach(() =>
+		setFileTypeDetector(async (f) =>
+			new Uint8Array(await f.arrayBuffer())[0] === real
+				? 'image/png'
+				: 'text/plain'
+		)
+	)
+
+	it('rejects content that does not match the declared type', async () => {
+		const schema = t.Object({ f: t.File({ type: 'image/png' }) })
+		freeze(schema)
+		const sealed: any = bridgeFree(schema)
+		expect(sealed.body.isAsync).toBe(true)
+
+		for (const validator of [sealed, wired(schema)]) {
+			expect(await status(validator, { f: file(real) })).toBe(200)
+			expect(await status(validator, { f: file(1) })).toBe(422)
+			expect(await status(validator, { f: 'x' })).toBe(422)
+		}
+	})
+
+	it('names the field given a value that is not a file', async () => {
+		for (const options of [{ type: 'image' }, { maxSize: '1k' }] as const) {
+			const schema = t.Object({ f: t.File(options) })
+			freeze(schema)
+
+			for (const validator of [
+				bridgeFree(schema),
+				wired(schema)
+			] as any[])
+				for (const f of [null, 'x']) {
+					const error = await Promise.resolve()
+						.then(() => validator.body.From({ f }, 'body'))
+						.catch((error) => error)
+
+					expect(error.status).toBe(422)
+					expect(error.errors[0].instancePath).toBe('/f')
+				}
+		}
+	})
+
+	// counted once for the strip and once for the check, a full upload with an
+	// unknown field went over the limit
+	it('counts the files of a stripped body once', async () => {
+		const schema = t.Object(
+			{ f: t.Files({ type: 'image/png', maxItems: 2 }) },
+			{ additionalProperties: false }
+		)
+		freeze(schema)
+
+		for (const validator of [bridgeFree(schema), wired(schema)]) {
+			const f = [file(real), file(real)]
+			expect(await status(validator, { f, extra: 1 })).toBe(200)
+			expect(await status(validator, { f: [file(1)], extra: 1 })).toBe(
+				422
+			)
+			expect(await status(validator, { f: [...f, file(real)] })).toBe(422)
+		}
+	})
 })
 
 describe('missing TypeBox bridge detection', () => {
@@ -333,7 +690,7 @@ describe('model references without TypeBox', () => {
 		return captured.find((c) => c.slot === 'body')!
 	}
 
-	it('defers closed-object references to the wired validator', () => {
+	it('reconstructs a closed-object reference', () => {
 		const models = {
 			closed: t.Object(
 				{ a: t.String(), b: t.String() },
@@ -342,18 +699,18 @@ describe('model references without TypeBox', () => {
 		}
 		const captured = freezeModelRef(models, 'closed')
 
-		expect(captured.bridgeFree).toBe(false)
+		expect(captured.bridgeFree).toBe(true)
 		expect(isCapturedBridgeFree(captured, 'closed')).toBe(false)
 
 		const root = { ...claimed, '~config': {}, '~ext': { models } } as any
-		expect(
-			buildFrozenRouteValidator(
-				{ body: 'closed' } as any,
-				root,
-				METHOD as any,
-				PATH
-			)
-		).toBeUndefined()
+		const sealed: any = buildFrozenRouteValidator(
+			{ body: 'closed' } as any,
+			root,
+			METHOD as any,
+			PATH
+		)
+		expect(sealed.body.Check({ a: 'a', b: 'b' })).toBe(true)
+		expect(sealed.body.Check({ a: 'a', b: 'b', c: 1 })).toBe(false)
 	})
 
 	it('reconstructs open-object references with matching cleaning', () => {

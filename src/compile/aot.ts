@@ -19,9 +19,11 @@ import type {
 import type { replayHandler, routeShape } from './handler/route-shape'
 import type { resolveHandlerParams } from './handler/params'
 import type { buildFrozenRouteValidator } from './handler/frozen-validator'
+import type { buildFindCustomError } from '../type/validator/custom-error'
+import type { checkFileTypes } from '../type/elysia/file-type'
 import type { ValidatorOptions } from '../validator'
 
-export const AOT_MANIFEST_FORMAT = 12
+export const AOT_MANIFEST_FORMAT = 13
 
 export interface AotFingerprint {
 	abi: string
@@ -162,8 +164,8 @@ export interface FrozenValidator {
 	dc?: () => unknown
 	// generated merger for `pod`
 	pm?: (value: Record<string, unknown>) => Record<string, unknown>
-	// custom error
-	ce?: Array<{ p: string; c: FrozenCheckFactory; e?: 1 }>
+	// custom error checks in `customErrorSchemas` order, 0 = not frozen
+	ce?: Array<{ c: FrozenCheckFactory; e?: 1 } | 0>
 	// inner codec
 	ic?: Array<{
 		o: number
@@ -276,15 +278,21 @@ export interface ReplayImpl {
 	resolveHandlerParams?: typeof resolveHandlerParams
 	// left out by a manifest with no frozen validator
 	buildFrozenRouteValidator?: typeof buildFrozenRouteValidator
+	// only with a sealed validator that has a custom `error`
+	buildFindCustomError?: typeof buildFindCustomError
+	// only with a sealed validator that has an async refinement
+	checkFileTypes?: typeof checkFileTypes
 	// attached by `installReplay` when `resolveHandlerParams` is installed
 	replayHandler?: typeof replayHandler
 }
 
 let reconstructImpl: ReconstructImpl | undefined
+let formatImpl: ((name: string, value: string) => boolean) | undefined
 let routeShapeImpl: typeof routeShape | undefined
 let replayImpl: ReplayImpl | undefined
 
 export const getReconstruct = () => reconstructImpl
+export const getReplay = () => replayImpl
 
 export function reconstruct() {
 	if (reconstructImpl === undefined)
@@ -563,6 +571,15 @@ export abstract class Compiled {
 		reconstructImpl = impl
 	}
 
+	/** TypeBox `Format.Test`, set by a manifest that froze a format check */
+	static get format(): typeof formatImpl {
+		return formatImpl
+	}
+
+	static set format(impl: typeof formatImpl) {
+		formatImpl = impl
+	}
+
 	/**
 	 * Route checksum walker, installed by the generated manifest (and the
 	 * capture side) so a plain bundle never carries it. Absent: every replay
@@ -705,14 +722,16 @@ export interface CapturedValidator {
 	precomputedObjectDefault?: Record<string, unknown>
 	defaultCloner?: string
 	objectDefaultMerger?: string
-	// per-field custom-error checks, frozen to `ce`
-	customErrors?: Array<{
-		path: string
-		identifier: string
-		checkDefs: string
-		checkValue: string
-		external: boolean
-	}>
+	// custom-error checks, frozen to `ce`. undefined = could not be frozen
+	customErrors?: Array<
+		| {
+				identifier: string
+				checkDefs: string
+				checkValue: string
+				external: boolean
+		  }
+		| undefined
+	>
 	// inner codecs (t.ObjectString / t.ArrayString) frozen to `ic`
 	innerCodecs?: Array<{
 		open: number

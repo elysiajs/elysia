@@ -148,7 +148,6 @@ describe('sealed validation errors identify offending fields', () => {
 	// readers decode it, so a raw '/' or '~' would name a different field
 	it('escapes a property key holding pointer characters', () => {
 		const scalar = t.Object({ 'a/b': t.Number(), 'a~b': t.Number() })
-		// a codec field is not walked, so it takes the per-property fallback
 		const codec = t.Object({ 'a/b': t.Date() })
 
 		for (const [schema, input, pointer, path] of [
@@ -160,7 +159,9 @@ describe('sealed validation errors identify offending fields', () => {
 			const fErr = validationError(bridgeFree(schema)!.body, input)
 
 			expect(fErr.errors[0].instancePath).toBe(pointer)
-			expect(fErr.errors[0].schemaPath).toBe(`#/properties${pointer}`)
+			expect(fErr.errors[0].schemaPath).toStartWith(
+				`#/properties${pointer}`
+			)
 			expect(fErr.payload.property).toBe(pointer)
 			expect(fErr.all[0].path).toBe(path)
 		}

@@ -35,7 +35,7 @@ describe('wired AOT bundle', () => {
 
 		const text = await result.outputs[0]!.text()
 		// preconditions: wired bridge, real cookie modules only with a jar
-		expect(text).toContain('unionPrioritySort')
+		expect(text).toContain('class TypeBoxValidator')
 		expect(text.includes('invalid-cookie')).toBe(jar)
 
 		// own directory: Bun caches a directory listing once it imported from it

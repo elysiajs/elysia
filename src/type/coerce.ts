@@ -370,6 +370,9 @@ export function captureCoercePlan(
 					delete rest.config
 				}
 
+				// read from the live node too, a function can't be emitted
+				if (typeof rest.error === 'function') delete rest.error
+
 				if (Object.keys(rest).length) leaf.c = rest
 
 				if ('~optional' in o) leaf.o = o['~optional']

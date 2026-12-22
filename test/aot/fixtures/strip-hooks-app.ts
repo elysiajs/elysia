@@ -1,8 +1,9 @@
 import { Elysia, t } from '../../../src'
 
 // decorate + derive + beforeHandle make evaluation enter the error.ts import
-// cycle from error.ts itself, the order that hit the PROBLEM_JSON TDZ
-export const app = new Elysia()
+// cycle from error.ts itself, the order that hit the PROBLEM_JSON TDZ.
+// `normalize: false` keeps the build wired, the cycle needs the static bridge
+export const app = new Elysia({ normalize: false })
 	.decorate(
 		'svc',
 		new (class Svc {

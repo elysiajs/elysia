@@ -1,4 +1,4 @@
-import { noEnumerable } from './constants'
+import { ASYNC_REFINE, noEnumerable } from './constants'
 import type { BaseSchema } from '.'
 
 /** @internal */
@@ -101,6 +101,38 @@ export function cloneNode(node: BaseSchema, out: any) {
 }
 
 // since it's private, we can drop unused field to reduce memory usage
+const UNAWAITED_REFINE = '[Elysia] t.Refine check must be synchronous'
+/** @internal */
+export const guardedChecks = /* @__PURE__ */ new WeakSet<Function>()
+
+/**
+ * TypeBox never awaits a check and reads its result as truthy or not, so an
+ * async check (or one returning a Promise) passed every value. Throw instead.
+ * undefined = needs no guard
+ * @internal
+ */
+export function guardCheck(refinement: { check: Function }) {
+	const check = refinement.check
+
+	if (
+		guardedChecks.has(check) ||
+		(check as any)[ASYNC_REFINE] === true ||
+		isPureRefinement(refinement)
+	)
+		return
+
+	const guarded = replaceFunction(function (this: unknown, value: unknown) {
+		const result = check.call(this, value)
+		if (typeof result?.then === 'function')
+			throw new Error(UNAWAITED_REFINE)
+
+		return result
+	}, check)
+	guardedChecks.add(guarded)
+
+	return guarded
+}
+
 export function dropCompiledSource(tb: any) {
 	if (tb.evaluateResult) tb.evaluateResult.code = undefined
 	if (tb.buildResult) tb.buildResult.functions = undefined

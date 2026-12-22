@@ -2,7 +2,18 @@ import { describe, it, expect, afterEach, spyOn } from 'bun:test'
 import { resolve } from 'node:path'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 
-import { Compiled, frozenRouteValidator } from '../../src/compile/aot'
+import {
+	Compiled,
+	frozenRouteValidator,
+	getReplay
+} from '../../src/compile/aot'
+import {
+	buildFindCustomError,
+	buildFrozenRouteValidator,
+	checkFileTypes,
+	installReplay,
+	resolveHandlerParams
+} from '../../src/compile/handler/route-shape'
 import { installReconstructImpl } from '../../src/compile/aot-emit'
 import { generateCompiledArtifacts } from '../../src/plugin/aot/core'
 import { claimManifest } from './_manifest'
@@ -42,6 +53,25 @@ describe('AOT replay slot', () => {
 		expect(() => frozenRouteValidator(hook, root, 'GET', '/q')).toThrow(
 			'[elysia-aot] Replay module is not installed'
 		)
+	})
+
+	// each manifest installs only what its own routes need
+	it('keeps the members of a manifest loaded earlier', () => {
+		Compiled.replay = undefined
+		installReplay(Compiled, {
+			resolveHandlerParams,
+			buildFindCustomError,
+			checkFileTypes
+		})
+		installReplay(Compiled, { buildFrozenRouteValidator })
+
+		expect(Object.keys(getReplay()!).sort()).toEqual([
+			'buildFindCustomError',
+			'buildFrozenRouteValidator',
+			'checkFileTypes',
+			'replayHandler',
+			'resolveHandlerParams'
+		])
 	})
 
 	it('compiles live when a program froze nothing', () => {

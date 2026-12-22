@@ -1,12 +1,11 @@
-import { SchemaCompile as Compile } from '../typebox-value'
-
+// ! This module must be typebox free
 import {
 	reconstruct,
 	EMPTY_EXTERNALS,
 	type FrozenValidator
 } from '../../compile/aot'
 import { nullObject } from '../../utils'
-import { dropCompiledSource, escapePointerSegment } from '../shared'
+import { escapePointerSegment } from '../shared'
 
 type Segment = string | number | { items: any }
 
@@ -117,6 +116,24 @@ export function collectCustomErrorNodes(
 	return out
 }
 
+/**
+ * Every schema `buildFindCustomError` checks a value against. The order is the
+ * capture/runtime contract: `ce[i]` is the check of schema `i`. Repeats stay:
+ * which nodes are one object can differ between the build and the runtime
+ */
+export function customErrorSchemas(nodes: CustomErrorNode[]): any[] {
+	const schemas: any[] = []
+
+	for (const { node, segments, union } of nodes) {
+		schemas.push(node)
+		for (const s of segments)
+			if (typeof s === 'object') schemas.push(s.items)
+		if (union) schemas.push(union.node)
+	}
+
+	return schemas
+}
+
 const NO_LIT = Symbol()
 
 const literalOf = (p: any) =>
@@ -166,18 +183,30 @@ const findDiscriminators = (branches: any[]) => {
 
 export function buildFindCustomError(
 	schema: unknown,
-	frozen?: FrozenValidator
+	frozen: FrozenValidator | undefined,
+	// absent in a bundle without TypeBox, where every check is frozen
+	compile?: (schema: any) => (value: unknown) => boolean
 ):
 	| ((value: unknown) => { instancePath: string; error: unknown } | undefined)
 	| undefined {
 	const nodes = collectCustomErrorNodes(schema as any, [], [], new WeakSet())
 	if (!nodes.length) return
 
-	const frozenByPath = frozen?.ce
-		? new Map(frozen.ce.map((e) => [e.p, e]))
-		: undefined
-
 	const checkCache = new WeakMap<object, (v: unknown) => boolean>()
+	if (frozen?.ce)
+		customErrorSchemas(nodes).forEach((node, i) => {
+			const entry = frozen.ce![i]
+			if (entry)
+				checkCache.set(
+					node,
+					entry.c(
+						entry.e
+							? reconstruct().collectExternals(node)
+							: EMPTY_EXTERNALS
+					)
+				)
+		})
+
 	const discriminatorCache = new WeakMap<
 		object,
 		Array<Record<string, unknown>> | null
@@ -185,11 +214,9 @@ export function buildFindCustomError(
 
 	const compileOnce = (node: any): ((v: unknown) => boolean) | undefined => {
 		let fn = checkCache.get(node)
-		if (!fn)
+		if (!fn && compile)
 			try {
-				const uc = Compile(node)
-				dropCompiledSource(uc)
-				checkCache.set(node, (fn = (v: unknown) => uc.Check(v)))
+				checkCache.set(node, (fn = compile(node)))
 			} catch {}
 		return fn
 	}
@@ -234,20 +261,7 @@ export function buildFindCustomError(
 	}[] = []
 
 	for (const { path, node, segments, required, union } of nodes) {
-		let check: ((v: unknown) => boolean) | undefined
-
-		// Union-branch nodes must not reuse a frozen `ce` entry
-		const fe = union ? undefined : frozenByPath?.get(path)
-		if (fe)
-			try {
-				check = fe.c(
-					fe.e
-						? reconstruct().collectExternals(node)
-						: EMPTY_EXTERNALS
-				)
-			} catch {}
-		else check = compileOnce(node)
-
+		const check = compileOnce(node)
 		if (!check) continue
 
 		let gate: ((root: unknown) => boolean) | undefined

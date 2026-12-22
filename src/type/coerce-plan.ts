@@ -274,13 +274,17 @@ function rebuildCoerceNode<T>(
 	if (isCoerceLeaf(node)) {
 		const key = node.e + (node.c ? JSON.stringify(node.c) : '')
 
-		// cookie `config` is never in the plan: read from the live node, and
-		// built per use as the key can't tell one config from another
-		const bag =
+		// cookie `config` and a function `error` are never in the plan: read
+		// from the live node, and built per use as the key can't tell two apart
+		let bag = node.c
+		if (
 			original &&
 			Object.prototype.propertyIsEnumerable.call(original, 'config')
-				? { ...node.c, config: (original as any).config }
-				: node.c
+		)
+			bag = { ...bag, config: (original as any).config }
+
+		const error = (original as any)?.error
+		if (typeof error === 'function') bag = { ...bag, error }
 
 		const ctor = getCoerceLeafCtor(node.e)!
 		let leaf: any

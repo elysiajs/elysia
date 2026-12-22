@@ -1,17 +1,14 @@
 // ! This module must be typebox free
-import {
-	hasClosedObject,
-	isFullyClosedObject,
-	stripRejected
-} from '../../type/validator/clean-safe'
+import { hasClosedObject, stripRejected } from '../../type/validator/clean-safe'
 import { StandardValidator, type ValidatorOptions } from '../../validator'
 import { ValidationError } from '../../error'
 import { EmptyObject, frozenRootOf } from '../../utils'
 import { ELYSIA_TYPES } from '../../type/constants'
-import { escapePointerSegment } from '../../type/shared'
+import { escapePointerSegment, isPureRefinement } from '../../type/shared'
 
 import {
 	Compiled,
+	getReplay,
 	reconstruct,
 	type CapturedValidator,
 	type FrozenValidator,
@@ -20,6 +17,7 @@ import {
 
 import type { AnyLocalHook, HTTPMethod } from '../../types'
 import type { AnyElysia } from '../../base'
+import type { buildFindCustomError } from '../../type/validator/custom-error'
 
 function mirrorUnionsAligned(
 	// `u` may be the runtime factory table (`FrozenCheckFactory[][]`) or the
@@ -43,14 +41,13 @@ function isBridgeFreeComplete(
 	schema: unknown,
 	raw: unknown
 ) {
-	if (!f.cm) return false
+	// a custom error without its frozen check needs TypeBox's `Compile`
+	if (!f.cm || f.ce?.some((entry) => !entry)) return false
 
 	if (
 		f.k === 1 &&
 		!!f.dm && // the baked decode transformation
 		!f.em &&
-		!f.ce &&
-		f.a !== 1 &&
 		!(f.d === 1 && f.ps !== 1) &&
 		(f.ic?.length ?? 0) ===
 			reconstruct().collectStringCodecNodes(schema).length &&
@@ -60,22 +57,17 @@ function isBridgeFreeComplete(
 		return true
 
 	if (
-		f.e === 1 || // needs `collectExternals(coercedSchema)`
-		f.u || // needs `buildUnions(coercedSchema)`
+		!mirrorUnionsAligned(f.u, raw) ||
 		f.dm || // request codec mirror needs the schema
 		f.em || // response codec mirror needs the schema
 		f.k === 1 || // codec decode/encode is not baked here
-		f.ce || // custom-error rebuild falls back to live TypeBox `Compile`
-		f.ic || // inner string codecs drag TypeBox at import
-		f.a === 1 // async refinement (file-type)
+		f.ic // inner string codecs drag TypeBox at import
 	)
 		return false
 
 	// A default is fine only when it was preallocated (`ps`); otherwise `From`
 	// would call the severed runtime `Default`.
 	if (f.d === 1 && f.ps !== 1) return false
-
-	if (isFullyClosedObject(schema)) return false
 
 	return true
 }
@@ -107,6 +99,174 @@ const typeError = (
 	message: `must be ${schema.type}`
 })
 
+const constraint = (
+	keyword: string,
+	schema: any,
+	instancePath: string,
+	schemaPath: string
+): CompactError => ({
+	keyword,
+	schemaPath,
+	instancePath,
+	params: { [keyword]: schema[keyword] },
+	message: `must match ${keyword}`
+})
+
+const isObject = (value: unknown) => typeof value === 'object' && value !== null
+
+const codePoints = (value: string) => {
+	let count = 0
+	for (const _ of value) count++
+
+	return count
+}
+
+type Violated = (limit: any, value: any) => boolean | undefined
+
+const onString =
+	(check: Violated): Violated =>
+	(limit, value) =>
+		typeof value === 'string' && check(limit, value)
+
+const onNumber =
+	(check: Violated): Violated =>
+	(limit, value) =>
+		(typeof value === 'number' || typeof value === 'bigint') &&
+		check(limit, value)
+
+const onArray =
+	(check: Violated): Violated =>
+	(limit, value) =>
+		Array.isArray(value) && check(limit, value)
+
+const onRecord =
+	(check: Violated): Violated =>
+	(limit, value) =>
+		isObject(value) &&
+		!Array.isArray(value) &&
+		check(limit, Object.keys(value).length)
+
+// true = violated, undefined = undecided (needs a deep equal). A keyword only
+// constrains its own type. Lengths are code points, like TypeBox counts them.
+// `format` is only here when the manifest froze a format check
+export const violated: Record<string, Violated> = {
+	const: (limit, value) =>
+		isObject(limit) && isObject(value) ? undefined : value !== limit,
+	enum: (limit, value) =>
+		isObject(value) && limit.some(isObject)
+			? undefined
+			: !limit.includes(value),
+	pattern: onString((limit, value) => !new RegExp(limit, 'u').test(value)),
+	format: onString(
+		(limit, value) => Compiled.format?.(limit, value) === false
+	),
+	// a code point is 1 or 2 units: count only when that can change the answer
+	minLength: onString(
+		(limit, value) =>
+			value.length < limit ||
+			(value.length < limit * 2 && codePoints(value) < limit)
+	),
+	maxLength: onString(
+		(limit, value) =>
+			value.length > limit * 2 ||
+			(value.length > limit && codePoints(value) > limit)
+	),
+	minimum: onNumber((limit, value) => value < limit),
+	maximum: onNumber((limit, value) => value > limit),
+	exclusiveMinimum: onNumber((limit, value) => value <= limit),
+	exclusiveMaximum: onNumber((limit, value) => value >= limit),
+	minItems: onArray((limit, value) => value.length < limit),
+	maxItems: onArray((limit, value) => value.length > limit),
+	minProperties: onRecord((limit, count) => count < limit),
+	maxProperties: onRecord((limit, count) => count > limit)
+}
+
+// the rest of what TypeBox checks: a node holding one its walker branch did
+// not handle is undecided
+export const STRUCTURAL = [
+	'type',
+	'properties',
+	'required',
+	'patternProperties',
+	'additionalProperties',
+	'items',
+	'additionalItems',
+	'anyOf',
+	'allOf',
+	'~guard',
+	'multipleOf',
+	'uniqueItems',
+	'not',
+	'oneOf',
+	'if',
+	'contains',
+	'minContains',
+	'maxContains',
+	'prefixItems',
+	'propertyNames',
+	'dependencies',
+	'dependentRequired',
+	'dependentSchemas',
+	'unevaluatedItems',
+	'unevaluatedProperties',
+	'$ref',
+	'$recursiveRef',
+	'$dynamicRef'
+]
+
+const OBJECT_KEYWORDS = [
+	'type',
+	'properties',
+	'required',
+	'patternProperties',
+	'additionalProperties'
+]
+
+const SCALARS = ['string', 'boolean', 'undefined', 'null', 'number', 'integer']
+
+function constraintError(
+	schema: any,
+	value: unknown,
+	instancePath: string,
+	schemaPath: string,
+	undecided: CompactError[],
+	handled: string[]
+): CompactError | undefined {
+	for (const keyword in violated) {
+		if (!(keyword in schema)) continue
+
+		const failed = violated[keyword]!(schema[keyword], value)
+		if (failed) return constraint(keyword, schema, instancePath, schemaPath)
+		if (failed === undefined)
+			return void undecided.push(
+				constraint(keyword, schema, instancePath, schemaPath)
+			)
+	}
+
+	const refine: any[] | undefined = schema['~refine']
+	// Elysia's own refinements may run again, a user's may not
+	if (refine?.every(isPureRefinement)) {
+		if (!refine.every((refinement) => refinement.check(value)))
+			return constraint('~refine', schema, instancePath, schemaPath)
+	} else if (refine)
+		return void undecided.push(
+			constraint('~refine', schema, instancePath, schemaPath)
+		)
+
+	for (const keyword of STRUCTURAL) {
+		// the value that allows everything
+		const inert = keyword !== 'uniqueItems'
+		if (
+			schema[keyword] !== undefined &&
+			schema[keyword] !== inert &&
+			!handled.includes(keyword)
+		)
+			return void undecided.push(
+				constraint(keyword, schema, instancePath, schemaPath)
+			)
+	}
+}
+
 /**
  * Best-effort, TypeBox-free structural error walker for the bridge-free covered
  * subset (open objects / scalars / arrays / nesting = no unions, codecs,
@@ -116,7 +276,8 @@ function walkCompactError(
 	schema: any,
 	value: unknown,
 	instancePath: string,
-	schemaPath: string
+	schemaPath: string,
+	undecided: CompactError[]
 ): CompactError | undefined {
 	if (!schema || typeof schema !== 'object') return
 
@@ -132,7 +293,7 @@ function walkCompactError(
 			try {
 				decoded = JSON.parse(value)
 			} catch {
-				return
+				return constraint('anyOf', schema, instancePath, schemaPath)
 			}
 		else if (value === undefined) return
 
@@ -140,7 +301,8 @@ function walkCompactError(
 			schema.anyOf[0],
 			decoded,
 			instancePath,
-			`${schemaPath}/anyOf/0`
+			`${schemaPath}/anyOf/0`,
+			undecided
 		)
 	}
 
@@ -156,7 +318,7 @@ function walkCompactError(
 			let missing: string[] | undefined
 
 			for (const key of required)
-				if (!(key in (value as object))) (missing ??= []).push(key)
+				if (!(key in value)) (missing ??= []).push(key)
 
 			if (missing)
 				return {
@@ -171,17 +333,72 @@ function walkCompactError(
 		const properties = schema.properties
 		if (properties)
 			for (const key in properties) {
-				if (!(key in (value as object))) continue
+				if (
+					!(key in value) ||
+					((value as any)[key] === undefined &&
+						!required?.includes(key))
+				)
+					continue
 				const child = walkCompactError(
 					properties[key],
 					(value as any)[key],
 					`${instancePath}/${escapePointerSegment(key)}`,
-					`${schemaPath}/properties/${escapePointerSegment(key)}`
+					`${schemaPath}/properties/${escapePointerSegment(key)}`,
+					undecided
 				)
 				if (child) return child
 			}
 
-		return
+		const additional = schema.additionalProperties
+		if (additional === false || isObject(additional)) {
+			const patterns = Object.keys(schema.patternProperties ?? {}).map(
+				(pattern) => new RegExp(pattern, 'u')
+			)
+			for (const key of Object.keys(value)) {
+				if (properties && Object.hasOwn(properties, key)) continue
+				if (patterns.some((pattern) => pattern.test(key))) continue
+				if (!additional)
+					return constraint(
+						'additionalProperties',
+						schema,
+						instancePath,
+						schemaPath
+					)
+
+				const child = walkCompactError(
+					additional,
+					(value as any)[key],
+					`${instancePath}/${escapePointerSegment(key)}`,
+					`${schemaPath}/additionalProperties`,
+					undecided
+				)
+				if (child) return child
+			}
+		}
+
+		for (const pattern in schema.patternProperties) {
+			const matcher = new RegExp(pattern, 'u')
+			for (const key of Object.keys(value as object)) {
+				if (!matcher.test(key)) continue
+				const child = walkCompactError(
+					schema.patternProperties[pattern],
+					(value as any)[key],
+					`${instancePath}/${escapePointerSegment(key)}`,
+					`${schemaPath}/patternProperties/${escapePointerSegment(pattern)}`,
+					undecided
+				)
+				if (child) return child
+			}
+		}
+
+		return constraintError(
+			schema,
+			value,
+			instancePath,
+			schemaPath,
+			undecided,
+			OBJECT_KEYWORDS
+		)
 	}
 
 	if (type === 'array') {
@@ -189,28 +406,105 @@ function walkCompactError(
 			return typeError(schema, instancePath, schemaPath)
 
 		const items = schema.items
-		if (items)
+		const tuple = Array.isArray(items)
+		// `items` starts after `prefixItems`
+		if (items && !schema.prefixItems)
 			for (let i = 0; i < value.length; i++) {
+				const extra = tuple && i >= items.length
+				if (extra && schema.additionalItems === false)
+					return constraint(
+						'additionalItems',
+						schema,
+						`${instancePath}/${i}`,
+						schemaPath
+					)
+
 				const child = walkCompactError(
-					items,
+					extra ? schema.additionalItems : tuple ? items[i] : items,
 					value[i],
 					`${instancePath}/${i}`,
-					`${schemaPath}/items`
+					extra
+						? `${schemaPath}/additionalItems`
+						: `${schemaPath}/items${tuple ? `/${i}` : ''}`,
+					undecided
 				)
 				if (child) return child
 			}
 
-		return
+		return constraintError(
+			schema,
+			value,
+			instancePath,
+			schemaPath,
+			undecided,
+			tuple ? ['type', 'items', 'additionalItems'] : ['type', 'items']
+		)
 	}
 
+	if (schema.anyOf) {
+		let first: CompactError | undefined
+		for (let i = 0; i < schema.anyOf.length; i++) {
+			const open: CompactError[] = []
+			const error = walkCompactError(
+				schema.anyOf[i],
+				value,
+				instancePath,
+				`${schemaPath}/anyOf/${i}`,
+				open
+			)
+			if (!error) {
+				if (!open.length)
+					return constraintError(
+						schema,
+						value,
+						instancePath,
+						schemaPath,
+						undecided,
+						['anyOf']
+					)
+
+				// a branch that may fit leaves the whole union undecided
+				return void undecided.push(
+					constraint('anyOf', schema, instancePath, schemaPath)
+				)
+			}
+			first ??= error
+		}
+
+		return first
+	}
+
+	if (schema.allOf)
+		for (let i = 0; i < schema.allOf.length; i++) {
+			const member = walkCompactError(
+				schema.allOf[i],
+				value,
+				instancePath,
+				`${schemaPath}/allOf/${i}`,
+				undecided
+			)
+			if (member) return member
+		}
+
 	const matches =
-		type === 'string' || type === 'number' || type === 'boolean'
+		type === 'string' || type === 'boolean' || type === 'undefined'
 			? typeof value === type
-			: type === 'integer'
-				? Number.isInteger(value)
-				: type !== 'null' || value === null
+			: type === 'number'
+				? Number.isFinite(value)
+				: type === 'integer'
+					? Number.isInteger(value)
+					: type !== 'null' || value === null
 
 	if (!matches) return typeError(schema, instancePath, schemaPath)
+
+	return constraintError(
+		schema,
+		value,
+		instancePath,
+		schemaPath,
+		undecided,
+		SCALARS.includes(type) ? ['type', 'allOf'] : ['allOf']
+	)
 }
 
 export function isCompactWalkable(schema: any, lookThrough = true): boolean {
@@ -251,12 +545,13 @@ export function isCompactWalkable(schema: any, lookThrough = true): boolean {
 }
 
 class FrozenSlotValidator {
-	isAsync = false
+	isAsync: boolean
 	hasCodec = false
 
 	#check: (value: unknown) => boolean
 	Clean?: (value: unknown) => unknown
 	#decode?: (value: unknown) => unknown
+	#findCustomError?: ReturnType<typeof buildFindCustomError>
 	schema: unknown
 
 	#defaultFastPath?: DefaultFastPath
@@ -275,6 +570,7 @@ class FrozenSlotValidator {
 	) {
 		this.schema = schema
 		this.hasCodec = frozen.k === 1
+		this.isAsync = frozen.a === 1
 
 		if (frozen.ic) reconstruct().reconstructInnerCodecs(frozen.ic, schema)
 
@@ -305,6 +601,12 @@ class FrozenSlotValidator {
 			(schema as any)?.['~elyTyp'] === ELYSIA_TYPES.NoValidate
 		this.#rejected = !!this.Clean && hasClosedObject(schema)
 
+		if (frozen.ce && !this.#noValidate)
+			this.#findCustomError = getReplay()!.buildFindCustomError!(
+				schema,
+				frozen
+			)
+
 		if (frozen.ps === 1)
 			this.#defaultFastPath = {
 				value: frozen.pd,
@@ -319,43 +621,22 @@ class FrozenSlotValidator {
 	}
 
 	Errors(value: unknown): unknown[] {
-		const hit = walkCompactError(this.schema, value, '', '#')
+		const undecided: CompactError[] = []
+		const hit = walkCompactError(this.schema, value, '', '#', undecided)
 		if (hit) return [hit]
 
-		const schema = this.schema as any
-		let error: CompactError | undefined
+		// a wrong pointer is worse than a vague one
+		if (undecided.length === 1) return undecided
 
-		if (
-			schema?.type === 'object' &&
-			typeof value === 'object' &&
-			value !== null &&
-			!Array.isArray(value) &&
-			schema.properties
-		)
-			for (const key in schema.properties) {
-				if (!(key in (value as object))) continue
-				if (isCompactWalkable(schema.properties[key], false)) continue
-
-				error = {
-					keyword: 'type',
-					schemaPath: `#/properties/${escapePointerSegment(key)}`,
-					instancePath: `/${escapePointerSegment(key)}`,
-					params: {},
-					message: `must match ${schema.properties[key]?.['~kind'] ?? 'schema'}`
-				}
-				break
-			}
-
-		if (!error)
-			error = {
+		return [
+			{
 				keyword: 'type',
 				schemaPath: '#',
 				instancePath: '',
 				params: {},
-				message: `must match ${schema?.['~kind'] ?? 'schema'}`
+				message: `must match ${(this.schema as any)?.['~kind'] ?? 'schema'}`
 			}
-
-		return [error]
+		]
 	}
 
 	#error(value: unknown, type?: string): ValidationError {
@@ -363,7 +644,8 @@ class FrozenSlotValidator {
 			type,
 			value,
 			() => this.Errors(value),
-			this.schema
+			this.schema,
+			this.#findCustomError
 		)
 	}
 
@@ -406,8 +688,14 @@ class FrozenSlotValidator {
 				return new EmptyObject()
 		}
 
-		value = this.#checked(value, type)
+		return this.isAsync
+			? getReplay()!.checkFileTypes!(type, this.schema, (restart) =>
+					this.#checked(value, type, restart)
+				).then((value) => this.#decodeAndClean(value))
+			: this.#decodeAndClean(this.#checked(value, type))
+	}
 
+	#decodeAndClean(value: unknown) {
 		if (this.#decode) return this.#decode(value)
 
 		return this.Clean ? this.Clean(value) : value
@@ -419,13 +707,14 @@ class FrozenSlotValidator {
 		return this.Clean ? this.Clean(value) : value
 	}
 
-	#checked(value: unknown, type?: string) {
+	#checked(value: unknown, type?: string, restart?: () => void) {
 		if (this.#noValidate || this.#check(value)) return value
 
 		if (this.#rejected) {
 			const stripped = stripRejected(this.Clean!, value)
 
 			if (stripped !== undefined) {
+				restart?.()
 				if (this.#check(stripped)) return stripped
 
 				value = stripped

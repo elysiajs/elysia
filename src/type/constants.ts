@@ -34,3 +34,5 @@ export const primitiveElysiaTypes = /* @__PURE__ */ new Set([
 export const noEnumerable = {
 	enumerable: false
 } as const
+
+export const ASYNC_REFINE = '~elyAsyncRefine'

@@ -1,7 +1,10 @@
 import type { FileType, FileUnit } from '../types'
 import type { MaybeArray, MaybePromise } from '../../types'
+import { ValidationError } from '../../error'
 import { isAsyncFunction } from '../../utils'
 import { isProduction } from '../../universal/is-production'
+import { ASYNC_REFINE } from '../constants'
+import { escapePointerSegment } from '../shared'
 
 export type FileTypeDetector = (
 	file: File
@@ -78,8 +81,6 @@ export interface FileTypeBudget {
 	limit: number
 }
 
-export const ASYNC_REFINE = '~elyAsyncRefine'
-
 export const isAsyncPredicate = (v: any): boolean =>
 	Array.isArray(v)
 		? v.some(isAsyncPredicate)
@@ -143,6 +144,85 @@ export function maybeQueueFileTypeCheck(
 			() => message
 		)
 	)
+}
+
+async function enforceFileTypeChecks(
+	pending: PendingFileTypeCheck[],
+	type: string | undefined,
+	value: unknown,
+	schema: unknown
+): Promise<void> {
+	const results = await Promise.all(pending.map((x) => x.check))
+
+	for (let i = 0; i < results.length; i++)
+		if (results[i] !== true)
+			throw new ValidationError(
+				type,
+				value,
+				[
+					{
+						instancePath:
+							findInstancePath(value, pending[i].file) ?? '',
+						message: results[i]
+					}
+				],
+				schema
+			)
+}
+
+function findInstancePath(
+	value: unknown,
+	target: unknown,
+	path = ''
+): string | undefined {
+	if (value === target) return path
+	if (!value || typeof value !== 'object') return
+
+	if (Array.isArray(value)) {
+		for (let i = 0; i < value.length; i++) {
+			const found = findInstancePath(value[i], target, `${path}/${i}`)
+			if (found !== undefined) return found
+		}
+
+		return
+	}
+
+	for (const key in value) {
+		const found = findInstancePath(
+			(value as Record<string, unknown>)[key],
+			target,
+			`${path}/${escapePointerSegment(key)}`
+		)
+		if (found !== undefined) return found
+	}
+}
+
+/**
+ * Run a sync `check`, then wait for the detectors its file refinements queued.
+ * `restart` drops what is queued, for a `check` that validates a second value
+ */
+export async function checkFileTypes<T>(
+	type: string | undefined,
+	schema: unknown,
+	check: (restart: () => void) => T
+): Promise<T> {
+	let pending: PendingFileTypeCheck[] | undefined
+	let value: T
+
+	collectFileTypeChecks()
+	try {
+		value = check(() => {
+			takeFileTypeChecks()
+			collectFileTypeChecks()
+		})
+	} finally {
+		// even if the check throws, or the next validation inherits the queue
+		pending = takeFileTypeChecks()
+	}
+
+	if (pending) await enforceFileTypeChecks(pending, type, value, schema)
+
+	return value
 }
 
 // does `mime` match any of the accepted file types?

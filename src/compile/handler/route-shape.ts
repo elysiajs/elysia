@@ -26,6 +26,7 @@ import {
 	aotDriftMessage,
 	reportAotDrift,
 	Compiled,
+	getReplay,
 	getRouteShape,
 	isResponseParam,
 	type FrozenHandler,
@@ -35,6 +36,8 @@ import {
 // `Compiled.replay`: same entry as the walker, so also off the plain graph
 export { resolveHandlerParams } from './params'
 export { buildFrozenRouteValidator } from './frozen-validator'
+export { buildFindCustomError } from '../../type/validator/custom-error'
+export { checkFileTypes } from '../../type/elysia/file-type'
 
 export function replayHandler(
 	reconstructed: FrozenHandler,
@@ -102,9 +105,13 @@ export function installReplay(compiled: typeof Compiled, impl: ReplayImpl) {
 			'[elysia-aot] `elysia` and `elysia/route-shape` resolve to different copies of elysia: check aliases and duplicate installs, or the `registerFrom` / `routeShapeFrom` options'
 		)
 
-	compiled.replay = impl.resolveHandlerParams
-		? { ...impl, replayHandler }
-		: impl
+	// a manifest brings only the members its own routes need: keep those of the
+	// manifests loaded before it
+	compiled.replay = {
+		...getReplay(),
+		...impl,
+		...(impl.resolveHandlerParams && { replayHandler })
+	}
 }
 
 /**

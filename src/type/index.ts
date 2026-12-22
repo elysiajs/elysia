@@ -3,11 +3,6 @@ import type { TAny, TSchema } from 'typebox/type'
 import type { System as TypeBoxSystem } from 'typebox/system'
 import type * as TypeRegistry from './exports'
 import type { setupTypebox as setupTypeboxFn } from './compat'
-import type {
-	FileTypeDetector,
-	fileType as fileTypeFn,
-	setFileTypeDetector as setFileTypeDetectorFn
-} from './elysia/file-type'
 import type { TypeBoxValidator as TypeBoxValidatorClass } from './validator'
 
 import { isBridgeLive, registerTypeboxLoader } from './bridge'
@@ -16,7 +11,6 @@ import {
 	isValidatorLoaded,
 	loadCompat,
 	loadExtended,
-	loadFileType,
 	loadPrimitives,
 	loadSchemaSnapshot,
 	loadTypeboxSystemRequire,
@@ -201,13 +195,12 @@ export const TypeSystem: typeof TypeBoxSystem = /*#__PURE__*/ new Proxy(
 	}
 ) as unknown as typeof TypeBoxSystem
 
-export const fileType: typeof fileTypeFn = (...args) =>
-	loadFileType().fileType(...args)
-
-export const setFileTypeDetector: typeof setFileTypeDetectorFn = (...args) =>
-	loadFileType().setFileTypeDetector(...args)
-
-export type { FileTypeDetector }
+// direct, not through `lazy-require`: that would bring TypeBox along
+export {
+	fileType,
+	setFileTypeDetector,
+	type FileTypeDetector
+} from './elysia/file-type'
 
 export type TypeBoxValidator<T extends TSchema = TAny> =
 	TypeBoxValidatorClass<T>

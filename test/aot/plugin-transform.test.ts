@@ -31,18 +31,30 @@ describe('AOT plugin source transforms', () => {
 			)
 	})
 
-	it('always re-routes typebox-system-lite to the full system', () => {
+	// The Locale tables hang off `TypeSystem` alone, so an ESM bundle that never
+	// imports `TypeSystem` tree-shakes them; the lite namespace the rest of
+	// Elysia reads stays as is
+	it('wires the full system through typebox-system-require only', () => {
 		const packageRoot = resolve(import.meta.dir, '../..')
 		const hooks = createAotPluginHooks(resolve(packageRoot, 'src/index.ts'))
+
+		for (const file of [
+			'src/type/typebox-system-require.ts',
+			'dist/type/typebox-system-require.mjs',
+			'dist/type/typebox-system-require.js'
+		])
+			expect(hooks.transform('', resolve(packageRoot, file))).toBe(
+				`import { Locale } from 'typebox/system'\nexport const typeSystem = (system) => system.System ?? { Arguments: system.Arguments, Environment: system.Environment, Hashing: system.Hashing, Locale, Memory: system.Memory, Settings: system.Settings }\n`
+			)
 
 		for (const file of [
 			'src/type/typebox-system-lite.ts',
 			'dist/type/typebox-system-lite.mjs',
 			'dist/type/typebox-system-lite.js'
 		])
-			expect(hooks.transform('', resolve(packageRoot, file))).toBe(
-				`export * from 'typebox/system'\n`
-			)
+			expect(
+				hooks.transform('', resolve(packageRoot, file))
+			).toBeUndefined()
 	})
 
 	// Their literal `require` would drag TypeBox / exact-mirror into sealed

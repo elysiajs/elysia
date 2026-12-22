@@ -199,6 +199,17 @@ function createEntryEncoder() {
 	// Codec branch-checks (`u`) are universal boilerplate, hoist to shared `_b`
 	const branchRef = new Map<string, string>()
 
+	const checkRef = (src: string) => {
+		let ref = branchRef.get(src)
+		if (ref === undefined) {
+			ref = `_b${branchRef.size}`
+			branchRef.set(src, ref)
+			enc.branchDecls += `const ${ref} = ${src}\n`
+		}
+
+		return ref
+	}
+
 	const branchTable = (u: { identifier: string; code: string }[][]) =>
 		'[' +
 		u
@@ -206,18 +217,9 @@ function createEntryEncoder() {
 				(branch) =>
 					'[' +
 					branch
-						.map((b) => {
-							const src = Source.checkFactory(b.identifier, b.code)
-
-							let ref = branchRef.get(src)
-							if (ref === undefined) {
-								ref = `_b${branchRef.size}`
-								branchRef.set(src, ref)
-								enc.branchDecls += `const ${ref} = ${src}\n`
-							}
-
-							return ref
-						})
+						.map((b) =>
+							checkRef(Source.checkFactory(b.identifier, b.code))
+						)
 						.join(', ') +
 					']'
 			)
@@ -232,6 +234,7 @@ function createEntryEncoder() {
 		unionDecls: '',
 		// any emitted `cp:` needs the coerce-plan rebuilder registered at runtime
 		hasCoercePlan: false,
+		checkRef,
 		unionTable(u: { identifier: string; code: string }[][]) {
 			const str = branchTable(u)
 			let ref = unionRef.get(str)
@@ -305,12 +308,15 @@ function entryParts(c: CapturedValidator, enc: EntryEncoder) {
 
 	if (c.customErrors?.length) {
 		const ce = c.customErrors
-			.map(
-				(e) =>
-					`{ p: ${JSON.stringify(e.path)}, c: ${Source.checkFactory(
-						e.identifier,
-						Source.checkCode(e.checkDefs, e.checkValue)
-					)}${e.external ? ', e: 1' : ''} }`
+			.map((e) =>
+				e
+					? `{ c: ${enc.checkRef(
+							Source.checkFactory(
+								e.identifier,
+								Source.checkCode(e.checkDefs, e.checkValue)
+							)
+						)}${e.external ? ', e: 1' : ''} }`
+					: '0'
 			)
 			.join(', ')
 
@@ -712,9 +718,14 @@ export function emitModule(
 
 	// a route compiled live on a cold bridge still reads its frozen validator,
 	// so the builder follows the captured validators, not the handlers
+	const sealed = apps.flatMap((app) =>
+		app.validators.filter((c) => c.bridgeFree)
+	)
 	const replayMembers = [
 		hasHandlers && 'resolveHandlerParams',
-		hasCaptured && 'buildFrozenRouteValidator'
+		hasCaptured && 'buildFrozenRouteValidator',
+		sealed.some((c) => c.customErrors?.length) && 'buildFindCustomError',
+		sealed.some((c) => c.async) && 'checkFileTypes'
 	].filter(Boolean) as string[]
 
 	for (const name of [
@@ -736,7 +747,17 @@ export function emitModule(
 	if (needs('CheckContext'))
 		body += importNamed('CheckContext', 'typebox/schema')
 	if (needs('Guard')) body += importNamed('Guard', 'typebox/guard')
-	if (needs('Format')) body += importNamed('Format', 'typebox/format')
+	// runs when a validator is built, after the app registered its formats:
+	// `Format.Test` would accept everything for a missing one
+	if (needs('requireFormat'))
+		body +=
+			importNamed('Format', 'typebox/format') +
+			'const requireFormat = (name) => {\n' +
+			'\tconst check = Format.Get(name)\n' +
+			'\tif (!check) throw new Error(`[elysia-aot] format "${name}" is not registered. Register it before the first request, and check that only one copy of typebox is installed.`)\n' +
+			'\treturn check\n' +
+			'}\n' +
+			'Compiled.format = Format.Test\n'
 	if (needs('Hashing')) body += importNamed('Hashing', 'typebox/system')
 
 	body += '\n'
