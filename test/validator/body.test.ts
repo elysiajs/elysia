@@ -1703,4 +1703,81 @@ describe('Body Validator', () => {
 		const testObj = {}
 		expect('isAdmin' in testObj).toBe(false)
 	})
+
+	it('returns 422 instead of 500 when object schema with t.Date() receives non-object body', async () => {
+		for (const normalize of [true, 'typebox', false] as const) {
+			const errorCodes: string[] = []
+			const app = new Elysia({ normalize })
+				.onError(({ code }) => {
+					errorCodes.push(String(code))
+				})
+				.post('/with-date', ({ body }) => body, {
+					body: t.Object({
+						name: t.String(),
+						at: t.Optional(t.Date())
+					})
+				})
+				.post('/nested', ({ body }) => body, {
+					body: t.Object({
+						inner: t.Object({
+							name: t.String(),
+							at: t.Optional(t.Date())
+						})
+					})
+				})
+				.post('/optional-only', ({ body }) => body, {
+					body: t.Object({
+						note: t.Optional(t.String())
+					})
+				})
+
+			const cases: [string, string, string][] = [
+				['/with-date', 'text/plain', '{"name":"x"}'],
+				['/with-date', 'application/json', '"hello"'],
+				['/with-date', 'application/json', '[]'],
+				['/with-date', 'application/json', '42'],
+				['/with-date', 'application/json', 'null'],
+				['/nested', 'application/json', '{"inner":"hello"}'],
+				['/nested', 'application/json', '{"inner":[]}'],
+				['/optional-only', 'text/plain', 'hello'],
+				['/optional-only', 'application/json', '"hello"'],
+				['/optional-only', 'application/json', '[]'],
+				['/optional-only', 'application/json', '42']
+			]
+
+			for (const [path, contentType, body] of cases) {
+				const res = await app.handle(
+					new Request(`http://localhost${path}`, {
+						method: 'POST',
+						headers: { 'content-type': contentType },
+						body
+					})
+				)
+
+				expect(res.status).toBe(422)
+			}
+
+			expect(errorCodes).toEqual(Array(cases.length).fill('VALIDATION'))
+
+			const valid = await app.handle(
+				new Request('http://localhost/with-date', {
+					method: 'POST',
+					headers: { 'content-type': 'application/json' },
+					body: JSON.stringify({
+						name: 'x',
+						at: '2026-01-01T00:00:00.000Z',
+						extra: true
+					})
+				})
+			)
+
+			expect(valid.status).toBe(normalize === false ? 422 : 200)
+			if (normalize !== false) {
+				expect(await valid.json()).toEqual({
+					name: 'x',
+					at: '2026-01-01T00:00:00.000Z'
+				})
+			}
+		}
+	})
 })
