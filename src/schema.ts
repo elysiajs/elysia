@@ -399,6 +399,144 @@ export const hasTransform = (schema: TAnySchema): boolean => {
 	return TransformKind in schema
 }
 
+const isObjectCandidate = (
+	value: unknown
+): value is Record<string, unknown> =>
+	value !== null &&
+	typeof value === 'object' &&
+	!Array.isArray(value) &&
+	!(value instanceof Date) &&
+	!(value instanceof RegExp) &&
+	!(value instanceof Map) &&
+	!(value instanceof Set) &&
+	!(value instanceof ArrayBuffer) &&
+	!ArrayBuffer.isView(value)
+
+const isObjectSchema = (schema: TAnySchema) =>
+	schema[Kind] === 'Object' || schema.type === 'object'
+
+const hasNestedObjectSchema = (
+	inputSchema: TAnySchema,
+	references: TAnySchema[],
+	isRoot = true,
+	seen = new Set<TAnySchema>()
+): boolean => {
+	const schema = resolveDefaultSchema(inputSchema, references)
+	if (seen.has(schema)) return false
+	seen.add(schema)
+
+	if (!isRoot && isObjectSchema(schema)) return true
+
+	const properties = getSchemaProperties(schema)
+	if (properties)
+		for (const propertySchema of Object.values(properties))
+			if (hasNestedObjectSchema(propertySchema, references, false, seen))
+				return true
+
+	if (schema.items) {
+		const items = Array.isArray(schema.items)
+			? schema.items
+			: [schema.items]
+		for (const item of items)
+			if (hasNestedObjectSchema(item, references, false, seen))
+				return true
+	}
+
+	if (schema.allOf)
+		for (const member of schema.allOf)
+			if (hasNestedObjectSchema(member, references, isRoot, seen))
+				return true
+
+	return false
+}
+
+const restoreMismatchedObjects = (
+	inputSchema: TAnySchema,
+	original: any,
+	cleaned: any,
+	references: TAnySchema[]
+): any => {
+	const schema = resolveDefaultSchema(inputSchema, references)
+
+	if (isObjectSchema(schema)) {
+		if (!isObjectCandidate(original)) return original
+
+		const properties = getSchemaProperties(schema)
+		if (properties && isObjectCandidate(cleaned))
+			for (const [key, propertySchema] of Object.entries(properties)) {
+				if (!hasOwn(original, key)) continue
+
+				const restored = restoreMismatchedObjects(
+					propertySchema,
+					original[key],
+					cleaned[key],
+					references
+				)
+				if (restored !== cleaned[key])
+					Object.defineProperty(cleaned, key, {
+						value: restored,
+						enumerable: true,
+						configurable: true,
+						writable: true
+					})
+			}
+
+		return cleaned
+	}
+
+	if (Array.isArray(original) && Array.isArray(cleaned) && schema.items) {
+		if (Array.isArray(schema.items))
+			for (let i = 0; i < schema.items.length; i++)
+				cleaned[i] = restoreMismatchedObjects(
+					schema.items[i],
+					original[i],
+					cleaned[i],
+					references
+				)
+		else
+			for (let i = 0; i < original.length; i++)
+				cleaned[i] = restoreMismatchedObjects(
+					schema.items,
+					original[i],
+					cleaned[i],
+					references
+				)
+	}
+
+	if (schema.allOf)
+		for (const member of schema.allOf)
+			cleaned = restoreMismatchedObjects(
+				member,
+				original,
+				cleaned,
+				references
+			)
+
+	return cleaned
+}
+
+const createSafeMirror = (
+	schema: TAnySchema,
+	options: Parameters<typeof createMirror>[1],
+	references: TAnySchema[]
+) => {
+	const mirror = createMirror(schema, options)
+	if (schema.noValidate === true) return mirror
+
+	const rootSchema = resolveDefaultSchema(schema, references)
+	const rootIsObject = isObjectSchema(rootSchema)
+	const hasNestedObject = hasNestedObjectSchema(rootSchema, references)
+
+	return (value: unknown) => {
+		if (rootIsObject && !isObjectCandidate(value)) return value
+
+		const cleaned = mirror(value)
+		return hasNestedObject
+			? restoreMismatchedObjects(rootSchema, value, cleaned, references)
+			: cleaned
+	}
+}
+
 const createCleaner = (schema: TAnySchema) => (value: unknown) => {
 	if (typeof value === 'object')
 		try {
@@ -865,11 +1003,17 @@ export const getSchemaValidator = <T extends AnySchema | string | undefined>(
 			if (normalize && schema.additionalProperties === false) {
 				if (normalize === true || normalize === 'exactMirror') {
 					try {
-						validator.Clean = createMirror(schema, {
-							TypeCompiler,
-							sanitize: sanitize?.(),
-							modules
-						})
+						validator.Clean = createSafeMirror(
+							schema,
+							{
+								TypeCompiler,
+								sanitize: sanitize?.(),
+								modules
+							},
+							Object.values(models).filter(
+								(x) => Kind in x
+							) as TAnySchema[]
+						)
 					} catch {
 						console.warn(
 							'Failed to create exactMirror. Please report the following code to https://github.com/elysiajs/elysia/issues'
@@ -1003,11 +1147,17 @@ export const getSchemaValidator = <T extends AnySchema | string | undefined>(
 
 		if (normalize === true || normalize === 'exactMirror') {
 			try {
-				compiled.Clean = createMirror(schema, {
-					TypeCompiler,
-					sanitize: sanitize?.(),
-					modules
-				})
+				compiled.Clean = createSafeMirror(
+					schema,
+					{
+						TypeCompiler,
+						sanitize: sanitize?.(),
+						modules
+					},
+					Object.values(models).filter(
+						(x) => Kind in x
+					) as TAnySchema[]
+				)
 			} catch (error) {
 				console.warn(
 					'Failed to create exactMirror. Please report the following code to https://github.com/elysiajs/elysia/issues'
@@ -1354,8 +1504,7 @@ const prepareDefaultInput = (
 	if (
 		schema[Kind] === 'Object' &&
 		properties &&
-		value !== null &&
-		typeof value === 'object'
+		isObjectCandidate(value)
 	)
 		for (const [key, propertySchema] of Object.entries(properties)) {
 			const ownsProperty = hasOwn(value, key)
@@ -1443,8 +1592,7 @@ const prepareDefaultInput = (
 
 	if (
 		schema.patternProperties &&
-		value !== null &&
-		typeof value === 'object'
+		isObjectCandidate(value)
 	)
 		for (const [pattern, propertySchema] of Object.entries(
 			schema.patternProperties
@@ -1491,12 +1639,73 @@ const withResolvedFunctionDefaults = <T>(
 	}
 }
 
+const MISMATCHED_OBJECT_SENTINEL = Symbol('elysia.mismatchedObject')
+
+const maskMismatchedObjects = (
+	inputSchema: TAnySchema,
+	value: any,
+	references: TAnySchema[]
+): any => {
+	const schema = resolveDefaultSchema(inputSchema, references)
+
+	if (isObjectSchema(schema)) {
+		if (value !== undefined && !isObjectCandidate(value))
+			return MISMATCHED_OBJECT_SENTINEL
+
+		const properties = getSchemaProperties(schema)
+		if (properties && isObjectCandidate(value))
+			for (const [key, propertySchema] of Object.entries(properties)) {
+				if (!hasOwn(value, key)) continue
+
+				const masked = maskMismatchedObjects(
+					propertySchema,
+					value[key],
+					references
+				)
+				if (masked !== value[key])
+					Object.defineProperty(value, key, {
+						value: masked,
+						enumerable: true,
+						configurable: true,
+						writable: true
+					})
+			}
+
+		return value
+	}
+
+	if (Array.isArray(value) && schema.items) {
+		if (Array.isArray(schema.items))
+			for (let i = 0; i < schema.items.length; i++)
+				value[i] = maskMismatchedObjects(
+					schema.items[i],
+					value[i],
+					references
+				)
+		else
+			for (let i = 0; i < value.length; i++)
+				value[i] = maskMismatchedObjects(
+					schema.items,
+					value[i],
+					references
+				)
+	}
+
+	if (schema.allOf)
+		for (const member of schema.allOf)
+			value = maskMismatchedObjects(member, value, references)
+
+	return value
+}
+
 const restoreArrayBuffers = (
 	inputSchema: TAnySchema,
 	input: any,
 	defaulted: any,
 	references: TAnySchema[]
 ): any => {
+	if (defaulted === MISMATCHED_OBJECT_SENTINEL) return input
+
 	const schema = resolveDefaultSchema(inputSchema, references)
 	if (schema[Kind] === 'ArrayBuffer' && input instanceof ArrayBuffer)
 		return input
@@ -1504,10 +1713,8 @@ const restoreArrayBuffers = (
 	const properties = getSchemaProperties(schema)
 	if (
 		properties &&
-		input !== null &&
-		typeof input === 'object' &&
-		defaulted !== null &&
-		typeof defaulted === 'object'
+		isObjectCandidate(input) &&
+		isObjectCandidate(defaulted)
 	)
 		for (const [key, propertySchema] of Object.entries(properties)) {
 			if (!hasOwn(input, key) || !hasOwn(defaulted, key)) continue
@@ -1581,7 +1788,7 @@ const repairPrototypeDefaults = (
 	}
 
 	const properties = getSchemaProperties(schema)
-	if (properties && input !== null && typeof input === 'object')
+	if (properties && isObjectCandidate(input))
 		for (const [key, propertySchema] of Object.entries(properties)) {
 			const ownsProperty = hasOwn(input, key)
 			const needsDefault =
@@ -1632,7 +1839,7 @@ const removeFileDefaults = (
 	const schema = resolveDefaultSchema(inputSchema, references)
 	const properties = getSchemaProperties(schema)
 
-	if (properties && value !== null && typeof value === 'object')
+	if (properties && isObjectCandidate(value))
 		for (const [key, propertySchema] of Object.entries(properties)) {
 			if (!hasOwn(value, key)) continue
 
@@ -1729,17 +1936,20 @@ export const applySchemaDefaults = (
 		true,
 		functionDefaults
 	)
+	const masked = maskMismatchedObjects(
+		schema,
+		cloneForDefaults(prepared),
+		references
+	)
+	if (masked === MISMATCHED_OBJECT_SENTINEL) return value
+
 	return withResolvedFunctionDefaults(functionDefaults, () => {
 		const defaulted = repairPrototypeDefaults(
 			schema,
 			restoreArrayBuffers(
 				schema,
 				prepared,
-				Value.Default(
-					schema,
-					references,
-					cloneForDefaults(prepared)
-				),
+				Value.Default(schema, references, masked),
 				references
 			),
 			references,
