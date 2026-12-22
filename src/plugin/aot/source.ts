@@ -614,9 +614,10 @@ function emitRegistration(
 		// without a shape the route never replays
 		const k = h.k === undefined ? '' : `k: ${JSON.stringify(h.k)}`
 
-		// a WS route records only its shape
+		// a WS route has no code to replay
 		if (!h.code) {
-			;(handlerTree[h.method] ??= {})[h.path] = `{ ${k} }`
+			;(handlerTree[h.method] ??= {})[h.path] =
+				`{ ${[k, h.readsCookie && 'c: true'].filter(Boolean).join(', ')} }`
 			continue
 		}
 

@@ -315,21 +315,6 @@ const drifted: Row[] = [
 		requests: [['/s']]
 	},
 	{
-		why: 'a Promise-returning transform cannot hide behind ~original',
-		build: () => new Elysia().get('/s', { transform: [noop] }, secret),
-		runtime: () => {
-			const transform = () => Promise.reject(status(401, 'DENIED'))
-			Object.defineProperty(transform, '~original', { value: noop })
-
-			return new Elysia().get(
-				'/s',
-				{ transform: [transform] },
-				secret
-			)
-		},
-		requests: [['/s']]
-	},
-	{
 		why: 'a beforeHandle that became async still lets the handler run',
 		build: () => new Elysia().get('/s', { beforeHandle: [noop] }, secret),
 		runtime: () =>
@@ -798,6 +783,22 @@ const unprovable: Row[] = [
 
 // replay reads these at runtime, so the build's route is kept
 const benign: Row[] = [
+	// frozen code awaits every transform, so the rejection still denies
+	{
+		why: 'a transform returns a rejecting Promise behind ~original',
+		build: () => new Elysia().get('/s', { transform: [noop] }, secret),
+		runtime: () => {
+			const transform = () => Promise.reject(status(401, 'DENIED'))
+			Object.defineProperty(transform, '~original', { value: noop })
+
+			return new Elysia().get(
+				'/s',
+				{ transform: [transform] },
+				secret
+			)
+		},
+		requests: [['/s']]
+	},
 	{
 		// instance `detail` / `tags` is a hook chain node with no runtime hook
 		why: 'a plugin documents its routes with instance detail',

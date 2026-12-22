@@ -23,7 +23,7 @@ import type { buildFindCustomError } from '../type/validator/custom-error'
 import type { checkFileTypes } from '../type/elysia/file-type'
 import type { ValidatorOptions } from '../validator'
 
-export const AOT_MANIFEST_FORMAT = 13
+export const AOT_MANIFEST_FORMAT = 14
 
 export interface AotFingerprint {
 	abi: string
@@ -192,8 +192,11 @@ export interface FrozenHandler {
 	a?: string[]
 	// Handler factory: `(h, ...params) => composedHandler`
 	f?: (...deps: unknown[]) => unknown
-	// `routeShape` at capture: replay only on match (WS records hold only this)
+	// `routeShape` at capture: replay only on match
 	k?: number
+	// WS only: a hook reads `cookie`. Never re-inferred on replay, a build
+	// without function source would infer that every hook reads everything
+	c?: boolean
 }
 
 export interface HandlerManifest {
@@ -761,6 +764,8 @@ export interface CapturedHandler {
 	k: number | undefined
 	// WS only: the route built a cookie config, see `planFromReport`
 	cookie?: boolean
+	// WS only: a hook reads `cookie`, see `FrozenHandler.c`
+	readsCookie?: boolean
 	// HTTP only: a handler or hook can write `set.cookie`, see `StubPlan.cookieJar`
 	setCookie?: boolean
 }

@@ -333,6 +333,9 @@ export function describeRoute(input: DescribeRouteInput): RouteCompileState {
 		!!hook &&
 		((!!beforeHandlePrefix &&
 			compactPrefixForcesAsync(beforeHandlePrefix)) ||
+			// frozen code awaits any transform: whether the one it runs with
+			// returns a promise cannot be checked without its source
+			(!!hook.transform?.length && inAotBuild()) ||
 			pipelineHooks.some((k) => lifecycleMayReturnPromise(hook[k])))
 
 	const isAsync =

@@ -827,18 +827,19 @@ describe('wired Bun output', () => {
 
 describe('AOT Vite hook contract', () => {
 	const COMPAT = resolve(import.meta.dir, '../../src/type/compat.ts')
+	const EXPORTS = resolve(import.meta.dir, '../../src/type/exports.ts')
 	const BRIDGE = resolve(import.meta.dir, '../../src/type/bridge.ts')
 
-	it('sealed builds serve virtual types without rerouting the bridge', async () => {
+	it('sealed builds replace the type exports without rerouting the bridge', async () => {
 		const { aot } = await import('../../src/plugin/aot/vite')
 		const plugin = aot(
 			resolve(import.meta.dir, 'fixtures/sealed-vite-app.ts')
 		)
 		await plugin.buildStart()
 
-		const vid = plugin.resolveId('elysia/type')
-		expect(vid).toBe('\0elysia/type')
-		const vt = plugin.load(vid!)!
+		// the bundler resolves it, so `t.*` comes from the copy it picked
+		expect(plugin.resolveId('elysia/type')).toBeUndefined()
+		const vt = plugin.transform('x', EXPORTS)!
 		expect(/setupTypebox/.test(vt)).toBe(false)
 		expect(
 			vt.split('\n').filter((l) => l.startsWith('export')).length
@@ -850,14 +851,16 @@ describe('AOT Vite hook contract', () => {
 		expect(plugin.transform('x', BRIDGE)).toBeUndefined()
 	})
 
-	it('wired builds serve virtual types and reroute the bridge', async () => {
+	it('wired builds replace the type exports and reroute the bridge', async () => {
 		const { aot } = await import('../../src/plugin/aot/vite')
 		const plugin = aot(
 			resolve(import.meta.dir, 'fixtures/wired-vite-app.ts')
 		)
 		await plugin.buildStart()
 
-		expect(plugin.resolveId('elysia/type')).toBe('\0elysia/type')
+		expect(plugin.transform('x', EXPORTS)).toContain(
+			"export { Numeric } from './elysia/numeric'"
+		)
 
 		expect(plugin.transform('x', COMPAT)).toBe(
 			'export function setupTypebox(){}\n'

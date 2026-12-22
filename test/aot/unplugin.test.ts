@@ -9,6 +9,7 @@ const single = <T>(plugin: T | T[]): T =>
 const SEALED_VITE_APP = resolve(import.meta.dir, 'fixtures/sealed-vite-app.ts')
 const WIRED_VITE_APP = resolve(import.meta.dir, 'fixtures/wired-vite-app.ts')
 const COMPAT = resolve(import.meta.dir, '../../src/type/compat.ts')
+const EXPORTS = resolve(import.meta.dir, '../../src/type/exports.ts')
 const BRIDGE = resolve(import.meta.dir, '../../src/type/bridge.ts')
 
 describe('AOT unplugin Vite adapter', () => {
@@ -52,14 +53,12 @@ describe('AOT unplugin Vite adapter', () => {
 		)!
 		expect(manifest).toBe(nativeManifest)
 
-		const vid = (plugin.resolveId as any).call(ctx, 'elysia/type') as string
-		expect(vid).toBeDefined()
-		const vt = (plugin.load as any).call(ctx, vid) as string
+		const vt = (plugin.transform as any).call(ctx, 'x', EXPORTS) as string
 		expect(/setupTypebox/.test(vt)).toBe(false)
 		expect(
 			vt.split('\n').filter((l) => l.startsWith('export')).length
 		).toBe(38)
-		expect(vt).toBe(native.load(native.resolveId('elysia/type')!)!)
+		expect(vt).toBe(native.transform('x', EXPORTS)!)
 
 		expect((plugin.transform as any).call(ctx, 'x', COMPAT)).toBe(
 			'export function setupTypebox(){}\n'

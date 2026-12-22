@@ -11,6 +11,7 @@ import {
 	ADAPTER_CONSTANTS_FILTER,
 	ADAPTER_BUN_FILTER,
 	IS_PRODUCTION_FILTER,
+	TYPE_EXPORTS_FILTER,
 	TYPEBOX_TYPE_FILTER,
 	TYPEBOX_SYSTEM_REQUIRE_FILTER,
 	TYPEBOX_REQUIRE_FILTER,
@@ -37,7 +38,6 @@ import { rewriteTypeImport } from './treeshake'
 const toPosix = (path: string): string => path.replace(/\\/g, '/')
 
 const VIRTUAL = '\0elysia/compiled'
-const VIRTUAL_TYPE = '\0elysia/type'
 const VIRTUAL_ROUTER = '\0elysia/router'
 const VIRTUAL_DEURI = '\0elysia/deuri'
 
@@ -91,7 +91,7 @@ export const createAotPluginHooks = (
 
 	const treeShake = options?.treeShake ?? true
 	let source = ''
-	let virtualType: string | undefined
+	let typeExports: string | undefined
 	let stub: StubPlan = { ...NO_STUB }
 	const isElysiaModule = makeIsElysiaModule(resolveElysiaRoot(entryPath))
 
@@ -105,7 +105,7 @@ export const createAotPluginHooks = (
 
 			source = generated.source
 			stub = generated.stub
-			virtualType = generated.virtualType
+			typeExports = generated.typeExports
 		},
 		buildEnd() {
 			if (!entryMatched)
@@ -129,13 +129,9 @@ export const createAotPluginHooks = (
 				if (id === 'deuri' && DEURI_IMPORTER_FILTER.test(from))
 					return VIRTUAL_DEURI
 			}
-
-			if (id === 'elysia/type' && virtualType !== undefined)
-				return VIRTUAL_TYPE
 		},
 		load(id) {
 			if (id === VIRTUAL) return source
-			if (id === VIRTUAL_TYPE) return virtualType
 			if (id === VIRTUAL_ROUTER) return routerStubSource
 			if (id === VIRTUAL_DEURI) return deuriStubSource
 		},
@@ -158,6 +154,13 @@ export const createAotPluginHooks = (
 					if (filter.test(cleanId))
 						return stubFor(cleanId, asTypeScript, stubSource, typed)
 			}
+
+			if (
+				elysia &&
+				typeExports !== undefined &&
+				TYPE_EXPORTS_FILTER.test(cleanId)
+			)
+				return stubFor(cleanId, asTypeScript, typeExports)
 
 			if (elysia && stub.params && PARAM_TABLE_FILTER.test(cleanId))
 				return stubFor(
@@ -339,17 +342,6 @@ export async function setupAotOnLoad(
 	build.onLoad(
 		{ filter: /.*/, namespace: 'elysia-aot' },
 		virtualLoad(VIRTUAL)
-	)
-
-	build.onResolve({ filter: /^elysia\/type$/ }, () =>
-		hooks.resolveId('elysia/type') !== undefined
-			? { path: 'elysia-type', namespace: 'elysia-aot-type' }
-			: undefined
-	)
-
-	build.onLoad(
-		{ filter: /.*/, namespace: 'elysia-aot-type' },
-		virtualLoad(VIRTUAL_TYPE)
 	)
 
 	build.onResolve(

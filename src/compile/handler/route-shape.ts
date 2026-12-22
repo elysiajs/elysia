@@ -17,7 +17,6 @@ import {
 	frozenRootOf,
 	isAsyncFunction,
 	isNotEmpty,
-	mayReturnPromise,
 	nullObject,
 	refTargets
 } from '../../utils'
@@ -380,11 +379,7 @@ export function routeShape(
 
 		const fns = (hook as any)?.[event]
 		if (fns)
-			for (const fn of Array.isArray(fns) ? fns : [fns]) {
-				if (event === 'transform')
-					feed(mayReturnPromise(fn) ? 'p' : 's')
-				shape(fn)
-			}
+			for (const fn of Array.isArray(fns) ? fns : [fns]) shape(fn)
 	}
 
 	// fetch-level, not in the route hook, see `compileHandler`

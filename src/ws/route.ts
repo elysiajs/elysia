@@ -570,7 +570,9 @@ export function buildWSRoute(
 		afterResponse: afterResponses as any
 	})
 
-	const needsCookie = !!(validators.cookie || inference.cookie)
+	const readsCookie =
+		captured && !live ? !!captured.c : inference.cookie
+	const needsCookie = !!(validators.cookie || readsCookie)
 	// a hook can write `set.cookie` without reading `cookie`: a signing config
 	// still signs it, as on an HTTP route, the upgrade just gets no jar
 	const cookieConfig =
@@ -584,7 +586,10 @@ export function buildWSRoute(
 			: undefined
 
 	// strip mode stubs the cookie modules only when no WS route built a config
-	if (entry) entry.cookie = !!cookieConfig
+	if (entry) {
+		entry.cookie = !!cookieConfig
+		entry.readsCookie = readsCookie
+	}
 
 	// sign like an HTTP route when a hook or error answers with HTTP
 	const signCookies = cookieConfig?.hasSign
