@@ -126,25 +126,6 @@ const subtreeHasDefault = (node: any) => someCond(node, (n) => 'default' in n)
 const hasDefaultBelow = (node: any) =>
 	someCond(node, (n) => n !== node && 'default' in n)
 
-// TypeBox's Default() treats inherited Object.prototype members as present
-// values while our merger only reads own keys, so the build-time probe can't
-// compare them
-const hasPrototypeShadowedDefault = (node: any) =>
-	someCond(node, (n) => {
-		const properties = n.properties
-		if (!properties) return false
-
-		for (const key in properties)
-			if (
-				Object.hasOwn(properties, key) &&
-				Object.hasOwn(Object.prototype, key) &&
-				subtreeHasDefault(properties[key])
-			)
-				return true
-
-		return false
-	})
-
 const hasUnemittableDefaultValue = (node: any) =>
 	someCond(node, (n) => 'default' in n && !isEmittable(n.default, undefined, true))
 
@@ -517,6 +498,7 @@ function emitMerger(
 
 		if (!acc.handled.length) {
 			helpers.pop()
+			memo.set(node, '')
 			return ''
 		}
 
@@ -534,6 +516,7 @@ function emitMerger(
 
 	if (expr.absent === undefined && present === 'e') {
 		helpers.pop()
+		memo.set(node, '')
 		return ''
 	}
 
@@ -595,7 +578,6 @@ export function stableStringify(v: unknown): string {
 // ? build-time, check if a default is preallocatable (emittable, JSON-serializable)
 export function verifyPreallocatableDefault(schema: TSchema, validate = true) {
 	if (hasUnemittableDefaultValue(schema)) return
-	const ownDefaultSemantics = hasPrototypeShadowedDefault(schema)
 
 	// preallocated default
 	let pd: unknown
@@ -605,17 +587,6 @@ export function verifyPreallocatableDefault(schema: TSchema, validate = true) {
 	try {
 		pd = Default(schema, undefined)
 		podRaw = Default(schema, nullObject())
-
-		if (ownDefaultSemantics) {
-			const rootDefault = (schema as any).default
-			const source =
-				Object.hasOwn(schema, 'default') && isRecord(rootDefault)
-					? rootDefault
-					: pd
-
-			if (isRecord(source) && isRecord(podRaw))
-				pd = structuredClone(applyPrecomputed(podRaw, source))
-		}
 	} catch {
 		return
 	}
@@ -648,13 +619,7 @@ export function verifyPreallocatableDefault(schema: TSchema, validate = true) {
 		if (root) ms = wrapHelpers(helpers, root)
 	}
 
-	if (
-		ms !== undefined &&
-		validate &&
-		!(ownDefaultSemantics
-			? createMergerFromSource(ms)
-			: probe().validateMergeSource(schema, ms))
-	)
+	if (ms !== undefined && validate && !probe().validateMergeSource(schema, ms))
 		ms = undefined
 
 	if (!nullDefault && ms === undefined) {
@@ -663,7 +628,6 @@ export function verifyPreallocatableDefault(schema: TSchema, validate = true) {
 
 		if (
 			validate &&
-			!ownDefaultSemantics &&
 			pod !== undefined &&
 			!probe().validateObjectDefault(schema, pod)
 		)

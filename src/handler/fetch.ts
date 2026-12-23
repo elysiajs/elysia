@@ -44,7 +44,11 @@ import type {
 	LightRoute,
 	MaybePromise
 } from '../types'
-import type { WSMatcher } from '../ws/types'
+import type {
+	WSAfterResponse,
+	WSMatcher,
+	WSUpgradeHandler
+} from '../ws/types'
 import type { Server } from '../universal/server'
 
 // Default 404 that still emits `Elysia.headers` defaults / hook-set headers + cookies.
@@ -185,7 +189,7 @@ function createWSMatcher(
 	router: AnyElysia['~router'],
 	hasDynamicWS: boolean,
 	handleError: ErrorHandler,
-	afterResponse: (context: Context, status?: number) => void
+	afterResponse: WSAfterResponse
 ): WSMatcher {
 	return (context, request, path, method) => {
 		if (method !== 'GET') return
@@ -206,7 +210,7 @@ function createWSMatcher(
 
 		if (handler)
 			return dispatchResult(
-				(handler as CompiledHandler)(context),
+				(handler as WSUpgradeHandler)(context, afterResponse),
 				context,
 				handleError,
 				afterResponse
@@ -218,7 +222,7 @@ function createWSMatcher(
 				: decodeParams(found!.params)
 
 		return dispatchResult(
-			(found!.store as CompiledHandler)(context),
+			(found!.store as WSUpgradeHandler)(context, afterResponse),
 			context,
 			handleError,
 			afterResponse
@@ -712,8 +716,11 @@ function createFullFetchHandler(
 		sign: ((set: Context['set']) => unknown) | undefined = rootSign
 	) => finalizeError(context, handleError, afterResponse, error, sign)
 
-	const routeAfterResponse = (context: Context, status?: number) =>
-		afterResponse(context, status, null)
+	const routeAfterResponse: WSAfterResponse = (
+		context,
+		status,
+		afterResponses = null
+	) => afterResponse(context, status, afterResponses)
 
 	const matchWS = app['~hasWS']
 		? createWSMatcher(

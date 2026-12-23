@@ -109,6 +109,117 @@ describe('WebSocket generator handlers', () => {
 		app.stop()
 	})
 
+	// `open` holds messages until its setup is done. A feed never is: the client
+	// got no answer, then a 1013 once 256 of its messages were waiting
+	it('open: a feed answers messages from its first yield, not before', async () => {
+		const order: string[] = []
+		const app = new Elysia()
+			.use(websocket())
+			.ws('/ws', {
+				async *open(ws) {
+					await Bun.sleep(20)
+					order.push('setup')
+
+					while (ws.raw.readyState === 1) {
+						yield 'tick'
+						await Bun.sleep(5)
+					}
+				},
+				message() {
+					order.push('message')
+					return 'pong'
+				}
+			})
+			.listen(0)
+
+		const ws = newWebsocket(app.server!)
+		const got: string[] = []
+		const answered = new Promise<void>((resolve) => {
+			ws.onmessage = ({ data }) => {
+				got.push(data)
+				if (data === 'pong') resolve()
+			}
+		})
+		await wsOpen(ws)
+		ws.send('ping')
+		await answered
+
+		expect(order).toEqual(['setup', 'message'])
+		expect(got[0]).toBe('tick')
+
+		await wsClosed(ws)
+		await app.stop()
+	})
+
+	// what opens the gate is the stream of the last `open` hook, nothing else
+	it.each([
+		[
+			'a ping generator',
+			(order: string[]) =>
+				new Elysia().use(websocket()).ws('/ws', {
+					async open() {
+						await Bun.sleep(30)
+						order.push('setup')
+					},
+					*ping() {
+						yield 'one'
+						yield 'two'
+					},
+					message() {
+						order.push('message')
+						return 'pong'
+					}
+				})
+		],
+		[
+			"a macro's greeting",
+			(order: string[]) =>
+				new Elysia()
+					.use(websocket())
+					.macro({
+						greet: {
+							*open() {
+								yield 'one'
+								yield 'two'
+							}
+						} as any
+					})
+					.ws('/ws', {
+						greet: true,
+						async open() {
+							await Bun.sleep(30)
+							order.push('setup')
+						},
+						message() {
+							order.push('message')
+							return 'pong'
+						}
+					} as any)
+		]
+	] as [string, (order: string[]) => any][])(
+		'open: %s does not let a message in before the setup is done',
+		async (_, make) => {
+			const order: string[] = []
+			const app = make(order).listen(0)
+
+			const ws = newWebsocket(app.server!) as any
+			const answered = new Promise<void>((resolve) => {
+				ws.onmessage = ({ data }: MessageEvent) => {
+					if (data === 'pong') resolve()
+				}
+			})
+			await wsOpen(ws)
+			ws.ping()
+			ws.send('hi')
+			await answered
+
+			expect(order).toEqual(['setup', 'message'])
+
+			await wsClosed(ws)
+			await app.stop()
+		}
+	)
+
 	it('close: server-initiated close flushes generator yields before close frame', async () => {
 		const app = new Elysia()
 			.use(websocket())

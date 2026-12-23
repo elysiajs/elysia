@@ -22,7 +22,9 @@ function warnMissingFileTypeDetector() {
 	if (warnedMissingDetector || isProduction()) return
 
 	warnedMissingDetector = true
-	console.warn('[elysia] missing file type detector')
+	console.warn(
+		'[elysia] missing file type detector, call setFileTypeDetector()'
+	)
 }
 
 async function detectFileType(file: File): Promise<string | undefined> {

@@ -21,6 +21,7 @@ import {
 	inAotBuild,
 	isAotBuildEnv,
 	releaseProgram,
+	reportAotFailure,
 	type AotFingerprint,
 	type CompilerSession,
 	type ProgramId
@@ -257,7 +258,7 @@ interface HocIndex {
 }
 
 const addHoc = (m: HocMap, fn: WrapFn<any>, reg: HocOrigin, sync?: boolean) => {
-	if (!m.has(fn)) return m.set(fn, reg), true
+	if (!m.has(fn)) return (m.set(fn, reg), true)
 
 	const origin = hocOriginOf(reg)
 	let cur = m.get(fn)
@@ -371,6 +372,11 @@ const snapshotHook = <T extends Record<string, any> | undefined>(
 }
 
 const toModel = (key: string, value: AnySchema) => {
+	// TypeBox leaves these names out of a module: a route naming one would
+	// validate against `Object.prototype` members, which accept anything
+	if (dangerousKeys.has(key))
+		throw new Error(`[Elysia] "${key}" can't be used as a model name`)
+
 	if ('~standard' in value) return value
 
 	const snap = snapshotSchema ?? getReconstruct()?.snapshotSchema
@@ -517,7 +523,9 @@ export class Elysia<
 	private _error?: { error: unknown }
 
 	private hash?: number
-	private childrenHash?: Map<number, boolean>
+	// named plugins here: `true` when used directly, else the rows
+	// `[from, to, ...]` of the children that brought it
+	private childrenHash?: Map<number, true | number[]>
 
 	private scopeParent?: AnyElysia
 	private pluginMacros?: Map<string, unknown>
@@ -1044,23 +1052,37 @@ export class Elysia<
 
 		switch (typeof value) {
 			case 'object':
-				if (!value) return this
+				if (!value) {
+					// null under a name is a value like any other
+					if (name && (as === 'override' || !(name in target)))
+						target[name] = value
+
+					return this
+				}
 
 				if (name) {
 					const existing = target[name]
 
-					// `mergeDeep` returns the target unchanged when either side
-					// is not a plain object,
-					// When the type isn't match, replace instead of merge.
-					target[name] =
-						isObject(existing) && isObject(value)
-							? mergeDeep(
-									existing as any,
-									value!,
-									undefined,
-									as === 'override'
-								)
-							: value
+					const override = as === 'override'
+
+					// an instance is replaced or kept whole: a plain object may
+					// only add keys to it
+					if (
+						(override ? isPlainObject : isObject)(existing) &&
+						isPlainObject(value)
+					)
+						target[name] = mergeDeep(
+							existing as any,
+							value,
+							undefined,
+							override
+						)
+					else if (
+						override ||
+						!isObject(existing) ||
+						!isObject(value)
+					)
+						target[name] = value
 
 					markSingletons(target[name])
 
@@ -1114,7 +1136,7 @@ export class Elysia<
 	 * ```typescript
 	 * new Elysia()
 	 *     .state('counter', 0)
-	 *     .get('/', ({ store: { counter } }) => ++counter)
+	 *     .get('/', ({ store }) => ++store.counter)
 	 * ```
 	 */
 	state<const Name extends string | number | symbol, Value>(
@@ -5306,8 +5328,12 @@ export class Elysia<
 			}
 		})
 
-		const result = app(this)
-		this.macroBaseline = prevBaseline
+		let result: unknown
+		try {
+			result = app(this)
+		} finally {
+			this.macroBaseline = prevBaseline
+		}
 
 		if (isThenable(result)) {
 			wantSnapshot = true
@@ -5346,9 +5372,10 @@ export class Elysia<
 
 	#use(app: AnyElysia) {
 		let addedByThisCall: Set<number> | undefined
-		let below = false
-		const addHash = (h: number, direct: boolean) => {
-			;(this.childrenHash ??= new Map()).set(h, direct)
+		// seen below: the rows of the children that brought it
+		let below: number[] | undefined
+		const addHash = (h: number, rows: true | number[]) => {
+			;(this.childrenHash ??= new Map()).set(h, rows)
 			;(addedByThisCall ??= new Set()).add(h)
 		}
 
@@ -5356,41 +5383,40 @@ export class Elysia<
 		if (name) {
 			const hash = app.hash!
 			const installed = this.childrenHash?.get(hash)
-			if (installed) return
+			if (installed === true) return
 
-			if (installed === false) below = true
+			if (installed) below = installed
 			// set before `#assertMacroUnique`, which rolls back what it added
 			else addHash(hash, true)
 		}
 
 		if (app.childrenHash && !app['~scopeChild'])
 			for (const h of app.childrenHash.keys())
-				if (!this.childrenHash?.has(h)) addHash(h, false)
+				if (!this.childrenHash?.has(h)) addHash(h, [])
 
 		if (app['~ext']) this.#assertMacroUnique(app, addedByThisCall)
 		if (below) this.childrenHash!.set(app.hash!, true)
 		if (app['~hasTrace']) this['~hasTrace'] = true
 
-		if (!below) {
-			const childRoutes =
-				app.declaredRoutes ??
-				(app['~routeTable']?.length ? app['~routes'] : undefined)
-			if (childRoutes?.length) {
-				if (app['~hasWS']) this['~hasWS'] = true
+		const childRoutes =
+			app.declaredRoutes ??
+			(app['~routeTable']?.length ? app['~routes'] : undefined)
+		if (childRoutes?.length) {
+			if (app['~hasWS']) this['~hasWS'] = true
 
-				this.#emitChildRoutes(
-					app,
-					childRoutes,
-					this['~hookChain'],
-					name
-				)
-			}
-
-			if (app['~scopeChildren']) this['~scopeChildren'] = true
+			this.#emitChildRoutes(
+				app,
+				childRoutes,
+				this['~hookChain'],
+				name,
+				below
+			)
 		}
 
+		if (app['~scopeChildren']) this['~scopeChildren'] = true
+
 		const hookChain = app['~hookChain']
-		if (app['~ext']) this.#absorbExt(app, addedByThisCall, below)
+		if (app['~ext']) this.#absorbExt(app, addedByThisCall, !!below)
 		if (hookChain) this.#propagateHooks(app, hookChain)
 	}
 
@@ -5716,9 +5742,22 @@ export class Elysia<
 		app: AnyElysia,
 		declared: readonly InternalRoute[],
 		preChain: ChainNode | undefined,
-		name: string | undefined
+		name: string | undefined,
+		below: number[] | undefined
 	) {
 		const limit = declared.length
+		const from = this.#declared()?.length ?? 0
+
+		// a child brought this plugin first: its copy of a route stays
+		let served: Set<string> | undefined
+		if (below) {
+			const rows = this.#declared()!
+			served = new Set()
+
+			for (let i = 0; i < below.length; i += 2)
+				for (let row = below[i]; row < below[i + 1]; row++)
+					served.add(rows[row][0] + ' ' + rows[row][1])
+		}
 
 		const callback = app['~scopeChild'] ? app['~hookChain'] : undefined
 		let lastChildChain: ChainNode | undefined
@@ -5784,7 +5823,21 @@ export class Elysia<
 				nextRoute = copy as unknown as InternalRoute
 			}
 
+			if (served?.has(nextRoute[0] + ' ' + nextRoute[1])) continue
+
 			this.#registerRoute(nextRoute, name, cookieConfig)
+		}
+
+		// a later direct `.use()` of a named plugin this child carries
+		// keeps these rows
+		if (app.childrenHash && !app['~scopeChild']) {
+			const to = this.#declared()?.length ?? 0
+
+			if (to > from)
+				for (const h of app.childrenHash.keys()) {
+					const rows = this.childrenHash!.get(h)
+					if (rows !== true) rows!.push(from, to)
+				}
 		}
 	}
 
@@ -5827,12 +5880,19 @@ export class Elysia<
 					? this.#macroEntries()
 					: undefined
 
+				// what this plugin still waits for lands before the next plugin
+				const queued = this.ready
+				this.ready = undefined
+
 				if (plugin)
 					try {
 						this.use(plugin)
 					} catch (err) {
 						fail(err)
 					}
+
+				const nested = this.ready
+				this.ready = queued
 
 				const after = before && this['~ext']?.macro
 				if (after)
@@ -5844,6 +5904,8 @@ export class Elysia<
 									snap.get(k) === before!.get(k)
 								)
 									snap.set(k, def)
+
+				return nested
 			})
 			.finally(() => {
 				this.#pending--
@@ -7336,7 +7398,7 @@ export class Elysia<
 	 * import { Elysia, t } from 'elysia'
 	 *
 	 * new Elysia()
-	 *     .route('Elysia', '/', 'hi')
+	 *     .route('PURGE', '/', 'hi')
 	 * ```
 	 */
 	route<
@@ -7802,8 +7864,6 @@ export class Elysia<
 		Input['beforeHandle']
 	>
 	ws(path: string, optionsOrHandler: unknown, handler?: unknown): any {
-		this['~hasWS'] = true
-
 		let opts: any = optionsOrHandler
 		if (handler !== undefined) {
 			// 3-arg form: (path, options, handler)
@@ -7818,7 +7878,10 @@ export class Elysia<
 			// 2-arg form: (path, handler)
 			opts = assign(nullObject(), { message: optionsOrHandler })
 
-		return this.#add('WS', path, opts, undefined, true)
+		this.#add('WS', path, opts, undefined, true)
+		this['~hasWS'] = true
+
+		return this
 	}
 
 	mount(handle: (request: Request) => MaybePromise<Response>): this
@@ -7947,6 +8010,10 @@ export class Elysia<
 				exactDuplicate && hasProgram(this['~programId'])
 			)
 		} catch (error) {
+			// lazy: nothing but `onError` sees what this throws
+			if (installStatic && hasProgram(this['~programId']))
+				reportAotFailure(row[0], row[1], error)
+
 			throw new Error(
 				`[Elysia] Failed to compile route ${row[0]} ${row[1]}: ${(error as Error)?.message ?? error}`,
 				{ cause: error }
@@ -8728,6 +8795,9 @@ export class Elysia<
 	 *
 	 * Awaiting `stop()` from inside an `onStart`, `onStop` or WebSocket lifecycle
 	 * callback is only supported while that callback is still synchronous
+	 *
+	 * A route handler or a WebSocket `message` must not await it: the stop
+	 * waits for them to finish. Use `void app.stop()` there
 	 *
 	 * @param closeActiveConnections Pass `true` to terminate active
 	 *   transports. Omit (or pass `false`) to drain safely.

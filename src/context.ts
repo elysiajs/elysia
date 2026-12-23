@@ -14,7 +14,12 @@ import {
 
 import type { AnyElysia } from './base'
 import type { Server } from './universal/server'
-import { dangerousKeys, defaultHeaders, type StatusMap } from './constants'
+import {
+	dangerousKeys,
+	defaultHeaders,
+	isBun,
+	type StatusMap
+} from './constants'
 import type { Cookie } from './cookie/cookie'
 import type { BaseCookie } from './cookie/types'
 
@@ -32,7 +37,18 @@ import type {
 
 let contextCache = new WeakMap<AnyElysia, new (request: Request) => any>()
 
-let sharedEmptyDecorator: any = null
+// `store` of an app without `.state()`, HTTP and WebSocket contexts share it
+const emptyStores = new WeakMap<AnyElysia, object>()
+
+function storeOf(app: AnyElysia) {
+	const store = app['~ext']?.store ?? emptyStores.get(app)
+	if (store) return store
+
+	const empty = nullObject()
+	emptyStores.set(app, empty)
+
+	return empty
+}
 
 const defer = {
 	configurable: true,
@@ -47,7 +63,25 @@ const defer = {
 
 // top-level base: Bun's AOT compiler guards a constructor against its direct
 // base class, and a base built at runtime fails that guard on every request
-class Decorator {}
+// The fields are set here: JSC keeps what a base constructor sets inline, and
+// spills what a derived one adds
+class Decorator {
+	declare qi: number
+	declare path: string
+	declare server: Server | null
+	declare set: {
+		headers: Record<string, string>
+		status?: number | string
+		cookie?: Record<string, unknown>
+	}
+	declare request: Request
+
+	constructor(request: Request, headers: Record<string, string>) {
+		this.request = request
+		this.set = { headers, status: undefined, cookie: undefined }
+		this.server = this.path = this.qi = undefined as any
+	}
+}
 Object.defineProperty(Decorator.prototype, 'defer', defer)
 
 function decoratorMembers(members: object) {
@@ -68,20 +102,16 @@ function buildDecorator(members: object) {
 	return AppDecorator
 }
 
-const emptyMembers = { status, problem, redirect }
+const contextMembers = (app: AnyElysia) => ({
+	...app['~ext']?.decorator,
+	store: storeOf(app),
+	status,
+	problem,
+	redirect
+})
 
-function contextMembers(app: AnyElysia) {
-	const ext = app['~ext']
-	if (!ext?.decorator && !ext?.store) return emptyMembers
-	return { ...ext.decorator, store: ext.store, status, problem, redirect }
-}
-
-export function createBaseContext(app: AnyElysia) {
-	const members = contextMembers(app)
-	return members === emptyMembers
-		? (sharedEmptyDecorator ??= buildDecorator(emptyMembers))
-		: buildDecorator(members)
-}
+export const createBaseContext = (app: AnyElysia) =>
+	buildDecorator(contextMembers(app))
 
 export function clearContextCache(app?: AnyElysia) {
 	if (app !== undefined) {
@@ -90,7 +120,6 @@ export function clearContextCache(app?: AnyElysia) {
 	}
 
 	contextCache = new WeakMap()
-	sharedEmptyDecorator = null
 }
 
 function buildEmptyContext(members: object, headers: object | null) {
@@ -99,74 +128,28 @@ function buildEmptyContext(members: object, headers: object | null) {
 	class Context extends Decorator {
 		declare params?: Record<string, string>
 		declare headers?: Record<string, string>
-		declare qi: number
-		declare path: string
-		declare server: Server | null
-		declare set: {
-			headers: Record<string, string>
-			status?: number | string
-			cookie?: Record<string, unknown>
-		}
 		declare rid?: string
 		declare route?: string
 		declare trace?: any[]
 		declare '~sig'?: AbortSignal
 		// the status a response schema ran under, which a later hook can't rewrite
 		declare '~validated'?: number | string
-		declare request: Request
 
-		// a parameter property compiles to a class field, which caps JSC's
-		// inline slots at 2 and spills every per-request field to a butterfly
 		constructor(request: Request) {
-			super()
-			this.request = request
-			this.set = {
-				headers: immutableHeaders
+			super(
+				request,
+				immutableHeaders
 					? (headers! as Record<string, string>)
 					: headers === null
 						? new EmptyObject()
-						: Object.assign(new EmptyObject(), headers),
-				status: undefined,
-				cookie: undefined
-			}
-			this.server = this.path = this.qi = undefined as any
+						: Object.assign(new EmptyObject(), headers)
+			)
 		}
 	}
 
 	Object.assign(Context.prototype, decoratorMembers(members))
 	return Context
 }
-
-class DefaultContext extends Decorator {
-	declare params?: Record<string, string>
-	declare headers?: Record<string, string>
-	declare qi: number
-	declare path: string
-	declare server: Server | null
-	declare set: {
-		headers: Record<string, string>
-		status?: number | string
-		cookie?: Record<string, unknown>
-	}
-	declare rid?: string
-	declare route?: string
-	declare trace?: any[]
-	declare '~sig'?: AbortSignal
-	declare '~validated'?: number | string
-	declare request: Request
-
-	constructor(request: Request) {
-		super()
-		this.request = request
-		this.set = {
-			headers: new EmptyObject(),
-			status: undefined,
-			cookie: undefined
-		}
-		this.server = this.path = this.qi = undefined as any
-	}
-}
-Object.assign(DefaultContext.prototype, decoratorMembers(emptyMembers))
 
 export function createContext(
 	app: AnyElysia
@@ -181,16 +164,20 @@ export function createContext(
 			? Object.assign(nullObject(), ext.headers)
 			: null
 
-	if (headers && (!adapter || adapter.response.supportsDefaultHeaderSink)) {
+	// undici reads own keys that are not enumerable too, so off Bun the marker
+	// would be sent as a header
+	if (
+		isBun &&
+		headers &&
+		(!adapter || adapter.response.supportsDefaultHeaderSink)
+	) {
 		Object.defineProperty(headers, defaultHeaders, { value: headers })
 		Object.freeze(headers)
 	}
 
-	const members = contextMembers(app)
-	const context = (
-		headers === null && members === emptyMembers
-			? DefaultContext
-			: buildEmptyContext(members, headers)
+	const context = buildEmptyContext(
+		contextMembers(app),
+		headers
 	) as unknown as new (request: Request) => Context
 
 	contextCache.set(app, context)

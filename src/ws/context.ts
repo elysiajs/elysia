@@ -58,10 +58,14 @@ export interface WSConnectionData {
 	pong?: (elysia: ElysiaWS<any>, data: Buffer) => void | Promise<void>
 
 	closeHandlerInvoked?: boolean
+	/** the socket may close before the hook that `ws.close()` runs has settled */
+	release?: (ws: ServerWebSocket<WSConnectionData>) => void
 	/** in-flight message, ping and pong handlers */
 	inflight?: number
 	/** settles when an async `open` hook finished; dispatch chains onto it */
 	opening?: Promise<void>
+	/** ends `opening` early: a generator that yields is a feed, its setup is done */
+	opened?: () => void
 	/** async socket lifecycle callbacks other than message/open */
 	settling?: number
 	elysia?: ElysiaWS<any>
@@ -230,9 +234,10 @@ export class ElysiaWS<Route extends RouteSchema = {}> {
 	#frame(data: unknown): WSFrame | ValidationError
 	#frame(
 		data: unknown,
-		allowAsync: true
+		allowAsync: true,
+		answerStatus?: number
 	): WSFrame | ValidationError | Promise<WSFrame | ValidationError>
-	#frame(data: unknown, allowAsync?: true) {
+	#frame(data: unknown, allowAsync?: true, answerStatus?: number) {
 		const connectionData = this.raw.data
 		const validators = connectionData?.validator as any
 		const defaultValidator = connectionData?.defaultValidator
@@ -240,14 +245,16 @@ export class ElysiaWS<Route extends RouteSchema = {}> {
 		const status = data instanceof ElysiaStatus ? data : undefined
 		const v: WSValidatorLike | undefined =
 			validators &&
-			(status ? validators.get(+status.status) : defaultValidator)
+			(status || answerStatus
+				? validators.get(+(status ? status.status : answerStatus!))
+				: defaultValidator)
 		let value = status ? status.response : data
 
 		if (v) {
 			if ((v as any).mayReturnPromise) {
 				let transformed: unknown
 				try {
-					transformed = (v as any).From(value, 'message', true)
+					transformed = (v as any).EncodeFrom(value, 'message', true)
 				} catch (error) {
 					if (error instanceof ValidationError) return error
 					throw error
@@ -316,11 +323,11 @@ export class ElysiaWS<Route extends RouteSchema = {}> {
 	}
 
 	/** @internal Prepare one handler response without sending it. */
-	async ['~frame'](data: unknown) {
+	async ['~frame'](data: unknown, answerStatus?: number) {
 		if (data === undefined) return null
 
 		const self = (this.raw.data.elysia as ElysiaWS<Route>) ?? this
-		const frame = await self.#frame(data, true)
+		const frame = await self.#frame(data, true, answerStatus)
 
 		return frame instanceof ValidationError ? frame.message : frame
 	}
@@ -376,6 +383,10 @@ export class ElysiaWS<Route extends RouteSchema = {}> {
 	}
 
 	#close(code?: number, reason?: string): void {
+		// Bun refuses it too, but only after the `close` hook has run
+		if (code !== undefined && typeof code !== 'number')
+			throw new TypeError('ws.close() requires a numeric code')
+
 		const data = this.raw.data
 		if (!data.closeHandlerInvoked && data.close) {
 			data.closeHandlerInvoked = true
@@ -396,7 +407,9 @@ export class ElysiaWS<Route extends RouteSchema = {}> {
 					: close(this, code ?? 1000, reason ?? '')
 				if (result instanceof Promise) {
 					const closing = result.catch(() => {})
-					trackWSSettling(data, closing)
+					trackWSSettling(data, closing, () =>
+						data.release?.(this.raw)
+					)
 					closing
 						.then(() => this.raw.close(code, reason))
 						.catch(() => this.raw.close(code, reason))

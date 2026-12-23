@@ -43,7 +43,7 @@ export interface CookieOptions {
 	maxAge?: number | undefined
 	/**
 	 * Specifies the value for the {@link https://tools.ietf.org/html/rfc6265#section-5.2.4|`Path` `Set-Cookie` attribute}.
-	 * By default, the path is considered the "default path".
+	 * Defaults to `/`.
 	 */
 	path?: string | undefined
 	/**

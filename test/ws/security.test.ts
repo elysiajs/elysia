@@ -159,6 +159,28 @@ describe('WebSocket upgrade cookie validation', () => {
 		expect(present).toBe(101)
 	})
 
+	it("rejects an upgrade without the guard's cookie, optional on the route", async () => {
+		const app = new Elysia()
+			.use(websocket())
+			.guard({
+				schema: 'merge',
+				cookie: t.Cookie({ token: t.String() })
+			})
+			.ws('/ck', {
+				cookie: t.Optional(t.Cookie({ theme: t.String() })),
+				message() {}
+			})
+			.listen(0)
+
+		const missing = await upgradeStatus(app.server!, '/ck')
+		const both = await upgradeStatus(app.server!, '/ck', 'token=a; theme=b')
+
+		app.stop()
+
+		expect(missing).toBe(422)
+		expect(both).toBe(101)
+	})
+
 	// A forged signature is the case that actually authenticates someone: the
 	// jar must never hand the handler a value that failed verification.
 	it('rejects an upgrade presenting a forged signed cookie', async () => {

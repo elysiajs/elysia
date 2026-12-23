@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'bun:test'
+import { connect } from 'node:net'
 
 import { Elysia } from '../../src'
 import { websocket } from '../../src/plugin/websocket'
@@ -401,6 +402,94 @@ describe('Stop', () => {
 			expect(app.server).toBeUndefined()
 		} finally {
 			ws.close()
+			await app.stop(true)?.catch(() => {})
+		}
+	})
+
+	// A deploy stops the server with sockets open. They were cut, which a client
+	// reads as a network failure (1006), and frames still queued were lost
+	it('closes a WebSocket with 1001 after the frames it still holds', async () => {
+		const chunk = 'x'.repeat(100_000)
+		let hookCode: number | undefined
+		const app = new Elysia()
+			.use(websocket())
+			.ws('/ws', {
+				message(ws) {
+					for (let i = 0; i < 40; i++) ws.send(chunk)
+					void app.stop()
+				},
+				close(_, code) {
+					hookCode = code
+				}
+			})
+			.listen(0)
+
+		const ws = newWebsocket(app.server!)
+		await wsOpen(ws)
+
+		let received = 0
+		ws.onmessage = () => received++
+		const closed = new Promise<CloseEvent>((resolve) => {
+			ws.onclose = resolve
+		})
+		ws.send('go')
+
+		const { code, wasClean } = await closed
+		expect({ code, wasClean, received, hookCode }).toEqual({
+			code: 1001,
+			wasClean: true,
+			received: 40,
+			hookCode: 1001
+		})
+	})
+
+	// `await app.stop(); process.exit()` is how a deploy ends: what is still in
+	// the server's queue when stop() resolves never reaches the client
+	it('resolves only once a slow WebSocket client has read its frames', async () => {
+		const chunk = 'x'.repeat(100_000)
+		let queued = () => {}
+		const sent = new Promise<void>((resolve) => (queued = resolve))
+		const app = new Elysia()
+			.use(websocket())
+			.ws('/ws', {
+				open(ws) {
+					for (let i = 0; i < 40; i++) ws.send(chunk)
+					queued()
+				}
+			})
+			.listen(0)
+
+		const received: Buffer[] = []
+		const client = connect(app.server!.port!, 'localhost', () => {
+			client.pause()
+			client.write(
+				'GET /ws HTTP/1.1\r\nhost: localhost\r\nconnection: Upgrade\r\nupgrade: websocket\r\nsec-websocket-version: 13\r\nsec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n'
+			)
+		})
+		client.on('data', (data) => received.push(data))
+		const ended = new Promise((resolve) => client.once('end', resolve))
+
+		try {
+			await sent
+
+			let stopped = false
+			const stopping = app.stop()!.then(() => (stopped = true))
+			await Bun.sleep(50)
+			expect(stopped).toBe(false)
+
+			client.resume()
+			await stopping
+			await ended
+
+			const bytes = Buffer.concat(received)
+			const reason = 'Server closed'
+			const close = bytes.subarray(-(4 + reason.length))
+
+			expect(bytes.length).toBeGreaterThan(40 * chunk.length)
+			expect(close[0]).toBe(0x88)
+			expect(close.readUInt16BE(2)).toBe(1001)
+		} finally {
+			client.destroy()
 			await app.stop(true)?.catch(() => {})
 		}
 	})

@@ -4,6 +4,50 @@ import { websocket } from '../../src/plugin/websocket'
 import { newWebsocket, wsOpen, wsClose, wsClosed, wsMessage } from './utils'
 
 describe('WebSocket connection', () => {
+	// Bun refuses the code only after the hook ran: the app cleaned up a socket
+	// that stayed open and got no more of its messages
+	it.each([
+		['sync', () => {}],
+		['async', async () => {}]
+	])('stays usable after a bad close code, %s hook', async (_, hook) => {
+		let closed = 0
+		const app = new Elysia()
+			.use(websocket())
+			.ws('/ws', {
+				message(ws, message) {
+					if (message !== 'close') return message
+
+					try {
+						ws.close('1000' as any)
+					} catch (error) {
+						return (error as Error).name
+					}
+				},
+				close() {
+					closed++
+
+					return hook()
+				}
+			})
+			.listen(0)
+
+		const ws = newWebsocket(app.server!)
+		await wsOpen(ws)
+
+		const refused = wsMessage(ws)
+		ws.send('close')
+		expect((await refused).data).toBe('TypeError')
+		expect(closed).toBe(0)
+
+		const echo = wsMessage(ws)
+		ws.send('hi')
+		expect((await echo).data).toBe('hi')
+
+		await wsClosed(ws)
+		await app.stop()
+		expect(closed).toBe(1)
+	})
+
 	it('should connect and close', async () => {
 		const app = new Elysia()
 			.use(websocket())
@@ -73,6 +117,35 @@ describe('WebSocket connection', () => {
 			expect(code).toBe(4001)
 			expect(frames).toEqual([])
 		})
+
+	// the hook delays the close, a client kicked meanwhile kept being served
+	it('drops messages after ws.close() while an async close hook runs', async () => {
+		const handled: unknown[] = []
+		const app = new Elysia()
+			.use(websocket())
+			.ws('/ws', {
+				message(ws, message) {
+					handled.push(message)
+					ws.close(4001, 'bye')
+				},
+				ping: () => void handled.push('ping'),
+				close: () => Bun.sleep(50)
+			})
+			.listen(0)
+
+		const ws = newWebsocket(app.server!) as any
+		await wsOpen(ws)
+		ws.send('kick me')
+		await Bun.sleep(10)
+		ws.send('late')
+		ws.ping()
+
+		const { code } = await wsClose(ws)
+		await app.stop(true)
+
+		expect(code).toBe(4001)
+		expect(handled).toEqual(['kick me'])
+	})
 
 	it('should terminate by server', async () => {
 		const app = new Elysia()

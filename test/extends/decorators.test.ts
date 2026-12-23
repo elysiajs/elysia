@@ -243,6 +243,28 @@ describe('Decorate', () => {
 		})
 	})
 
+	// `null` declares a key that is filled in later (a user before login):
+	// `context.user === null` must hold, as it does for `.decorate({ user: null })`
+	it('keeps null under a name', async () => {
+		const app = new Elysia()
+			.decorate('user', null)
+			.get('/', ({ user }) => String(user === null))
+
+		expect(await app.handle('/').then((r) => r.text())).toBe('true')
+	})
+
+	it('null under a name follows append and override', async () => {
+		const appended = new Elysia()
+			.decorate('user', 'ann')
+			.decorate('user', null)
+		const overridden = new Elysia()
+			.decorate('user', 'ann')
+			.decorate('override', 'user', null)
+
+		expect(appended['~ext']?.decorator?.user).toBe('ann')
+		expect(overridden['~ext']?.decorator?.user).toBe(null)
+	})
+
 	// Decorators become the context prototype's members. A parsed object
 	// (config, JSON) owns a real `__proto__` key; if the first decorate call
 	// copied it into the table, building the context would run the
@@ -375,5 +397,44 @@ describe('Decorate', () => {
 			.decorate(symbol as any, 1)['~ext']!.decorator as any
 		expect(named.nested).toBe(nested)
 		expect(named[symbol]).toBe(1)
+	})
+
+	// null is stored like any value, a plugin's object still has to replace it
+	it("lets a plugin's object replace null", async () => {
+		const app = new Elysia()
+			.decorate('db', null)
+			.state('session', null)
+			.use(
+				new Elysia()
+					.decorate('db', { url: 'plugin' })
+					.state('session', { id: 1 })
+			)
+			.get('/', ({ db, store }: any) => [db, store.session])
+
+		expect(await app.handle('/').then((x) => x.json())).toEqual([
+			{ url: 'plugin' },
+			{ id: 1 }
+		])
+	})
+
+	it('adds the missing keys of an object to an instance', async () => {
+		class Config {
+			name = 'primary'
+		}
+
+		const app = new Elysia()
+			.decorate('config', new Config())
+			.decorate('config', { name: 'other', region: 'eu' })
+			.get('/', ({ config }) => [
+				config instanceof Config,
+				config.name,
+				config.region
+			])
+
+		expect(await app.handle('/').then((x) => x.json())).toEqual([
+			true,
+			'primary',
+			'eu'
+		])
 	})
 })

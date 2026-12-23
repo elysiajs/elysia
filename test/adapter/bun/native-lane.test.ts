@@ -256,6 +256,19 @@ describe('native lane: the same route answers', () => {
 		}
 	})
 
+	// Bun 1.4 closes the connection unanswered once `/*` is in its table
+	it('a method Bun has no route key for, next to a catch-all', async () => {
+		const same = await lanes((config) =>
+			new Elysia(config)
+				.get('/:id', echo('/:id'))
+				.route('PROPFIND', '/dav/*', echo('PROPFIND /dav/*'))
+				.all('/*', echo('ALL /*'))
+		)
+
+		expect(await same('/dav/a', 'PROPFIND')).toContain('PROPFIND /dav/*')
+		expect(await same('/1', 'PURGE')).toContain('ALL /*')
+	})
+
 	it('an HTML bundle keeps the path it shares with a function', () => {
 		const routes = nativeRoutes(
 			new Elysia()
@@ -1018,6 +1031,37 @@ describe('native lane: stands down', () => {
 		)
 
 		expect(await get('/admin')).toEndWith('denied')
+	})
+
+	it('for a guard that calls a method of the context as a tag', async () => {
+		const get = await lanes((config) =>
+			new Elysia(config)
+				.decorate('is', function (this: any, [path]: any) {
+					return this.path === path
+				})
+				.onBeforeHandle((c: any) => {
+					if (c.is`/admin`) return c.status(401, 'denied')
+				})
+				.get('/admin', () => 'secret')
+		)
+
+		expect(await get('/admin')).toEndWith('denied')
+	})
+
+	it('for a guard that calls a decorator named after a socket method', async () => {
+		const port = await serve(
+			new Elysia({ precompile: true })
+				.decorate('send', function (this: any) {
+					return this.path === '/admin'
+				})
+				.onBeforeHandle((context: any) =>
+					context.send() ? context.status(401) : undefined
+				)
+				.get('/admin', () => 'secret')
+		)
+
+		expect(await raw(port, '/admin')).toContain(' 401 ')
+		expect(await raw(port, '/admin')).toContain(' 401 ')
 	})
 
 	it('for a guarded route, whatever the prototype says', async () => {

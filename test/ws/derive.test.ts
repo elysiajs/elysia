@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'bun:test'
 import { Elysia } from '../../src'
 import { websocket } from '../../src/plugin/websocket'
-import { newWebsocket, wsOpen, wsMessage, wsClosed } from './utils'
+import { newWebsocket, wsOpen, wsMessage, wsClose, wsClosed } from './utils'
 
 // Run each route twice to verify derived state remains available on later upgrades.
 const expectDerived = async (server: any, value: string) => {
@@ -291,6 +291,70 @@ describe('WebSocket derive dispose', () => {
 
 		expect(closed).toBe(true)
 		expect(log).toEqual(['async'])
+
+		app.stop()
+	})
+
+	// `ws.close()` waits for an async close hook. A client that left meanwhile
+	// had already closed the socket, and nothing came back to release the value
+	it('disposes once when the async close hook closes the socket itself', async () => {
+		const log: string[] = []
+		const app = new Elysia()
+			.derive(() => ({ res: disposable(log, 'res') }))
+			.use(websocket())
+			.ws('/ws', {
+				message(ws) {
+					ws.close()
+					ws.close()
+				},
+				async close(ws) {
+					await Bun.sleep(1)
+					ws.close()
+				}
+			})
+			.listen(0)
+
+		const ws = newWebsocket(app.server!)
+		await wsOpen(ws)
+		const closed = wsClose(ws)
+		ws.send('x')
+		await closed
+		await Bun.sleep(20)
+
+		expect(log).toEqual(['res'])
+
+		app.stop()
+	})
+
+	it('disposes when the client leaves while `ws.close()` awaits its hook', async () => {
+		const log: string[] = []
+		const hook = Promise.withResolvers<void>()
+		const app = new Elysia()
+			.derive(() => ({ res: disposable(log, 'res') }))
+			.use(websocket())
+			.ws('/ws', {
+				message(ws) {
+					ws.close()
+				},
+				async close() {
+					log.push('close')
+					await hook.promise
+				}
+			})
+			.listen(0)
+
+		const ws = newWebsocket(app.server!)
+		await wsOpen(ws)
+		ws.send('x')
+		while (!log.length) await Bun.sleep(1)
+
+		await wsClosed(ws)
+		await Bun.sleep(5)
+		expect(log).toEqual(['close'])
+
+		hook.resolve()
+		await Bun.sleep(5)
+		expect(log).toEqual(['close', 'res'])
 
 		app.stop()
 	})

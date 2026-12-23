@@ -59,6 +59,34 @@ interface Row {
 
 const unsigned = { headers: { cookie: 'session=admin' } }
 
+// TypeBox takes a RegExp where JSON Schema has a string
+const patternApp = (pattern: RegExp) => () =>
+	new Elysia()
+		.get(
+			'/q',
+			{ query: t.Object({ a: t.String({ pattern }) }) },
+			({ query }) => query
+		)
+		.post(
+			'/b',
+			{
+				body: t.Object({
+					a: t.String({ pattern }),
+					b: t.Refine(t.String({ pattern }), (b) => b !== 'x'),
+					c: t.Union([t.Literal('c'), t.String({ pattern })])
+				})
+			},
+			({ body }) => body
+		)
+const patternRequests: Row['requests'] = [
+	['/q?a=xx'],
+	['/q?a=XX'],
+	['/q?a=no'],
+	['/b', json({ a: 'x', b: 'XX', c: 'c' })],
+	['/b', json({ a: 'x', b: 'x', c: 'xx' })],
+	['/b', json({ a: 'x', b: 'xx', c: 'no' })]
+]
+
 const instanceDetailApp = () =>
 	new Elysia().use(
 		new Elysia({
@@ -67,7 +95,11 @@ const instanceDetailApp = () =>
 			detail: { security: [{ bearer: [] }] }
 		})
 			.get('/a', () => 'a')
-			.post('/b', { body: t.Object({ a: t.String() }) }, ({ body }) => body)
+			.post(
+				'/b',
+				{ body: t.Object({ a: t.String() }) },
+				({ body }) => body
+			)
 	)
 
 const drifted: Row[] = [
@@ -745,6 +777,12 @@ const drifted: Row[] = [
 				({ body }: any) => body
 			),
 		requests: [['/b', json({ n: 50 })]]
+	},
+	{
+		why: 'a RegExp pattern loses its flag',
+		build: patternApp(/^x+$/i),
+		runtime: patternApp(/^x+$/),
+		requests: patternRequests
 	}
 ]
 
@@ -783,6 +821,12 @@ const unprovable: Row[] = [
 
 // replay reads these at runtime, so the build's route is kept
 const benign: Row[] = [
+	{
+		why: 'a RegExp pattern, equal by source and flags',
+		build: patternApp(/^x+$/i),
+		runtime: patternApp(/^x+$/i),
+		requests: patternRequests
+	},
 	// frozen code awaits every transform, so the rejection still denies
 	{
 		why: 'a transform returns a rejecting Promise behind ~original',
@@ -791,11 +835,7 @@ const benign: Row[] = [
 			const transform = () => Promise.reject(status(401, 'DENIED'))
 			Object.defineProperty(transform, '~original', { value: noop })
 
-			return new Elysia().get(
-				'/s',
-				{ transform: [transform] },
-				secret
-			)
+			return new Elysia().get('/s', { transform: [transform] }, secret)
 		},
 		requests: [['/s']]
 	},
@@ -1723,17 +1763,23 @@ describe('stripped AOT bundle of an app that differs at runtime', () => {
 			expect(error.mock.calls).toEqual([])
 
 			const drifted = await load(text, true)
-			for (let i = 0; i < 3; i++)
+			for (let i = 0; i < 3; i++) {
 				expect((await drifted.handle('/secret')).status).toBe(500)
+				expect((await drifted.handle('/late')).status).toBe(500)
+			}
 		} finally {
 			messages = error.mock.calls.map((call) => String(call[0]))
 			error.mockRestore()
 		}
 
-		expect(messages.length).toBe(1)
+		expect(messages.length).toBe(2)
 		expect(messages[0]).toContain(
 			'[elysia-aot] GET /secret differs from the AOT build'
 		)
+		expect(messages[1]).toContain(
+			'[elysia-aot] GET /late failed to compile'
+		)
+		expect(messages[1]).toContain('strip:false')
 		// what to change, not only what happened
 		expect(messages[0]).toContain('strip:false')
 		expect(messages[0]).toContain('branch inside one function')

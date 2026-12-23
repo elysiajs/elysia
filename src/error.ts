@@ -993,7 +993,7 @@ export type TaggedHTTPError<Type extends string, Annotation = {}> = {
  *     value() {
  *         return problem(402, {
  * 	           type: 'OVERDRAWN',
- * 	            detail: await describeBalance()
+ * 	            detail: describeBalance()
  * 	       })
  *     }
  * }

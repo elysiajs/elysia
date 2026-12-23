@@ -237,6 +237,28 @@ describe('State', () => {
 		})
 	})
 
+	// `null` declares a key that is filled in later (a session before login):
+	// `store.session === null` must hold, as it does for `.state({ session: null })`
+	it('keeps null under a name', async () => {
+		const app = new Elysia()
+			.state('session', null)
+			.get('/', ({ store }) => String(store.session === null))
+
+		expect(await app.handle('/').then((r) => r.text())).toBe('true')
+	})
+
+	it('null under a name follows append and override', async () => {
+		const appended = new Elysia()
+			.state('session', 'ann')
+			.state('session', null)
+		const overridden = new Elysia()
+			.state('session', 'ann')
+			.state('override', 'session', null)
+
+		expect(appended['~ext']?.store?.session).toBe('ann')
+		expect(overridden['~ext']?.store?.session).toBe(null)
+	})
+
 	// A parsed object owns a real `__proto__` key. A later state call skips
 	// it (and `constructor`), so the first call must too: otherwise the store
 	// keeps an own `__proto__` that any spread or assign copy of it turns

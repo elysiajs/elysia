@@ -208,7 +208,7 @@ describe('missing file type detector', () => {
 		}
 
 		expect(warned).toHaveLength(1)
-		expect(warned[0]).toContain('file type detector')
+		expect(warned[0]).toContain('setFileTypeDetector')
 		expect(warned[0]).toStartWith('[elysia]')
 	})
 
@@ -241,7 +241,7 @@ describe('missing file type detector', () => {
 		await expect(pending![0].check).resolves.toBe(message)
 
 		expect(warned).toHaveLength(1)
-		expect(warned[0]).toContain('file type detector')
+		expect(warned[0]).toContain('setFileTypeDetector')
 	})
 
 	it('stays silent once a detector is configured', async () => {

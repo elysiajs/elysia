@@ -8,24 +8,45 @@ describe('MultiValidator array merging', () => {
 		Validator.clear()
 	})
 
-	it('concatenates member results in schema order', () => {
-		const mergeSchema = {
+	const answers = (value: unknown) =>
+		({
 			'~standard': {
 				version: 1,
 				vendor: 'test',
-				validate: () => ({ value: ['FROM_MERGE'] })
+				validate: () => ({ value })
+			}
+		}) as any
+
+	const merge = (value: unknown[], guard: unknown) =>
+		(
+			Validator.create(t.Array(t.Any()), {
+				schemas: [answers(guard)]
+			}) as any
+		).From(value, 'body')
+
+	// both members read the same list: joined, every item came twice
+	it('merges two readings of one list item by item', () => {
+		expect(merge([{ id: 1 }], [{ name: 'a' }])).toEqual([
+			{ id: 1, name: 'a' }
+		])
+	})
+
+	// copying the fields of an instance leaves its private ones behind
+	it('keeps a class instance both members made whole', () => {
+		class Money {
+			#cents = 5
+
+			get cents() {
+				return this.#cents
 			}
 		}
 
-		const mv: any = Validator.create(t.Array(t.String()), {
-			schemas: [mergeSchema as any]
-		})
+		const [merged] = merge([new Money()], [new Money()])
 
-		expect(mv.constructor.name).toBe('MultiValidator')
+		expect(merged.cents).toBe(5)
+	})
 
-		const out = mv.From(['a', 'b', 'c'], 'body') as unknown[]
-
-		expect(out).toEqual(['a', 'b', 'c', 'FROM_MERGE'])
-		expect(out.length).toBe(4)
+	it("keeps the route's own list when the lengths differ", () => {
+		expect(merge(['a', 'b', 'c'], ['from guard'])).toEqual(['a', 'b', 'c'])
 	})
 })

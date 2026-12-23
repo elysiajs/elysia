@@ -2,6 +2,7 @@ import {
 	Composite,
 	Evaluate,
 	Interface,
+	loadTypeNamespace,
 	Mapped,
 	Omit,
 	Partial,
@@ -50,15 +51,48 @@ const withSources = (schema: any, sources: unknown[]): any =>
 		{ value: sources, writable: true, configurable: true }
 	)
 
+// its members are known once the `t.Ref` in it resolves
+const isPending = (type: any): boolean => {
+	if (!type || typeof type !== 'object') return false
+	if (Array.isArray(type)) return type.some(isPending)
+
+	return (
+		type['~kind'] === 'Deferred' ||
+		type['~kind'] === 'Ref' ||
+		(type['~kind'] === 'Intersect' && isPending(type.allOf)) ||
+		(type['~kind'] === 'Union' && isPending(type.anyOf))
+	)
+}
+
+// TypeBox waits for a direct `t.Ref` only, and takes any other pending operand
+// for an object without properties
+function defer(action: string, parameters: any[], options: unknown) {
+	const { Deferred, Literal, Union } = loadTypeNamespace().type as any
+	const [type, keys] = parameters
+
+	return Deferred(
+		action,
+		(action === 'Pick' || action === 'Omit') && Array.isArray(keys)
+			? [type, Union(keys.map((key) => Literal(key)))]
+			: parameters,
+		options ?? {}
+	)
+}
+
 // TypeBox rebuilds the result and drops cookie config: record the inputs
 // under a non-enumerable `~cookieFrom`, read like `allOf`
 const keep = <F extends (...args: any[]) => any>(
+	action: string,
 	build: F,
+	arity: number,
 	sourcesOf: (...args: any[]) => unknown[]
 ): F =>
 	((...args: any[]) => {
 		const sources = sourcesOf(...args)
-		const result = build(...args)
+		const operands = action === 'Mapped' ? args[1] : args.slice(0, arity)
+		const result = isPending(operands)
+			? defer(action, args.slice(0, arity), args[arity])
+			: build(...args)
 		if (!sources.some((source) => mayCarryCookieConfig(source)))
 			return result
 
@@ -80,32 +114,56 @@ const operand = (type: unknown, options: unknown) => [type, options]
 const indexed = (type: unknown, _: unknown, options: unknown) => [type, options]
 
 export const CompositeType: typeof Composite = /* @__PURE__ */ keep(
+	'Composite',
 	Composite,
+	2,
 	(left, right) => [left, right]
 )
 export const EvaluateType: typeof Evaluate = /* @__PURE__ */ keep(
+	'Evaluate',
 	Evaluate,
+	1,
 	operand
 )
 export const InterfaceType: typeof Interface = /* @__PURE__ */ keep(
+	'Interface',
 	Interface,
+	2,
 	(heritage, properties, options) => [...heritage, { properties }, options]
 )
 export const MappedType: typeof Mapped = /* @__PURE__ */ keep(
+	'Mapped',
 	Mapped,
+	4,
 	(_, type, __, property, options) => [type, property, options]
 )
-export const OmitType: typeof Omit = /* @__PURE__ */ keep(Omit, indexed)
+export const OmitType: typeof Omit = /* @__PURE__ */ keep(
+	'Omit',
+	Omit,
+	2,
+	indexed
+)
 export const PartialType: typeof Partial = /* @__PURE__ */ keep(
+	'Partial',
 	Partial,
+	1,
 	operand
 )
-export const PickType: typeof Pick = /* @__PURE__ */ keep(Pick, indexed)
+export const PickType: typeof Pick = /* @__PURE__ */ keep(
+	'Pick',
+	Pick,
+	2,
+	indexed
+)
 export const ReadonlyObjectType: typeof ReadonlyObject = /* @__PURE__ */ keep(
+	'ReadonlyObject',
 	ReadonlyObject,
+	1,
 	operand
 )
 export const RequiredType: typeof Required = /* @__PURE__ */ keep(
+	'Required',
 	Required,
+	1,
 	operand
 )

@@ -91,7 +91,7 @@ function ensure() {
 	const m = tryLoad()
 	if (!m)
 		throw new Error(
-			"Typebox module isn't initialized. Call `setupTypebox` from 'elysia' before the app handles requests: 'elysia/base' skips the automatic registration, and a bundler drops it when `t` is never read."
+			"Typebox module isn't initialized. Call `setupTypebox` from 'elysia' before the app handles requests: 'elysia/base' skips the automatic registration, and a bundler drops it when `t` is never read. `aot(entry)` removes TypeBox when no route needs it, build with `strip: false` to call `Validator.create` yourself."
 		)
 
 	return m

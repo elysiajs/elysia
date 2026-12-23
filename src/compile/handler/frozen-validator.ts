@@ -156,7 +156,12 @@ export const violated: Record<string, Violated> = {
 		isObject(value) && limit.some(isObject)
 			? undefined
 			: !limit.includes(value),
-	pattern: onString((limit, value) => !new RegExp(limit, 'u').test(value)),
+	pattern: onString(
+		(limit, value) =>
+			!(limit instanceof RegExp ? limit : new RegExp(limit, 'u')).test(
+				value
+			)
+	),
 	format: onString(
 		(limit, value) => Compiled.format?.(limit, value) === false
 	),

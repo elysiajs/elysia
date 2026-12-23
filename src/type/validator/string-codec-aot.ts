@@ -3,7 +3,7 @@ import type { TSchema } from 'typebox/type'
 
 import { hasProperty } from '../utils'
 import { buildFrozenCheck } from './frozen-check'
-import { schemaHasDangerousProperties } from './clean-safe'
+import { needsTypeboxClean } from './clean-safe'
 import type {
 	CapturedMirror,
 	CapturedValidator,
@@ -29,7 +29,7 @@ function captureInnerCodec(
 	inner: any,
 	open: number
 ): NonNullable<CapturedValidator['innerCodecs']>[number] | undefined {
-	if (schemaHasDangerousProperties(inner)) return
+	if (needsTypeboxClean(inner)) return
 	// inner defaults aren't reconstructed under seal → refuse this slot so the
 	// route degrades to TypeBox (which fills the default at runtime)
 	if (hasProperty('default', inner)) return

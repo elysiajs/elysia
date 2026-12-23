@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'bun:test'
 
-import { Elysia } from '../../src'
+import { Elysia, t } from '../../src'
 
 describe('Mount', () => {
 	it('preserve request URL', async () => {
@@ -299,5 +299,166 @@ describe('Mount', () => {
 			.then((x) => x.path)
 
 		expect(path).toBe('/foo')
+	})
+
+	// A mounted app (an auth handler per tenant) routes on the sub-path it is
+	// given. Below a param the root was cut by the length of the pattern
+	// (`/:tenant/auth`), so the sub-path was right only for a value exactly as
+	// long as the param's name
+	describe('below a path with a param', () => {
+		const paths = async (app: Elysia, requests: string[]) => {
+			const out: string[] = []
+			for (const request of requests)
+				out.push(
+					await app
+						.handle(new Request(`http://localhost${request}`))
+						.then((x) => x.json() as Promise<{ path: string }>)
+						.then((x) => x.path)
+				)
+
+			return out
+		}
+
+		it('strips a group param of any length', async () => {
+			const app = new Elysia().group('/:tenant', (group) =>
+				group.mount('/auth', forwarded)
+			)
+
+			expect(
+				await paths(app, [
+					// shorter than, as long as and longer than `:tenant`
+					'/a/auth/sign-in',
+					'/tenants/auth/sign-in',
+					'/acme-corporation/auth/sign-in',
+					'/acme/auth',
+					'/acme/auth/'
+				])
+			).toEqual(['/sign-in', '/sign-in', '/sign-in', '/', '/'])
+		})
+
+		it('strips an instance prefix param', async () => {
+			const app = new Elysia().use(
+				new Elysia({ prefix: '/org/:org' }).mount('/auth', forwarded)
+			)
+
+			expect(
+				await paths(app, [
+					'/org/a/auth/sign-in/x',
+					'/org/acme-corporation/auth/sign-in/x'
+				])
+			).toEqual(['/sign-in/x', '/sign-in/x'])
+		})
+
+		it('strips a param in the mount path itself', async () => {
+			const app = new Elysia().mount('/files/:bucket', forwarded)
+
+			expect(
+				await paths(app, ['/files/p/a.png', '/files/photos/a.png'])
+			).toEqual(['/a.png', '/a.png'])
+		})
+
+		it('counts an encoded slash in a param value as part of the value', async () => {
+			const app = new Elysia().group('/:tenant', (group) =>
+				group.mount('/auth', forwarded)
+			)
+
+			expect(await paths(app, ['/a%2Fb%20c/auth/a%2Fb'])).toEqual([
+				'/a%2Fb'
+			])
+		})
+
+		it('strips an optional param only when the request has it', async () => {
+			const app = new Elysia().group('/:tenant?', (group) =>
+				group.mount('/auth', forwarded)
+			)
+
+			expect(
+				await paths(app, ['/acme/auth/sign-in', '/auth/sign-in'])
+			).toEqual(['/sign-in', '/sign-in'])
+		})
+
+		// params can't tell which segments the request has
+		it.each([
+			[
+				'a schema default',
+				(app: any) =>
+					app.guard({
+						params: t.Object({
+							tenant: t.String({ default: 'main' })
+						})
+					})
+			],
+			[
+				'a transform',
+				(app: any) =>
+					app.onTransform(({ params }: any) => {
+						params.tenant ??= 'main'
+					})
+			],
+			[
+				'a schema that drops it',
+				(app: any) => app.guard({ params: t.Object({}) })
+			]
+		])('strips an optional param next to %s', async (_, guard) => {
+			const app = guard(new Elysia()).group('/:tenant?', (group: any) =>
+				group.mount('/auth', forwarded)
+			)
+
+			expect(
+				await paths(app, [
+					'/acme/auth/sign-in/deep',
+					'/auth/sign-in/deep',
+					// a tenant whose name starts like the mounted path
+					'/authors/auth/sign-in'
+				])
+			).toEqual(['/sign-in/deep', '/sign-in/deep', '/sign-in'])
+		})
+
+		it('gives an optional param at the end of the path its segment', async () => {
+			const app = new Elysia().mount('/files/:bucket?', forwarded)
+
+			expect(
+				await paths(app, ['/files', '/files/b', '/files/b/a.png'])
+			).toEqual(['/', '/', '/a.png'])
+		})
+
+		it('lets a mounted Elysia app route below a param', async () => {
+			const auth = new Elysia().get('/sign-in', () => 'signed in')
+			const app = new Elysia().group('/:tenant', (group) =>
+				group.mount('/auth', auth.fetch)
+			)
+
+			const response = await app.handle(
+				new Request('http://localhost/umbrella/auth/sign-in')
+			)
+
+			expect([response.status, await response.text()]).toEqual([
+				200,
+				'signed in'
+			])
+		})
+
+		it('strips the same way on every request over a socket', async () => {
+			const app = new Elysia()
+				.group('/:tenant', (group) =>
+					group.mount(
+						'/auth',
+						(request) => new Response(new URL(request.url).pathname)
+					)
+				)
+				.listen(0)
+
+			try {
+				// the first request takes the JS lane, the second Bun's router
+				for (let i = 0; i < 2; i++)
+					expect(
+						await fetch(
+							`http://localhost:${app.server!.port}/acme-corporation/auth/sign-in`
+						).then((x) => x.text())
+					).toBe('/sign-in')
+			} finally {
+				await app.stop(true)
+			}
+		})
 	})
 })

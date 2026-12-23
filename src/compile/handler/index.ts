@@ -24,6 +24,7 @@ export { setCaptureHeaderShorthand } from './jit'
 import { describeRoute } from './descriptor'
 export { releaseAnalysisCaches } from './descriptor'
 import { returnedErrorClasses } from '../../handler/utils'
+import { cloneResponse } from './utils'
 import { Reconstruct } from './reconstruct'
 import type { Context } from '../../context'
 import {
@@ -527,6 +528,19 @@ function callbackErrors(
 			flattenChain(node.inner, collect)
 			flattenChain(appHook, collect)
 
+			const keyed = (n: ChainNode) => {
+				const key = (n as { key?: string }).key
+				if (key !== undefined) has.add(key)
+				return undefined
+			}
+
+			for (
+				let inner = node.combine;
+				inner && 'combine' in inner;
+				inner = inner.combine
+			)
+				flattenChain(inner.callback, keyed)
+
 			const error = flattenChain(
 				node.callback,
 				(n) =>
@@ -567,11 +581,7 @@ const htmlBundleHandler = (method: string, path: string) => () => {
 }
 
 const createMountHandler =
-	(
-		handle: (request: Request) => unknown,
-		rawRoot: string,
-		encRoot: string
-	) =>
+	(handle: (request: Request) => unknown, rawRoot: string, encRoot: string) =>
 	(c: Context) =>
 		handle(
 			new Request(
@@ -586,6 +596,42 @@ const createMountHandler =
 				c.request
 			)
 		)
+
+const escapeRegExp = (text: string) =>
+	text.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&')
+
+function mountRoot(root: string) {
+	const segments = root.replace(/\/$/, '').split('/').slice(1)
+	const lastStatic = segments.findLastIndex((segment) => segment[0] !== ':')
+
+	return new RegExp(
+		segments.reduce((pattern, segment, i) => {
+			const param = segment.indexOf(':')
+			if (param === -1)
+				return `${pattern}/(?:${escapeRegExp(segment)}|${escapeRegExp(encodeURI(segment))})(?![^/])`
+
+			const value = `/${escapeRegExp(segment.slice(0, param))}[^/]+`
+			if (!segment.endsWith('?')) return pattern + value
+
+			return `${pattern}(?:${value})?${i < lastStatic ? '?' : ''}`
+		}, '^')
+	)
+}
+
+const createParamMountHandler = (
+	handle: (request: Request) => unknown,
+	rawRoot: string
+) => {
+	const root = mountRoot(rawRoot)
+
+	return (c: Context) =>
+		handle(
+			new Request(
+				replaceUrlPath(c.request.url, c.path.replace(root, '') || '/'),
+				c.request
+			)
+		)
+}
 
 /** Whether a hook can be skipped by a native static response. */
 function isEmptyPipelineHook(hook: AnyLocalHook | undefined) {
@@ -712,7 +758,9 @@ export function compileHandler(
 		const { handle, suffixLen } = mountMeta
 		const rawRoot = suffixLen ? path.slice(0, -suffixLen) : path
 
-		handler = createMountHandler(handle, rawRoot, encodeURI(rawRoot))
+		handler = rawRoot.includes(':')
+			? createParamMountHandler(handle, rawRoot)
+			: createMountHandler(handle, rawRoot, encodeURI(rawRoot))
 	}
 
 	const reconstructed = liveOnly
@@ -768,7 +816,10 @@ export function compileHandler(
 			errorClasses?.some((C) => handler instanceof (C as any)))
 	)
 		handler = throwsOnCall(handler)
-	else if (isHTMLBundle(handler)) handler = htmlBundleHandler(method, path)
+	else if (handler instanceof Promise) {
+		const promised = handler
+		handler = async () => cloneResponse(await promised)
+	} else if (isHTMLBundle(handler)) handler = htmlBundleHandler(method, path)
 
 	// macro `handler` wrappers, latest macro first: fold so it ends outermost
 	const wrappers = hook?.handler as Function[] | undefined
@@ -786,7 +837,6 @@ export function compileHandler(
 	const isHandleFunction = typeof handler === 'function'
 	if (
 		!isHandleFunction &&
-		!(handler instanceof Promise) &&
 		!(!targetsBun() && isElysiaFile(handler)) &&
 		!declaresResponse
 	) {
@@ -799,7 +849,6 @@ export function compileHandler(
 	}
 
 	const isStaticResponse = !isHandleFunction && handler instanceof Response
-	const isPromiseHandler = !isHandleFunction && handler instanceof Promise
 
 	if (reconstructed)
 		return replayCompiledHandler(
@@ -857,8 +906,7 @@ export function compileHandler(
 		requestHooks,
 		buildValidator,
 		isHandleFunction,
-		isStaticResponse,
-		isPromiseHandler
+		isStaticResponse
 	})
 
 	return compileHandlerJit({
@@ -871,7 +919,6 @@ export function compileHandler(
 		adapter,
 		isHandleFunction,
 		isStaticResponse,
-		isPromiseHandler,
 		errorClasses,
 		state,
 		shape

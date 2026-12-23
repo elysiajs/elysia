@@ -2,10 +2,14 @@ import { Elysia, ElysiaFile, file, form, status, t } from 'elysia'
 import * as adapterUtils from 'elysia/adapter/utils'
 import * as compiled from 'elysia/compiled'
 import { trace } from 'elysia/trace'
+import { autoHead } from 'elysia/auto-head'
 import assertListenError from '../assert-listen-error.cjs'
 import assertTrace from '../assert-trace.cjs'
 import assertNullBodyStatus from '../assert-null-body-status.cjs'
+import assertReturnedFunction from '../assert-returned-function.cjs'
+import assertDefaultHeaders from '../assert-default-headers.cjs'
 import assertFormFile from '../assert-form-file.cjs'
+import assertBodyCancel from '../assert-body-cancel.cjs'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -30,6 +34,8 @@ if (!('validators' in compiled) || !('handlers' in compiled))
 assertListenError(Elysia, 'ESM')
 await assertTrace(Elysia, trace, 'ESM')
 await assertNullBodyStatus(Elysia, status, 'ESM')
+await assertReturnedFunction(Elysia, 'ESM')
+await assertDefaultHeaders(Elysia, 'ESM')
 
 const app = new Elysia().get(
 	'/',
@@ -246,6 +252,7 @@ if (openedFiles !== 2)
 
 const temp = await mkdtemp(join(tmpdir(), 'elysia-file-'))
 await assertFormFile(Elysia, file, form, status, t, temp, 'ESM')
+await assertBodyCancel(Elysia, file, form, autoHead, temp, 'ESM')
 let unhandled
 const onUnhandled = (error) => (unhandled = error)
 try {

@@ -1370,7 +1370,7 @@ export const isObject = (item: any): item is Object =>
 
 const OBJ_TAG = '[object Object]'
 
-const isClass = (v: Object) => {
+function isClass(v: Object) {
 	// built-in tag, not `v.toString()`: Date, Map, URL, typed arrays,
 	// `import * as X` ([object Module]) and Symbol.toStringTag values like
 	// [object Prisma]; plain and Object.create(null) objects read [object Object]
@@ -1416,7 +1416,15 @@ export function mergeDeep<
 		const valueIsObject = isObject(value)
 		const hasKey = key in target
 
-		if (!valueIsObject || !hasKey || isClass(value)) {
+		if (
+			!valueIsObject ||
+			!hasKey ||
+			isClass(value) ||
+			// a class instance is never merged into, or from: a plain object may
+			// only add keys to it
+			!isPlainObject(value) ||
+			!(override ? isPlainObject : isObject)(target[key])
+		) {
 			if ((override || !hasKey) && !targetFrozen)
 				try {
 					target[key as keyof typeof target] = (
@@ -1563,6 +1571,71 @@ export function isPlainObject(v: unknown): v is Record<string, unknown> {
 
 	const proto = Object.getPrototypeOf(v)
 	return proto === Object.prototype || proto === null
+}
+
+export const isRecordLike = (v: unknown): v is Record<string, unknown> =>
+	Object.prototype.toString.call(v) === '[object Object]'
+
+export function isClassInstance(v: unknown) {
+	if (!isRecordLike(v)) return false
+
+	const proto = Object.getPrototypeOf(v)
+	return (
+		proto !== null &&
+		Object.getPrototypeOf(proto) !== null &&
+		Object.hasOwn(proto, 'constructor') &&
+		typeof proto.constructor === 'function'
+	)
+}
+
+const isData = (v: unknown) => isRecordLike(v) && !isClassInstance(v)
+
+function isSameData(a: any, b: any): boolean {
+	if (Object.is(a, b)) return true
+	if (Array.isArray(a))
+		return (
+			Array.isArray(b) &&
+			a.length === b.length &&
+			a.every((item, i) => isSameData(item, b[i]))
+		)
+
+	if (!isData(a) || !isData(b)) return false
+
+	const keys = Object.keys(a)
+	return (
+		keys.length === Object.keys(b).length &&
+		keys.every((key) => Object.hasOwn(b, key) && isSameData(a[key], b[key]))
+	)
+}
+
+export const isMergeable = (a: any, b: any) =>
+	Array.isArray(a)
+		? Array.isArray(b) && a.length === b.length
+		: isData(a) && isData(b)
+
+// join objects by key, lists by item, use b if different
+export function mergeResults(a: any, b: any, input?: any): any {
+	if (!isMergeable(a, b)) return isSameData(b, input) ? a : b
+	if (Array.isArray(a))
+		return a.map((item, i) => mergeResults(item, b[i], input?.[i]))
+
+	const proto = Object.getPrototypeOf(a)
+	const merged = assignOwn(
+		// a prototype of null, or `EmptyObject`'s, stays
+		Object.create(
+			proto && Object.getPrototypeOf(proto) ? Object.prototype : proto
+		),
+		a
+	)
+	for (const key of Object.keys(b))
+		// defines an own `__proto__` as inert data
+		assignOwn(merged, {
+			[key]: Object.hasOwn(a, key)
+				? mergeResults(a[key], b[key], input?.[key])
+				: b[key]
+		})
+
+	return merged
 }
 
 export function clonePlainDecorators<T extends Record<string, unknown>>(

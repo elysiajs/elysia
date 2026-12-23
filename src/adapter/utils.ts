@@ -11,6 +11,7 @@ import {
 import {
 	defaultHeaders,
 	hasHeaderShorthand,
+	isBun,
 	skipClone,
 	StatusMap
 } from '../constants'
@@ -26,8 +27,17 @@ const setCookie = 'set-cookie' as const
 const contentTypeHeader = 'content-type' as const
 const octetStream = 'application/octet-stream' as const
 
+// header names are case-insensitive: the spelling a handler already used for `k`
+export function headerKey(h: Record<string, unknown>, k: string) {
+	if (h[k] === undefined)
+		for (const key in h)
+			if (key.length === k.length && key.toLowerCase() === k) return key
+
+	return k
+}
+
 export const hget = (h: Headers | Record<string, unknown>, k: string) =>
-	h instanceof Headers ? h.get(k) : h[k]
+	h instanceof Headers ? h.get(k) : h[headerKey(h, k)]
 
 // write a header on either shape; `soft` keeps a present key on Headers
 // and a truthy value on a plain object
@@ -39,7 +49,11 @@ export function hput(
 ) {
 	if (h instanceof Headers) {
 		if (!soft || !h.has(k)) h.set(k, v as string)
-	} else if (!soft || !h[k]) h[k] = v
+		return
+	}
+
+	const key = headerKey(h, k)
+	if (!soft || !h[key]) h[key] = v
 }
 
 export function materializeSetHeaders(set: Context['set']) {
@@ -55,6 +69,9 @@ const identityFormat = (data: string) => data
 export const isImmutableFileStatus = (status: unknown) =>
 	status === 206 || status === 304 || status === 412 || status === 416
 
+const isNullBodyStatus = (status: unknown) =>
+	status === 204 || status === 205 || status === 304
+
 export function normalizeContentType(contentType: string) {
 	if (contentType === 'application/json') return contentType
 
@@ -64,15 +81,74 @@ export function normalizeContentType(contentType: string) {
 		.toLowerCase()
 }
 
+function isResumable(request: Request, headers?: Context['set']['headers']) {
+	const validator = request.headers.get('if-range')
+	if (!validator) return true
+	if (!headers) return false
+
+	return (
+		validator === hget(headers, 'last-modified') ||
+		// weak etag !== same bytes
+		(validator === hget(headers, 'etag') && !validator.startsWith('W/'))
+	)
+}
+
+// A Node stream is safe to cancel
+// undici keeps the file open when cancelled unread and closes outside any promise
+// `Readable.toWeb` enqueues after a cancel so both end the process
+export function toWebBody(body: any) {
+	if (
+		isBun ||
+		typeof body?.pipe !== 'function' ||
+		typeof body[Symbol.asyncIterator] !== 'function' ||
+		// already read or destroyed: left for Response to refuse
+		body.readableDidRead ||
+		body.readableAborted
+	)
+		return body
+
+	// an error that finds no reader would end the process
+	body.on?.('error', () => {})
+
+	let iterator: AsyncIterator<unknown>
+
+	return new ReadableStream(
+		{
+			async pull(controller) {
+				const { done, value } = await (iterator ??=
+					body[Symbol.asyncIterator]()).next()
+
+				if (done) return controller.close()
+
+				controller.enqueue(
+					typeof value === 'string'
+						? textEncoder.encode(value)
+						: // copied as undici does
+							value instanceof Uint8Array ||
+							  value instanceof ArrayBuffer
+							? new Uint8Array(value as Uint8Array)
+							: value
+				)
+			},
+			cancel() {
+				body.destroy?.()
+			}
+		},
+		{ highWaterMark: 0 }
+	)
+}
+
 export function handleFile(
 	response: File | Blob | ElysiaFile,
 	set?: Context['set'],
 	request?: Request,
 	size = (response as File | Blob).size
 ): Response {
-	const rangeHeader = request?.headers.get('range')
-	if (rangeHeader) {
-		const match = /bytes=(\d*)-(\d*)/.exec(rangeHeader)
+	const rangeHeader =
+		(set?.status ?? 200) === 200 && request?.headers.get('range')
+
+	if (rangeHeader && isResumable(request!, set?.headers)) {
+		const match = /^bytes=(\d*)-(\d*)/i.exec(rangeHeader)
 		if (match) {
 			let start: number
 			let end: number
@@ -101,11 +177,14 @@ export function handleFile(
 
 			if ((!match[1] && !match[2]) || start >= size || start > end)
 				return rangeRes(null, 416, {
-					'content-range': `bytes */${size}`
+					'content-range': `bytes */${size}`,
+					'content-length': '0'
 				})
 
 			return rangeRes(
-				(response as any).slice(start, end + 1, response.type),
+				toWebBody(
+					(response as any).slice(start, end + 1, response.type)
+				),
 				206,
 				{
 					'accept-ranges': 'bytes',
@@ -116,7 +195,9 @@ export function handleFile(
 		}
 	}
 
-	const body = ('value' in response ? response.value : response) as Blob
+	const body = toWebBody(
+		'value' in response ? response.value : response
+	) as Blob
 	const immutable = !!set && isImmutableFileStatus(set.status)
 
 	const defaultHeader: Record<string, string> = immutable
@@ -129,7 +210,8 @@ export function handleFile(
 		return new Response(body, size ? { headers: defaultHeader } : undefined)
 
 	if (set.headers instanceof Headers) {
-		for (const key in defaultHeader) hput(set.headers, key, defaultHeader[key], 1)
+		for (const key in defaultHeader)
+			hput(set.headers, key, defaultHeader[key], 1)
 
 		if (immutable) {
 			set.headers.delete('content-length')
@@ -244,7 +326,7 @@ function cleanChunk(validator: any, chunk: any, typedSSE: boolean) {
 			: chunk
 
 	try {
-		const parsed: any = validator.From(payload, 'response', true)
+		const parsed: any = validator.EncodeFrom(payload, 'response', true)
 
 		return parsed instanceof Promise
 			? parsed.then(
@@ -365,9 +447,11 @@ export function createStreamHandler({
 						!(body instanceof Response) &&
 						!(body instanceof ReadableStream)
 					)
-						body = await (validator.mayReturnPromise
-							? validator.From(body, 'response', true)
-							: validator.EncodeFrom(body, 'response'))
+						body = await validator.EncodeFrom(
+							body,
+							'response',
+							true
+						)
 
 					if (wrapped) value.response = body
 					else value = body
@@ -377,6 +461,16 @@ export function createStreamHandler({
 			return set
 				? mapResponse(value, set, request, owned)
 				: mapCompactResponse(value, request, owned)
+		}
+
+		// Node, Deno and workerd throw on a body with such a status, which a
+		// generator sets on its first step
+		if (!isBun && set && isNullBodyStatus(set.status)) {
+			await safeReturn(sourceIterator)
+			if (generator instanceof ReadableStream)
+				generator.cancel().catch(() => {})
+
+			return new Response(null, set as ResponseInit)
 		}
 
 		// Check if stream is from a pre-formatted Response body
@@ -408,7 +502,9 @@ export function createStreamHandler({
 		set ??= { status: 200, headers: new EmptyObject() } as Context['set']
 		const headers = materializeSetHeaders(set)
 
-		if (!typedSSE) hput(headers, 'transfer-encoding', 'chunked', 1)
+		// a body is framed by its size or by chunks, never both (RFC 9112 6.2)
+		if (!typedSSE && hget(headers, 'content-length') == null)
+			hput(headers, 'transfer-encoding', 'chunked', 1)
 		hput(headers, contentTypeHeader, contentType, 1)
 		hput(headers, 'cache-control', 'no-cache', 1)
 
@@ -465,8 +561,7 @@ export function createStreamHandler({
 				return value.arrayBuffer().then((buffer) => {
 					controller.enqueue(new Uint8Array(buffer))
 				})
-			else if (value instanceof ArrayBuffer)
-				chunk = new Uint8Array(value)
+			else if (value instanceof ArrayBuffer) chunk = new Uint8Array(value)
 			else if (ArrayBuffer.isView(value))
 				chunk = new Uint8Array(
 					value.buffer,
@@ -640,10 +735,9 @@ export function handleSet(set: Context['set']) {
 		const cookie = serializeCookie(set.cookie)
 
 		if (cookie) {
-			const existing = set.headers[setCookie] as
-				| string
-				| string[]
-				| undefined
+			const key = headerKey(set.headers, setCookie)
+			const existing = set.headers[key] as string | string[] | undefined
+			if (key !== setCookie) delete set.headers[key]
 
 			if (existing) {
 				const kept = list(existing)
@@ -674,12 +768,13 @@ function applySetHeaders(
 	for (const [key, value] of setHeaders instanceof Headers
 		? setHeaders
 		: (Object.entries(setHeaders) as [string, string][]))
-		if (key === setCookie) {
+		if (key.length === 10 && key.toLowerCase() === setCookie) {
 			cookies ??= target.getSetCookie()
-			if (!cookies.includes(value)) {
-				target.append(key, value)
-				cookies.push(value)
-			}
+			for (const cookie of list(value))
+				if (!cookies.includes(cookie)) {
+					target.append(setCookie, cookie)
+					cookies.push(cookie)
+				}
 		} else if (!present.has(key)) target.set(key, value)
 }
 
@@ -766,7 +861,11 @@ export function createResponseHandler() {
 
 		let body = response.body
 
-		if (borrowed) {
+		// Node, Deno and workerd throw on a body with such a status
+		if (set && isNullBodyStatus(status)) {
+			if (!borrowed) body?.cancel().catch(() => {})
+			body = null
+		} else if (borrowed) {
 			const cloned = response.clone()
 
 			body =
@@ -927,6 +1026,8 @@ export function tee<T>(
 	let stopped = false
 	let failed = false
 	let sourceError: unknown
+	// a generator's `return` value is the response when nothing was yielded
+	let end: IteratorResult<T> = doneResult as IteratorResult<any>
 	let drainResume: (() => void) | null = null
 	let pending: Pending<T> | null = null
 
@@ -976,7 +1077,11 @@ export function tee<T>(
 			// past it
 			while (!stopped && !(result?.value instanceof ElysiaStatus)) {
 				result = await iterator.next()
-				if (result.done || stopped) break
+				if (stopped) break
+				if (result.done) {
+					end = result
+					break
+				}
 
 				// a waiting consumer takes the value directly
 				const p = takePending()
@@ -1007,7 +1112,7 @@ export function tee<T>(
 				p?.reject(sourceError)
 				finish.reject(sourceError)
 			} else {
-				p?.resolve(doneResult)
+				p?.resolve(end)
 				finish.resolve(doneResult)
 			}
 		}
@@ -1024,7 +1129,7 @@ export function tee<T>(
 		}
 
 		if (failed) return Promise.reject(sourceError)
-		if (done) return Promise.resolve(doneResult)
+		if (done) return Promise.resolve(end)
 
 		return new Promise<IteratorResult<T>>(
 			(resolve, reject) => (pending = { resolve, reject })

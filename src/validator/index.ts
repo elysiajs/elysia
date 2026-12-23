@@ -15,7 +15,12 @@ import {
 	compileMultiTypeBoxMember,
 	type CompiledMultiTypeBoxMember
 } from '../type/bridge'
-import { assignOwn, isAsyncFunction, isSingleSchema } from '../utils'
+import {
+	isAsyncFunction,
+	isMergeable,
+	isSingleSchema,
+	mergeResults
+} from '../utils'
 
 export interface ValidatorOptions {
 	app?: { ['~programId']?: ProgramId }
@@ -159,30 +164,38 @@ export abstract class Validator {
 			| null,
 		options?: ResponseValidatorOptions
 	): Map<number, Validator> | undefined {
-		const shifted = shiftSchema(schema as any, options)
-		if (!shifted) return
-		;[schema, options] = shifted
+		const members = [schema, ...(options?.schemas ?? [])]
+			.filter((member) => member != null)
+			.map((member) =>
+				toStatusBased(
+					Validator.reference(member as any, options?.models) as any
+				)
+			)
+		if (!members.length) return
 
-		schema = Validator.reference(schema as any, options?.models)
+		// a merged guard may be the only one to declare a status
+		const statuses = new Set(members.flatMap(Object.keys))
 
 		// a `Map`: a numeric key on an object allocates storage sized to it
 		return new Map(
-			Object.entries(toStatusBased(schema as any)).map(
-				([k, v]): [number, Validator] => [
-					+k,
-					v instanceof Validator
-						? v
-						: Validator.create(v as any, {
+			Array.from(statuses, (status): [number, Validator] => {
+				const [own, ...schemas] = members
+					.map((member) => member[status as any])
+					.filter(Boolean)
+
+				return [
+					+status,
+					(own as unknown) instanceof Validator
+						? (own as unknown as Validator)
+						: Validator.create(own as any, {
 								...options,
 								slot: options?.aot
-									? (`response:${k}` as ValidatorSlot)
+									? (`response:${status}` as ValidatorSlot)
 									: undefined,
-								schemas: options?.schemas
-									?.map((s) => toStatusBased(s)[k as any])
-									?.filter(Boolean)
+								schemas
 							})
 				]
-			)
+			})
 		)
 	}
 
@@ -267,8 +280,8 @@ export class StandardValidator extends Validator {
 		return syncStandard(this.#validate, value).issues ?? []
 	}
 
-	EncodeFrom(value: unknown) {
-		return this.From(value)
+	EncodeFrom(value: unknown, type?: string, allowAsync?: boolean) {
+		return this.From(value, type, allowAsync)
 	}
 
 	From(value: unknown, type?: string, allowAsync = this.isAsync): unknown {
@@ -279,7 +292,13 @@ export class StandardValidator extends Validator {
 export class MultiValidator extends Validator {
 	override isAsync = false
 
-	#schemas: (CompiledMultiTypeBoxMember | StandardSchemaV1Like)[]
+	// for the query parser: which keys a TypeBox member takes as an array
+	schema?: { allOf: TSchema[] }
+
+	#members: (CompiledMultiTypeBoxMember | StandardValidator)[] = []
+
+	// the member that checks the route's own schema
+	#own = 0
 
 	constructor(
 		schema: TSchema | StandardSchemaV1Like,
@@ -287,91 +306,53 @@ export class MultiValidator extends Validator {
 	) {
 		super()
 
-		let typeboxObjects: TSchema[] | undefined
-		const schemas = [schema].concat(options.schemas!) as (
-			| TSchema
-			| StandardSchemaV1Like
-			| CompiledMultiTypeBoxMember
-		)[]
-
-		const compile = (target: TSchema | TSchema[]) => {
-			const member = compileMultiTypeBoxMember(target, options, (s, o) =>
+		const objects: TSchema[] = []
+		const compile = (schemas: TSchema[]) =>
+			compileMultiTypeBoxMember(schemas, options, (s, o) =>
 				Validator.create(s, o)
 			)
-			if (member.isAsync) this.isAsync = true
-			return member
-		}
 
-		for (let i = 0; i < schemas.length; i++) {
-			const current = schemas[i]
-			const isTypeBox = '~kind' in current
-
-			if (!isTypeBox && !('~standard' in current))
-				throw new Error(UNSUPPORTED_SCHEMA)
-
-			if (isTypeBox) {
-				if (current['~kind'] === 'Object') {
-					;(typeboxObjects ??= []).push(current as TSchema)
-					schemas.splice(i--, 1)
-				} else schemas[i] = compile(current as TSchema)
-			} else {
-				this.mayReturnPromise = true
-				if (isAsyncStandardSchema(current as StandardSchemaV1Like))
-					this.isAsync = true
-			}
-		}
-
-		if (typeboxObjects) schemas.push(compile(typeboxObjects))
-
-		this.#schemas = schemas as (
-			| CompiledMultiTypeBoxMember
+		for (const current of [schema, ...options.schemas!] as (
+			| TSchema
 			| StandardSchemaV1Like
-		)[]
-	}
+		)[])
+			if ('~kind' in current)
+				if (current['~kind'] === 'Object') objects.push(current)
+				else this.#members.push(compile([current]))
+			else if ('~standard' in current) {
+				this.mayReturnPromise = true
+				this.#members.push(new StandardValidator(current))
+			} else throw new Error(UNSUPPORTED_SCHEMA)
 
-	static #merge(
-		snapshot: Record<string, unknown> | unknown[] | undefined,
-		result: any
-	): Record<string, unknown> | unknown[] {
-		if (snapshot === undefined) return result
-		if (Array.isArray(snapshot) && Array.isArray(result)) {
-			snapshot.push(...result)
-			return snapshot
+		if (objects.length) {
+			if (objects[0] === schema) this.#own = this.#members.length
+			this.#members.push(compile(objects))
 		}
 
-		if (typeof snapshot === 'object' && typeof result === 'object')
-			// an own `__proto__` would reparent the snapshot — `assignOwn`
-			// defines it as inert data instead
-			return assignOwn(snapshot, result)
+		this.isAsync = this.#members.some((member) => member.isAsync)
 
-		throw new Error('Unable to merged value with different type')
+		if (options.slot === 'query')
+			this.schema = {
+				allOf: this.#members.flatMap((member) =>
+					'schema' in member ? member.schema : []
+				)
+			}
 	}
 
 	Check(value: unknown): boolean {
-		return this.#schemas.every((v) =>
-			'~standard' in v
-				? !syncStandard((v['~standard'] as any).validate, value).issues
-				: v.check(value)
-		)
+		return this.#members.every((member) => member.Check(value as never))
 	}
 
 	Errors(value: unknown): TLocalizedValidationError[] {
-		const errors: TLocalizedValidationError[] = []
-
-		for (const schema of this.#schemas)
-			if ('~standard' in schema) {
-				const issues = syncStandard(
-					(schema['~standard'] as any).validate,
-					value
-				).issues
-				if (issues) errors.push(...issues)
-			} else errors.push(...schema.errors(value))
-
-		return errors
+		return this.#members.flatMap((member) => member.Errors(value))
 	}
 
-	EncodeFrom(value: unknown) {
-		return this.From(value)
+	EncodeFrom(
+		value: unknown,
+		type?: string,
+		allowAsync = this.isAsync
+	): MaybePromise<unknown> {
+		return this.#run('EncodeFrom', value, 0, undefined, type, allowAsync)
 	}
 
 	From(
@@ -379,53 +360,52 @@ export class MultiValidator extends Validator {
 		type?: string,
 		allowAsync = this.isAsync
 	): MaybePromise<unknown> {
-		return this.#fromLoop(value, 0, undefined, type, allowAsync)
+		return this.#run('From', value, 0, undefined, type, allowAsync)
 	}
 
-	#fromLoop(
+	#run(
+		direction: 'From' | 'EncodeFrom',
 		value: unknown,
 		start: number,
-		snapshot: Record<string, unknown> | unknown[] | undefined,
-		type?: string,
-		allowAsync = this.isAsync
+		merged: unknown,
+		type: string | undefined,
+		allowAsync: boolean
 	): MaybePromise<unknown> {
-		for (let i = start; i < this.#schemas.length; i++) {
-			const validator = this.#schemas[i]
-			let next: unknown
-			let pending: boolean
+		for (let i = start; i < this.#members.length; i++) {
+			const member = this.#members[i]
+			if (member.isAsync && !allowAsync) throw asyncStandardSchemaError()
 
-			if ('~standard' in validator) {
-				next = runStandard(
-					(validator['~standard'] as any).validate,
-					value,
-					type,
-					allowAsync
-				)
-				pending = next instanceof Promise
-			} else {
-				if (validator.isAsync && !allowAsync)
-					throw asyncStandardSchemaError()
+			const result: unknown = member[direction](
+				value as never,
+				type,
+				allowAsync
+			)
 
-				next = validator.from(value, this.#schemas.length > 1, type)
-				pending = validator.isAsync
-			}
-
-			if (pending)
-				return (next as Promise<unknown>).then(
-					// eslint-disable-next-line sonarjs/function-inside-loop
-					(result) =>
-						this.#fromLoop(
-							value,
-							i + 1,
-							MultiValidator.#merge(snapshot, result),
-							type,
-							allowAsync
-						)
+			if (result instanceof Promise)
+				// eslint-disable-next-line sonarjs/function-inside-loop
+				return result.then((settled) =>
+					this.#run(
+						direction,
+						value,
+						i + 1,
+						this.#merge(merged, settled, i),
+						type,
+						allowAsync
+					)
 				)
 
-			snapshot = MultiValidator.#merge(snapshot, next)
+			merged = this.#merge(merged, result, i)
 		}
 
-		return snapshot!
+		return merged
+	}
+
+	// where results can't merge, the handler gets what the route's own schema
+	// returned
+	#merge(merged: unknown, result: unknown, index: number) {
+		if (index && isMergeable(merged, result))
+			return mergeResults(merged, result)
+
+		return index === 0 || index === this.#own ? result : merged
 	}
 }

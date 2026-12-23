@@ -72,16 +72,31 @@ describe('WebSocket upgrade before listen() publishes', () => {
 					.use(websocket())
 					.macro({ tight: { maxPayloadLength: 8 } as any })
 					.ws('/ws', { tight: true, message })
+		],
+		[
+			'listen()',
+			(message: () => void) =>
+				new Elysia().use(websocket()).ws('/ws', { message }),
+			{ port: 0, websocket: { maxPayloadLength: 8 } }
+		],
+		[
+			// the outermost call wins, as in 1.x
+			'listen() over websocket() and .ws()',
+			(message: () => void) =>
+				new Elysia()
+					.use(websocket({ maxPayloadLength: 1024 }))
+					.ws('/ws', { maxPayloadLength: 1024, message }),
+			{ port: 0, websocket: { maxPayloadLength: 8 } }
 		]
-	])(
+	] as [string, (message: () => void) => any, any?][])(
 		'holds a parked socket to the maxPayloadLength from %s',
-		async (_, plugin) => {
+		async (_, plugin, listenOptions = 0) => {
 			let received = 0
 			const started = Promise.withResolvers<void>()
 			const app = new Elysia()
 				.use(plugin(() => received++))
 				.onStart(() => started.promise)
-				.listen(0)
+				.listen(listenOptions)
 
 			const ws = await parkUpgrade(app)
 			started.resolve()

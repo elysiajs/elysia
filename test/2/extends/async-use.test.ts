@@ -224,3 +224,150 @@ describe('.use() with asynchronous plugins', () => {
 		await expect(app.modules).resolves.toBeUndefined()
 	})
 })
+
+// A gate plugin registered first must cover the routes of every plugin
+// registered after it, also when the gate itself still waits for a plugin of
+// its own (keys, a database)
+describe('async plugins land in registration order', () => {
+	const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
+
+	const gate = (app: Elysia) =>
+		app.onBeforeHandle('global', ({ status }) => status(401, 'gate'))
+
+	// an auth instance that is still loading its keys
+	const pendingAuth = () =>
+		gate(
+			new Elysia().use(async (app) => {
+				await sleep(5)
+				return app.decorate('keys', 'loaded')
+			})
+		)
+
+	const admin = () => new Elysia().get('/admin', () => 'SECRET')
+
+	// a deadlock fails the test instead of stalling the run
+	const settled = (app: Elysia) =>
+		Promise.race([
+			app.modules.then(
+				() => 'settled',
+				() => 'rejected'
+			),
+			sleep(500).then(() => 'hangs')
+		])
+
+	const shapes: Record<string, () => unknown> = {
+		'a promise of a pending instance': () => Promise.resolve(pendingAuth()),
+		'an import of a pending instance': () =>
+			Promise.resolve({ default: pendingAuth() }),
+		'an async function returning a pending instance': () => async () =>
+			pendingAuth(),
+		'an import of an async plugin function': () =>
+			Promise.resolve({
+				default: async (app: Elysia) => {
+					await sleep(5)
+					return gate(app)
+				}
+			}),
+		'an import of an async function returning an instance': () =>
+			Promise.resolve({
+				default: async () => {
+					await sleep(5)
+					return gate(new Elysia())
+				}
+			})
+	}
+
+	for (const [name, auth] of Object.entries(shapes))
+		it(`${name} gates a plugin registered after it`, async () => {
+			const app = new Elysia()
+				.use(auth() as any)
+				.use(Promise.resolve(admin()))
+
+			expect(await settled(app)).toBe('settled')
+
+			const response = await app.handle('/admin')
+			expect([response.status, await response.text()]).toEqual([
+				401,
+				'gate'
+			])
+		})
+
+	it('gates a later import over a socket without awaiting app.modules', async () => {
+		const app = new Elysia()
+			.use(Promise.resolve({ default: pendingAuth() }))
+			.use(Promise.resolve({ default: admin() }))
+			.listen(0)
+
+		try {
+			const url = `http://localhost:${app.server!.port}/admin`
+
+			// the first request takes the JS lane, the second Bun's router
+			for (let i = 0; i < 2; i++) {
+				const response = await fetch(url)
+				expect([response.status, await response.text()]).toEqual([
+					401,
+					'gate'
+				])
+			}
+		} finally {
+			await app.stop(true)
+		}
+	})
+
+	it('keeps the order through three nested levels', async () => {
+		const deepest = new Elysia().get('/z', () => 'z')
+		const middle = new Elysia()
+			.use(Promise.resolve(deepest))
+			.get('/x', () => 'x')
+		const outer = new Elysia().use(Promise.resolve(middle))
+
+		const app = new Elysia()
+			.use(Promise.resolve(outer))
+			.use(Promise.resolve(new Elysia().get('/y', () => 'y')))
+
+		expect(await settled(app)).toBe('settled')
+		expect(app.routes.map((route) => route.path)).toEqual([
+			'/x',
+			'/z',
+			'/y'
+		])
+	})
+
+	it('settles when an imported plugin function awaits app.modules', async () => {
+		const app = new Elysia()
+			.use(
+				Promise.resolve({
+					default: async (app: Elysia) => {
+						await app.modules
+						return app.get('/x', () => 'x')
+					}
+				})
+			)
+			.use(Promise.resolve(new Elysia().get('/y', () => 'y')))
+
+		expect(await settled(app)).toBe('settled')
+		expect(app.routes.map((route) => route.path)).toEqual(['/x', '/y'])
+	})
+
+	it('fails closed when a nested plugin rejects', async () => {
+		const orig = console.error
+		console.error = () => {}
+
+		try {
+			const app = new Elysia()
+				.use(
+					Promise.resolve(
+						new Elysia().use(Promise.reject(new Error('db down')))
+					)
+				)
+				.use(Promise.resolve(admin()))
+
+			expect(await settled(app)).toBe('rejected')
+
+			const response = await app.fetch(new Request('http://e.ly/admin'))
+			expect(response.status).toBe(500)
+		} finally {
+			console.error = orig
+		}
+	})
+})

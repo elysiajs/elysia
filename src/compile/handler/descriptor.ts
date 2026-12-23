@@ -34,7 +34,7 @@ import {
 import type { AnyLocalHook, AppHook, MaybeArray } from '../../types'
 
 export interface RouteDescriptor {
-	handlerKind: 'function' | 'response' | 'promise' | 'static-value'
+	handlerKind: 'function' | 'response' | 'static-value'
 	async: boolean
 	/**
 	 * `async` only on a maybe-promise: compiled as a sync route that hands
@@ -114,7 +114,6 @@ export interface DescribeRouteInput {
 	buildValidator: () => RouteValidator<any> | undefined
 	isHandleFunction: boolean
 	isStaticResponse: boolean
-	isPromiseHandler: boolean
 }
 
 // Lives here, not in base, so strip mode's descriptor stub keeps sucrose tree-shakeable
@@ -198,8 +197,7 @@ export function describeRoute(input: DescribeRouteInput): RouteCompileState {
 		requestHooks,
 		buildValidator,
 		isHandleFunction,
-		isStaticResponse,
-		isPromiseHandler
+		isStaticResponse
 	} = input
 
 	const vali = buildValidator()
@@ -392,9 +390,7 @@ export function describeRoute(input: DescribeRouteInput): RouteCompileState {
 		? 'function'
 		: isStaticResponse
 			? 'response'
-			: isPromiseHandler
-				? 'promise'
-				: 'static-value'
+			: 'static-value'
 
 	const writesSet =
 		inference.cookie ||

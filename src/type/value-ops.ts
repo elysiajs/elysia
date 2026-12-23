@@ -21,6 +21,7 @@ import type {
 	HasCodec as HasCodecType
 } from 'typebox/value'
 
+import { isClassInstance, mergeResults } from '../utils'
 import { loadTypeNamespace } from './typebox-type'
 
 export { Build, SchemaCompile }
@@ -54,6 +55,17 @@ const setOwn = (obj: Record<string, any>, k: string, v: any) =>
 			})
 		: (obj[k] = v)
 const keysOf = Object.getOwnPropertyNames
+
+// what a class instance is served as: its fields, and the getters a schema names
+function toPlain(instance: any, props: Record<string, any> | undefined) {
+	const plain = { ...instance }
+	if (props)
+		for (const k of keysOf(props))
+			if (!hasOwn(plain, k) && k in instance && !(k in Object.prototype))
+				plain[k] = instance[k]
+	return plain
+}
+
 const isRefLike = (s: any) => isObj(s) && isStr(s.$ref)
 
 const deref = (
@@ -113,24 +125,6 @@ const w2 = (fn: (c: any, t: any) => any) =>
 		return arguments.length === 2 ? fn(a, b) : fn(EMPTY_CTX, a)
 	}
 
-function deepEqual(a: unknown, b: unknown): boolean {
-	if (a === b) return true
-	if (isArr(a))
-		return (
-			isArr(b) &&
-			a.length === b.length &&
-			a.every((v, i) => deepEqual(v, b[i]))
-		)
-	if (isPlainObj(a) && isPlainObj(b)) {
-		const ka = keysOf(a)
-		return (
-			ka.length === keysOf(b).length &&
-			ka.every((k) => deepEqual(a[k], b[k]))
-		)
-	}
-	return false
-}
-
 class ValueAssertError extends Error {
 	constructor(source: string, value: unknown, errors: unknown[]) {
 		super(source)
@@ -141,82 +135,8 @@ class ValueAssertError extends Error {
 }
 
 // ------------------------------------------------------------------
-// Intersect flattening & UnionPrioritySort
+// UnionPrioritySort
 // ------------------------------------------------------------------
-
-function collectIntersectObjects(
-	ctx: Record<string, any>,
-	nodes: any[],
-	out: any[],
-	seen: Set<string>
-): boolean {
-	for (let m of nodes) {
-		let cur = ctx
-		while (isRefLike(m)) {
-			if (seen.has(m.$ref)) return false
-			const r = deref(cur, m)
-			if (!r) return false
-			seen.add(m.$ref)
-			;[cur, m] = r
-		}
-		if (isIntersect(m)) {
-			if (!collectIntersectObjects(cur, m.allOf, out, seen)) return false
-		} else if (isObject(m)) out.push(m)
-		else return false
-	}
-	return true
-}
-
-function evaluateIntersect(
-	ctx: Record<string, any>,
-	type: any,
-	reinterpret: boolean
-): any {
-	const objs: any[] = []
-	const hasUp = reinterpret && 'unevaluatedProperties' in type
-	if (
-		type.allOf.length &&
-		collectIntersectObjects(ctx, type.allOf, objs, new Set())
-	) {
-		if (objs.length === 1)
-			return hasUp
-				? assign(objs[0], {
-						additionalProperties: type.unevaluatedProperties
-					})
-				: objs[0]
-
-		const properties: Record<string, any> = {}
-		const req = new Set<string>()
-		let overlap = false
-		for (const obj of objs) {
-			for (const k of keysOf(obj.properties)) {
-				if (hasOwn(properties, k)) {
-					overlap = true
-					break
-				}
-				setOwn(properties, k, obj.properties[k])
-			}
-			if (overlap) break
-			if (isArr(obj.required)) for (const r of obj.required) req.add(r)
-		}
-		if (!overlap) {
-			const merged: Record<string, any> = { type: 'object', properties }
-			if (req.size) merged.required = [...req]
-			if (hasUp) merged.additionalProperties = type.unevaluatedProperties
-			return Object.defineProperty(merged, '~kind', {
-				value: 'Object',
-				writable: true,
-				configurable: true
-			})
-		}
-	}
-	const tb = loadTypeNamespace().type
-	// Instantiate is full TypeBox only, and a no-op without refs to resolve
-	const ev = tb.Evaluate(keysOf(ctx).length ? tb.Instantiate(ctx, type) : type)
-	return hasUp && isObject(ev)
-		? assign(ev, { additionalProperties: type.unevaluatedProperties })
-		: ev
-}
 
 function mapValues(
 	obj: Record<string, any>,
@@ -289,7 +209,8 @@ function deepClone(v: any): any {
 		return v
 	const out: Record<PropertyKey, any> = {}
 	const isSchema = '~kind' in v || '~unsafe' in v
-	for (const k of keysOf(v)) {
+	// a hidden field of a value must not come out enumerable, so serialized
+	for (const k of isSchema ? keysOf(v) : Object.keys(v)) {
 		if (isUnsafeKey(k)) continue
 		if (isSchema) {
 			const d = Object.getOwnPropertyDescriptor(v, k)!
@@ -373,16 +294,22 @@ function defaultWalk(ctx: Record<string, any>, type: any, value: any): any {
 		return r ? defaultWalk(r[0], r[1], def) : def
 	}
 	if (isIntersect(type))
-		return defaultWalk(ctx, evaluateIntersect(ctx, type, false), def)
+		return type.allOf.reduce(
+			(v: any, member: any) => defaultWalk(ctx, member, v),
+			def
+		)
 	if (isObject(type)) {
-		if (!isObj(def)) return def
+		if (!isPlainObj(def)) return def
 		const props = type.properties
 		const known = keysOf(props)
 		for (const k of known) {
 			const p = props[k]
-			const v = defaultWalk(ctx, p, def[k])
+			// an inherited `constructor` or `toString` was not sent. Any other
+			// inherited member may be a class getter, which is a value
+			const sent = hasOwn(def, k) || !(k in Object.prototype)
+			const v = defaultWalk(ctx, p, sent ? def[k] : undefined)
 			if (v !== undefined || (!isOptional(p) && 'default' in p))
-				def[k] = v
+				setOwn(def, k, v)
 		}
 		if (isObj(type.additionalProperties)) {
 			const set = new Set(known)
@@ -427,6 +354,31 @@ export const Default: typeof DefaultType = w3(defaultWalk)
 // Clean
 // ------------------------------------------------------------------
 
+// Keeps what any member declares. One that takes everything declares nothing
+function cleanIntersect(ctx: Record<string, any>, type: any, value: any) {
+	const members = type.allOf.filter(
+		(member: any) =>
+			member['~kind'] !== 'Any' && member['~kind'] !== 'Unknown'
+	)
+	if (!members.length) return value
+
+	const cleaned = members
+		.map((member: any) => cleanWalk(ctx, member, value))
+		.reduce((a: any, b: any) => mergeResults(a, b, value))
+
+	const rest = type.unevaluatedProperties
+	if (rest && isPlainObj(value))
+		for (const k of Object.keys(value))
+			if (
+				!hasOwn(cleaned, k) &&
+				(rest === true || SchemaCheck(ctx, rest, value[k]))
+			)
+				setOwn(cleaned, k, cleanWalk(ctx, rest, value[k]))
+
+	return cleaned
+}
+
+// Never writes to `value`: a response is the handler's own object
 function cleanWalk(ctx: Record<string, any>, type: any, value: any): any {
 	if (!isObj(type)) return value
 	if (isArray(type))
@@ -435,40 +387,45 @@ function cleanWalk(ctx: Record<string, any>, type: any, value: any): any {
 		const r = deref(ctx, type)
 		return r ? cleanWalk(r[0], r[1], value) : value
 	}
-	if (isIntersect(type))
-		return cleanWalk(ctx, evaluateIntersect(ctx, type, true), value)
+	if (isIntersect(type)) return cleanIntersect(ctx, type, value)
 	if (isObject(type) || isRecord(type)) {
 		if (!isPlainObj(value)) return value
 		const ap = type.additionalProperties
 		const props = isObject(type) ? type.properties : undefined
 		const patterns = props ? undefined : getPatterns(type)
-		for (const k of keysOf(value)) {
+		const cleaned: Record<string, any> = {}
+		let changed = isClassInstance(value)
+		if (changed) value = toPlain(value, props)
+		for (const k of Object.keys(value)) {
 			const sub = props
 				? hasOwn(props, k) && isObj(props[k])
 					? props[k]
 					: undefined
 				: matchPattern(patterns!, k)
-			if (sub) value[k] = cleanWalk(ctx, sub, value[k])
-			else if (
-				ap === true ||
-				(isObj(ap) && SchemaCheck(ctx, ap, value[k]))
-			)
-				value[k] = cleanWalk(ctx, ap, value[k])
-			else delete value[k]
+			if (
+				!sub &&
+				ap !== true &&
+				!(isObj(ap) && SchemaCheck(ctx, ap, value[k]))
+			) {
+				changed = true
+				continue
+			}
+			const v = cleanWalk(ctx, sub ?? ap, value[k])
+			if (v !== value[k]) changed = true
+			setOwn(cleaned, k, v)
 		}
-		return value
+		return changed ? cleaned : value
 	}
-	if (isTuple(type)) {
-		if (!isArr(value)) return value
-		const len = Math.min(value.length, type.items.length)
-		for (let i = 0; i < len; i++)
-			value[i] = cleanWalk(ctx, type.items[i], value[i])
-		return value.length > len ? value.slice(0, len) : value
-	}
+	if (isTuple(type))
+		return isArr(value)
+			? value
+					.slice(0, type.items.length)
+					.map((v, i) => cleanWalk(ctx, type.items[i], v))
+			: value
 	const variants = unionVariants(type)
 	if (variants)
 		for (const s of variants) {
-			const cleaned = cleanWalk(ctx, s, deepClone(value))
+			const cleaned = cleanWalk(ctx, s, value)
 			if (SchemaCheck(ctx, s, cleaned)) return cleaned
 		}
 	return value
@@ -600,7 +557,10 @@ function convertWalk(ctx: Record<string, any>, type: any, value: any): any {
 		return r ? convertWalk(r[0], r[1], value) : value
 	}
 	if (isIntersect(type))
-		return convertWalk(ctx, evaluateIntersect(ctx, type, false), value)
+		return type.allOf.reduce(
+			(v: any, member: any) => convertWalk(ctx, member, v),
+			value
+		)
 	if (isObject(type) || isRecord(type)) {
 		if (!isPlainObj(value)) return value
 		const props = isObject(type) ? type.properties : undefined
@@ -700,16 +660,22 @@ function codecWalk(
 			)
 	} else if (isIntersect(type)) {
 		if (type.allOf.length) {
-			const interiors = type.allOf.map((s: any) =>
-				codecWalk(isDecode, ctx, s, cleanWalk(ctx, s, deepClone(out)))
-			)
-			out = interiors.every(isPlainObj)
-				? Object.assign({}, ...interiors)
-				: (interiors.find((x: unknown) => !deepEqual(out, x)) ?? out)
+			const input = out
+			out = type.allOf
+				.map((s: any) =>
+					codecWalk(
+						isDecode,
+						ctx,
+						s,
+						cleanWalk(ctx, s, deepClone(input))
+					)
+				)
+				.reduce((a: any, b: any) => mergeResults(a, b, input))
 		}
 	} else if (isObject(type)) {
 		if (!isPlainObj(out)) return out
 		const props = type.properties
+		if (isClassInstance(out)) out = toPlain(out, props)
 		for (const k of keysOf(props)) {
 			const prop = props[k]
 			if (
@@ -721,6 +687,7 @@ function codecWalk(
 		}
 	} else if (isRecord(type)) {
 		if (!isPlainObj(out)) return out
+		if (isClassInstance(out)) out = toPlain(out, undefined)
 		const patterns = getPatterns(type)
 		for (const k of keysOf(out)) {
 			const m = matchPattern(patterns, k)
@@ -800,7 +767,9 @@ function createWalk(ctx: Record<string, any>, type: any): any {
 		return createWalk(r[0], r[1])
 	}
 	if (isIntersect(type))
-		return createWalk(ctx, evaluateIntersect(ctx, type, false))
+		return type.allOf
+			.map((member: any) => createWalk(ctx, member))
+			.reduce((a: any, b: any) => mergeResults(a, b), undefined)
 	if (isObject(type)) {
 		const out: Record<string, unknown> = {}
 		if (isArr(type.required))

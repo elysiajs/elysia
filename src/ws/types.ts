@@ -2,6 +2,7 @@ import type { AnyElysia } from '../base'
 import type { Context } from '../context'
 import type { WSConnectionData } from './context'
 import type {
+	AppHook,
 	BaseMacro,
 	DocumentDecoration,
 	ErrorHandler,
@@ -337,6 +338,18 @@ export type WSMatcher = (
 	method: string
 ) => MaybePromise<Response> | undefined
 
+/** Schedules `afterResponse` of an upgrade answered with HTTP. */
+export type WSAfterResponse = (
+	context: Context,
+	status?: number,
+	afterResponses?: AppHook['afterResponse'] | null
+) => void
+
+export type WSUpgradeHandler = (
+	context: Context,
+	afterResponse?: WSAfterResponse
+) => Promise<Response | undefined> | Response | undefined
+
 /**
  * Runtime WebSocket capability provider, an immutable module-level singleton
  * produced by `elysia/websocket` and stored on `~ext.capability.ws.provider`.
@@ -352,9 +365,7 @@ export interface WSCapability {
 		route: InternalRoute,
 		app: AnyElysia
 	): [
-		fetch: (
-			context: Context
-		) => Promise<Response | undefined> | Response | undefined,
+		fetch: WSUpgradeHandler,
 		options: Partial<WebSocketHandler<any>>
 	]
 	buildGlobalWSHandler(): WebSocketHandler<any>

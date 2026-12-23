@@ -19,6 +19,33 @@ const expectNoSentinelLeak = (body: string) => {
 	expect(body).not.toContain('{"code"')
 }
 
+describe('an error hook of a request no route ran for', () => {
+	const app = () =>
+		new Elysia()
+			.onRequest(({ request }) => {
+				if (request.url.endsWith('/throw')) throw new Error('early')
+			})
+			.onError(({ headers, set }) => {
+				set.headers['x-request-id'] = headers['x-request-id']
+			})
+			.get('/', () => 'hi')
+
+	// `headers` is typed as always there, reading it made each 404 a 500
+	it.each([
+		['/missing', 404],
+		['/throw', 500]
+	])('reads the request headers of %s', async (path, status) => {
+		const response = await app().handle(
+			new Request(`http://localhost${path}`, {
+				headers: { 'X-Request-Id': 'r1' }
+			})
+		)
+
+		expect(response.status).toBe(status)
+		expect(response.headers.get('x-request-id')).toBe('r1')
+	})
+})
+
 describe('NotFound miss sentinel', () => {
 	it('plain miss with no hooks returns the byte-identical cached 404', async () => {
 		const app = new Elysia().get('/', () => 'hi')

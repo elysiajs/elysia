@@ -72,6 +72,23 @@ function formatAttr(label: string, val: string | undefined) {
 	return `; ${label}=${val}`
 }
 
+// a misspelled SameSite would send the cookie without its protection
+function formatKeyword(
+	label: string,
+	keywords: Record<string, string>,
+	val: unknown
+) {
+	if (!val) return ''
+
+	const keyword = keywords[String(val).toLowerCase()]
+	if (!keyword)
+		throw new InvalidCookie(
+			`Invalid cookie ${label} ${JSON.stringify(val)}.`
+		)
+
+	return `; ${label}=${keyword}`
+}
+
 export function serialize(
 	name: string,
 	value: string = '',
@@ -99,20 +116,25 @@ export function serialize(
 
 	str += formatAttr('Domain', options.domain) + formatAttr('Path', options.path)
 
-	if (options.expires) str += '; Expires=' + options.expires.toUTCString()
+	const expires = options.expires
+	if (expires) {
+		if (Number.isNaN(+expires))
+			throw new InvalidCookie('Invalid cookie Expires.')
+
+		str += '; Expires=' + expires.toUTCString()
+	}
 
 	if (options.httpOnly) str += '; HttpOnly'
 	if (options.secure) str += '; Secure'
 	if (options.partitioned) str += '; Partitioned'
 
-	const priority = options.priority && PRIORITIES[options.priority]
-	if (priority) str += '; Priority=' + priority
-
-	const sameSite =
-		options.sameSite === true
-			? 'Strict'
-			: options.sameSite && SAMESITES[options.sameSite]
-	if (sameSite) str += '; SameSite=' + sameSite
-
-	return str
+	return (
+		str +
+		formatKeyword('Priority', PRIORITIES, options.priority) +
+		formatKeyword(
+			'SameSite',
+			SAMESITES,
+			options.sameSite === true ? 'strict' : options.sameSite
+		)
+	)
 }

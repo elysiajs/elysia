@@ -14,6 +14,7 @@
 
 import { describe, expect, it } from 'bun:test'
 import { Elysia, status, t } from '../../src'
+import { websocket } from '../../src/plugin/websocket'
 import {
 	aotReconstructHandle,
 	jitHandle,
@@ -22,6 +23,7 @@ import {
 	type Define,
 	type LaneFactory
 } from '../differential/lanes'
+import { newWebsocket, wsClosed, wsMessage, wsOpen } from '../ws/utils'
 
 class MyError extends Error {
 	readonly kind = 'my-error'
@@ -392,8 +394,8 @@ describe('after-use hooks and plugin deduplication', () => {
 			.onBeforeHandle(tagged(tag))
 			.get(path, () => tag)
 
-	const P = (tag: string, child: any) =>
-		new Elysia()
+	const P = (tag: string, child: any, prefix?: string) =>
+		new Elysia(prefix ? { prefix } : undefined)
 			.onBeforeHandle(tagged(`${tag}-before`))
 			.use(child)
 			.onBeforeHandle(tagged(`${tag}-after`))
@@ -505,6 +507,88 @@ describe('after-use hooks and plugin deduplication', () => {
 				'/g0': [],
 				'/g': ['R-global']
 			}
+		],
+		[
+			// A prefixed controller uses a named plugin for what it carries,
+			// the app uses it for its routes. Nothing serves `/r` yet: the
+			// second use registers it, and R's hook still runs once
+			'(g) G.use(P(/v1).use(R named)).use(R named): the other path is registered',
+			(root) => {
+				const r = R('R')
+				return root.use(P('P', r, '/v1')).use(r)
+			},
+			['GET /v1/r [P-before, R-own]', 'GET /r(R) [R-own]'],
+			{ '/v1/r': ['P-before', 'R-own'], '/r': ['R-own'] }
+		],
+		[
+			// Only the copy a child brought is kept. G's own route on the
+			// path is followed by R's, as when no child used R before
+			"(h) G's own route on R's path, then as (g)",
+			(root) => {
+				const r = R('R')
+				return root
+					.get('/r', () => 'own')
+					.use(P('P', r, '/v1'))
+					.use(r)
+			},
+			['GET /r []', 'GET /v1/r [P-before, R-own]', 'GET /r(R) [R-own]'],
+			{ '/r': ['R-own'] }
+		],
+		[
+			'(h) control: the same with no child using R',
+			(root) => root.get('/r', () => 'own').use(R('R')),
+			['GET /r []', 'GET /r(R) [R-own]'],
+			{ '/r': ['R-own'] }
+		],
+		[
+			// The copy that came through P runs P's hooks. A second copy,
+			// registered later, would serve without them
+			'(i) another instance of named R, its routes from a sub-plugin and a group',
+			(root) => {
+				const r = () =>
+					new Elysia({ name: 'R' })
+						.use(new Elysia().get('/s', () => 's'))
+						.group('/g', (g) => g.get('/x', () => 'x'))
+
+				return root.use(P('P', r())).use(r())
+			},
+			['GET /s [P-before]', 'GET /g/x [P-before]'],
+			{ '/s': ['P-before'], '/g/x': ['P-before'] }
+		],
+		[
+			'(i) the same below a prefix: every route is registered once more',
+			(root) => {
+				const r = () =>
+					new Elysia({ name: 'R' })
+						.use(new Elysia().get('/s', () => 's'))
+						.group('/g', (g) => g.get('/x', () => 'x'))
+
+				return root.use(P('P', r(), '/v1')).use(r())
+			},
+			[
+				'GET /v1/s [P-before]',
+				'GET /v1/g/x [P-before]',
+				'GET /s(R) []',
+				'GET /g/x(R) []'
+			],
+			{ '/v1/s': ['P-before'], '/s': [], '/g/x': [] }
+		],
+		[
+			'(j) two prefixed children, then the root, twice',
+			(root) => {
+				const r = R('R')
+				return root
+					.use(P('P1', r, '/a'))
+					.use(P('P2', r, '/b'))
+					.use(r)
+					.use(r)
+			},
+			[
+				'GET /a/r [P1-before, R-own]',
+				'GET /b/r [P2-before, R-own]',
+				'GET /r(R) [R-own]'
+			],
+			{ '/a/r': ['P1-before', 'R-own'], '/r': ['R-own'] }
 		]
 	]
 
@@ -525,4 +609,86 @@ describe('after-use hooks and plugin deduplication', () => {
 				).toEqual(served)
 			})
 	}
+})
+
+// One named plugin carries an auth handler and its macro. A prefixed
+// controller uses it for the macro, the app uses it for the routes: the order
+// of the two `.use()` must not decide whether sign-in exists
+describe('a named plugin a prefixed child used first, then the app', () => {
+	const auth = () =>
+		new Elysia({ name: 'auth' })
+			.mount('/auth', () => new Response('auth handler'))
+			.get('/me', () => 'me')
+			.macro({ user: { beforeHandle() {} } })
+
+	const users = () =>
+		new Elysia({ prefix: '/users' }).use(auth()).get('/list', () => 'list')
+
+	for (const lane of lanes)
+		it(`serves the plugin's routes and its mount (${lane.id})`, async () => {
+			const paths = ['/auth/sign-in', '/me', '/users/me', '/users/list']
+			const served = await serve(
+				lane,
+				(root) => root.use(users()).use(auth()),
+				paths.map(get)
+			)
+
+			expect(served.map((x) => `${x.status} ${x.body}`)).toEqual([
+				'200 auth handler',
+				'200 me',
+				'200 me',
+				'200 list'
+			])
+		})
+
+	it('registers the same routes as the other order', () => {
+		const paths = (app: any) =>
+			app.routes.map((route: any) => `${route.method} ${route.path}`)
+
+		expect(
+			paths(new Elysia().use(users()).use(auth())).sort()
+		).toEqual(paths(new Elysia().use(auth()).use(users())).sort())
+	})
+
+	it('registers a route added to the plugin after the child used it', async () => {
+		const late = new Elysia({ name: 'late' }).get('/early', () => 'early')
+		const child = new Elysia().use(late)
+		late.get('/late', () => 'late')
+
+		const app = new Elysia().use(child).use(late)
+
+		expect(app.routes.map((route) => route.path)).toEqual([
+			'/early',
+			'/late'
+		])
+		expect((await app.handle(get('/late'))).status).toBe(200)
+	})
+
+	it("upgrades the plugin's WebSocket route", async () => {
+		const chat = () =>
+			new Elysia({ name: 'chat' }).use(websocket()).ws('/chat', {
+				message(ws, message) {
+					ws.send(message)
+				}
+			})
+
+		const app = new Elysia()
+			.use(new Elysia({ prefix: '/v1' }).use(chat()))
+			.use(chat())
+			.listen(0)
+
+		try {
+			for (const path of ['/v1/chat', '/chat']) {
+				const ws = newWebsocket(app.server!, path)
+				await wsOpen(ws)
+
+				const reply = wsMessage(ws)
+				ws.send('hi')
+				expect((await reply).data).toBe('hi')
+				await wsClosed(ws)
+			}
+		} finally {
+			app.stop(true)
+		}
+	})
 })

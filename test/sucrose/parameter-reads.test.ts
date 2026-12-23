@@ -14,8 +14,8 @@ import packageJson from '../../package.json'
 const memberRead = (member: string, call?: boolean) =>
 	call ? undefined : member
 
-const reads = (source: string) => {
-	const members = inferParameterReads(source, memberRead, true)
+const reads = (source: string, isSocket?: boolean) => {
+	const members = inferParameterReads(source, memberRead, true, isSocket)
 
 	return members && [...members].sort()
 }
@@ -177,18 +177,26 @@ describe('a call that cannot read the context stays readable', () => {
 	table([
 		['(ctx) => ctx.status(404, ctx.params.id)', ['params']],
 		[`(ctx) => ctx.redirect('/')`, []],
-		['(ctx) => ctx.problem({ status: 400 })', []],
-		['(ws) => ws.send(ws.params.id)', ['params']],
-		[`(ws) => { ws.subscribe('a'); ws.unsubscribe('a') }`, []],
-		[`(ws) => { ws.publish('a', 'b'); ws.close() }`, []]
+		['(ctx) => ctx.problem({ status: 400 })', []]
 	])
+
+	it('on a socket only, for a socket method', () => {
+		for (const [source, expected] of [
+			['(ws) => ws.send(ws.params.id)', ['params']],
+			['(ws, message) => ws.send(message)', []],
+			[`(ws) => { ws.subscribe('a'); ws.unsubscribe('a') }`, []],
+			[`(ws) => { ws.publish('a', 'b'); ws.close() }`, []]
+		] as [string, string[]][]) {
+			expect(reads(source, true)).toEqual(expected)
+			expect(reads(source)).toBeNull()
+		}
+	})
 })
 
 describe('reads that must not change', () => {
 	// Nothing here reaches the context through a later parameter or `this`
 	table([
 		['(ctx, unused) => ctx.query', ['query']],
-		['(ws, message) => ws.send(message)', []],
 		['({ iris }, x = iris.share) => x', ['iris']],
 		['(ctx) => ctx.iris.share()', ['iris']],
 		['(ctx) => ctx.me', ['me']],

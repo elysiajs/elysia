@@ -42,11 +42,13 @@ type SourceCache = Map<
 const globalSourceCache: SourceCache = new Map()
 
 let functionCaches = new WeakMap<Function, Sucrose.Inference>()
+let socketCaches = new WeakMap<Function, Sucrose.Inference>()
 
 export function clearSucroseCache() {
 	globalSourceCache.clear()
 	getCompilerSession()?.sucroseCache.clear()
 	functionCaches = new WeakMap()
+	socketCaches = new WeakMap()
 }
 
 export const mergeInference = (
@@ -98,12 +100,18 @@ function computedDestructuringChannel<K extends string>(
 	)
 }
 
-// built-in context and WebSocket methods: none reads the context via `this`
-const thisFreeMembers = new Set(
-	'status problem redirect send publish subscribe unsubscribe close'.split(
-		' '
-	)
-)
+// the context's own methods: none reads the context via `this`
+const contextMethods = new Set(['status', 'problem', 'redirect'])
+
+// off a WebSocket route these names are the app's own decorators
+const socketMethods = new Set([
+	...contextMethods,
+	'send',
+	'publish',
+	'subscribe',
+	'unsubscribe',
+	'close'
+])
 
 /**
  * @internal Which `channelOf`-mapped members of a function's first parameter
@@ -115,7 +123,8 @@ export function inferParameterReads<K extends string>(
 	channelOf: (value: string, call?: boolean) => K | undefined,
 	// bail on any alias made by `=`: the scan does not follow it through a
 	// member store or an assignment inside an expression
-	strict = false
+	strict = false,
+	isSocket = false
 ): Set<K> | null {
 	if (
 		!source ||
@@ -123,6 +132,8 @@ export function inferParameterReads<K extends string>(
 		source.trimStart().startsWith('class')
 	)
 		return null
+
+	const thisFreeMembers = isSocket ? socketMethods : contextMethods
 
 	let tokens: ScanToken[] | undefined
 	try {
@@ -146,19 +157,16 @@ export function inferParameterReads<K extends string>(
 		v === 'const' || v === 'let' || v === 'var'
 
 	const keys = new Set<K>()
-	const isCall = (at: number, grouped: boolean) => {
-		while (grouped && tv(at) === ')') at++
-
-		return (
-			tv(at) === '(' ||
-			(tv(at) === '?.' && tv(at + 1) === '(') ||
-			/^[^\s}`]*\s*`/.test(
-				source
-					.slice(toks[at - 1].at + 1, toks[at]?.at)
-					.replace(/\\u\{\w*\}|\/\*[\s\S]*?\*\/|\/\/.*/g, '')
-			)
-		)
-	}
+	const isCall = (at: number, grouped: boolean): boolean =>
+		tv(at) === '(' ||
+		(tv(at) === '?.' && tv(at + 1) === '(') ||
+		/^[^\s}`]*\s*`/.test(
+			source
+				.slice(toks[at - 1].at + 1, toks[at]?.at)
+				.replace(/\\u\{\w*\}|\/\*[\s\S]*?\*\/|\/\/.*/g, '')
+		) ||
+		// `f(c.m``)`: the tag comes before the `)` it is grouped by
+		(grouped && tv(at) === ')' && isCall(at + 1, true))
 
 	// a quoted key, or a number, which the scan drops: `{ 0: a }` is `{ : a }`
 	const isOpaqueKey = (at: number) =>
@@ -354,11 +362,7 @@ export function inferParameterReads<K extends string>(
 
 	for (let i = bodyStart; i < toks.length; i++) {
 		const token = toks[i]
-		if (
-			token.k === 'i' &&
-			!isDot(tv(i - 1)) &&
-			!firstUse.has(token.value)
-		)
+		if (token.k === 'i' && !isDot(tv(i - 1)) && !firstUse.has(token.value))
 			firstUse.set(token.value, i)
 
 		if (token.value === '{') {
@@ -468,10 +472,7 @@ export function inferParameterReads<K extends string>(
 			continue
 		}
 
-		if (
-			tv(i - 1) === '=' &&
-			(toks[i - 2]?.k === 'i' || tv(i - 2) === '}')
-		)
+		if (tv(i - 1) === '=' && (toks[i - 2]?.k === 'i' || tv(i - 2) === '}'))
 			continue
 
 		return null
@@ -480,12 +481,64 @@ export function inferParameterReads<K extends string>(
 	return keys
 }
 
+const arrowFunction = /^(async\s*)?(\([^()]*\)|[\w$]+)\s*=>/
+
+function withDeferred(
+	source: string,
+	channels: Set<keyof Sucrose.Inference> | null
+) {
+	if (!channels?.has('afterResponse')) return channels
+
+	const tokens = scanTokens(source)!
+	let bound = false
+	for (let i = 0; i < tokens.length; i++) {
+		if (tokens[i].value !== 'defer') continue
+
+		const before = tokens[i - 1]?.value
+		const after = tokens[i + 1]?.value
+
+		if (
+			!bound &&
+			(before === '{' || before === ',') &&
+			(after === '}' || after === ',')
+		) {
+			bound = true
+			continue
+		}
+
+		if (tokens[i].k !== 'i' || after !== '(') return null
+
+		let end = i + 2
+		for (let depth = 1; end < tokens.length; end++) {
+			const { k, value } = tokens[end]
+			if (k === 's') continue
+			if (value === '(') depth++
+			else if (value === ')' && --depth === 0) break
+		}
+
+		const callback = source
+			.slice(tokens[i + 1].at + 1, tokens[end]?.at)
+			.trim()
+
+		const reads =
+			arrowFunction.test(callback) &&
+			inferParameterReads(callback, channel)
+
+		if (!reads) return null
+
+		for (const read of reads) channels.add(read)
+	}
+
+	return channels
+}
+
 // scanned after the handler, in order. `parse` also holds content-type names
 const lifeCycleEvents = ['request', ...routeEvents] as const
 
 export function sucrose(
 	handler: Handler | undefined,
-	lifeCycle: Sucrose.LifeCycle | undefined
+	lifeCycle: Sucrose.LifeCycle | undefined,
+	isSocket = false
 ): Sucrose.Inference {
 	let inference: Sucrose.Inference | undefined
 	let merged = false
@@ -505,12 +558,13 @@ export function sucrose(
 	const sourceCache = session?.external
 		? (session.sucroseCache as SourceCache)
 		: globalSourceCache
+	const caches = isSocket ? socketCaches : functionCaches
 
 	for (let i = 0; i < events.length; i++) {
 		const event = events[i]
 		if (!event) continue
 
-		let inferred = functionCaches.get(event as Function)
+		let inferred = caches.get(event as Function)
 		if (!inferred) {
 			const declared = declaredInference(event)
 			if (declared) inferred = declared
@@ -522,7 +576,7 @@ export function sucrose(
 				inferred = allAccessed
 			else {
 				const content = event.toString()
-				const key = fnv1a(content)
+				const key = fnv1a(content) ^ +isSocket
 				const cached = sourceCache.get(key)
 
 				if (cached && cached.content === content) {
@@ -532,7 +586,10 @@ export function sucrose(
 						sourceCache.set(key, cached)
 					}
 				} else {
-					const channels = inferParameterReads(content, channel)
+					const channels = withDeferred(
+						content,
+						inferParameterReads(content, channel, false, isSocket)
+					)
 					if (channels) {
 						const fresh = defaultInference()
 						for (const c of channels) fresh[c] = true
@@ -546,7 +603,7 @@ export function sucrose(
 				}
 			}
 
-			if (typeof event === 'function') functionCaches.set(event, inferred)
+			if (typeof event === 'function') caches.set(event, inferred)
 		}
 
 		if (inference) {

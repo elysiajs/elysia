@@ -15,7 +15,7 @@ import {
 	validationProblemBase,
 	PROBLEM_JSON
 } from '../error'
-import { StatusMap } from '../constants'
+import { hasHeaderShorthand, StatusMap } from '../constants'
 import {
 	EmptyObject,
 	extractPath,
@@ -50,6 +50,24 @@ function parseQuery(context: Context) {
 	if (c.query !== undefined || c.qi === undefined) return
 
 	Object.defineProperty(context, 'query', lazyQuery)
+}
+
+const lazyHeaders = {
+	configurable: true,
+	enumerable: true,
+	get(this: any) {
+		const { headers } = this.request
+		const value = hasHeaderShorthand
+			? headers.toJSON()
+			: Object.fromEntries(headers)
+
+		defineData(this, 'headers', value)
+
+		return value
+	},
+	set(this: any, value: unknown) {
+		defineData(this, 'headers', value)
+	}
 }
 
 // from failed cookie signing
@@ -528,7 +546,11 @@ export function createErrorHandler(
 		if (step === 2) return maskedResponse(context, error)
 		if (step) return settle(context, error, result, sign)
 
-		if (total) materializeSetHeaders(context.set)
+		if (total) {
+			materializeSetHeaders(context.set)
+			if (context.headers === undefined)
+				Object.defineProperty(context, 'headers', lazyHeaders)
+		}
 		// @ts-expect-error
 		context.error = error
 		if (allowUnsafe && (error as any)?.['~verr'] === true)

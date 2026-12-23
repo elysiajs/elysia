@@ -321,21 +321,28 @@ export function warnAotDrift(method: string, path: string) {
 	console.warn(aotDriftMessage(method, path) + ', compiled at runtime')
 }
 
-/**
- * A route that differs from the build and cannot compile at runtime fails
- * closed. A production 500 says nothing, so the reason is logged, once
- */
 export function reportAotDrift(method: string, path: string, cause: unknown) {
+	reportAotFailure(
+		method,
+		path,
+		cause,
+		aotDriftMessage(method, path) +
+			', it answers 500. Register the same hooks and handler at build and at runtime, branch inside one function. '
+	)
+}
+
+export function reportAotFailure(
+	method: string,
+	path: string,
+	cause: unknown,
+	reason = `[elysia-aot] ${method} ${path} failed to compile, it answers 500. `
+) {
 	const key = method + ' ' + path
 	if (drifted?.has(key)) return
 
 	drifted ??= new Set()
 	drifted.add(key)
-	console.error(
-		aotDriftMessage(method, path) +
-			', it answers 500. Register the same hooks and handler at build and at runtime, branch inside one function. ' +
-			((cause as Error | undefined)?.message ?? cause)
-	)
+	console.error(reason + ((cause as Error | undefined)?.message ?? cause))
 }
 
 interface CompiledOps {

@@ -15,6 +15,8 @@ const BRACE_C = 125 // '}'
 
 const HAS_FILE = typeof File !== 'undefined'
 const HAS_NESTING = /[.[]/
+// a `[]` with no name before it to be part of: `filter[tags][]`
+const UNNAMED_LIST = /(?:^|[.\]])\[\]/
 const MAX_NESTING = 64
 const MAX_NESTED_NODES = 100_000
 const { isArray } = Array
@@ -109,7 +111,9 @@ function setNested(
 			const start = i
 			while (i < len) {
 				const c = cc(i)
-				if (c === DOT || c === BRACKET_O) break
+				// `[]` names no index and stays part of the name, as in 1.x
+				if (c === DOT || (c === BRACKET_O && cc(i + 1) !== BRACKET_C))
+					break
 				i++
 			}
 			key = path.slice(start, i)
@@ -172,7 +176,7 @@ export function formDataToObject(form: FormData): Record<string, unknown> {
 
 	const budget = { left: MAX_NESTED_NODES }
 	for (const [key, entries] of grouped) {
-		if (HAS_NESTING.test(key))
+		if (HAS_NESTING.test(key) && !UNNAMED_LIST.test(key))
 			setNested(body, key, resolveValue(entries), budget)
 		else if (!(key in body)) body[key] = resolveValue(entries)
 	}

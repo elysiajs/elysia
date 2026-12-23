@@ -1,7 +1,7 @@
 // Build-time only implementation
 import { Compile, Build } from 'typebox/schema'
 import type { TSchema } from 'typebox/type'
-import { Default } from 'typebox/value'
+import { Default } from '../type/typebox-value-ops'
 
 import {
 	aotActivationError,

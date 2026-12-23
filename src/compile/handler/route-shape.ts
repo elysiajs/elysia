@@ -292,6 +292,8 @@ export function routeShape(
 
 		if (v === null) return feed('N')
 		if ('~standard' in v) return feed('S')
+		if (Object.getPrototypeOf(v) === RegExp.prototype)
+			return feed('/' + JSON.stringify([v.source, v.flags]))
 
 		if (visiting?.has(v)) {
 			unsupported = true
@@ -373,11 +375,9 @@ export function routeShape(
 		feed(
 			handler instanceof Response
 				? 'R'
-				: handler instanceof Promise
-					? 'P'
-					: typeof handler === 'object'
-						? 'O'
-						: 'V'
+				: typeof handler === 'object'
+					? 'O'
+					: 'V'
 		)
 
 	for (const event of shapeEvents) {

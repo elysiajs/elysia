@@ -563,7 +563,6 @@ export interface CompileHandlerJitOptions {
 	adapter: ElysiaAdapter
 	isHandleFunction: boolean
 	isStaticResponse: boolean
-	isPromiseHandler: boolean
 	/** Non-Error classes a returned value is rethrown for (`returnedErrorClasses`) */
 	errorClasses?: Function[]
 	/** Per-route descriptor + compile artifacts from `describeRoute` */
@@ -587,7 +586,6 @@ export function compileHandlerJit(
 		adapter,
 		isHandleFunction,
 		isStaticResponse,
-		isPromiseHandler,
 		errorClasses,
 		state,
 		shape
@@ -717,7 +715,6 @@ export function compileHandlerJit(
 	const needsStaticClone =
 		!isHandleFunction &&
 		!isStaticResponse &&
-		!isPromiseHandler &&
 		(hasAfterHandle || hasMapResponse) &&
 		typeof handler === 'object' &&
 		handler !== null
@@ -726,11 +723,9 @@ export function compileHandlerJit(
 
 	const staticExpr = isStaticResponse
 		? 'cr(h)'
-		: isPromiseHandler
-			? 'h.then(cr)'
-			: needsStaticClone
-				? 'scl(h)'
-				: 'h'
+		: needsStaticClone
+			? 'scl(h)'
+			: 'h'
 
 	// a function: in a sync-first route it numbers its await point on use
 	const callHandler = () =>
@@ -807,6 +802,13 @@ export function compileHandlerJit(
 			link(channels.object, 'qo')
 			parseArgs += `${channels.array ? '' : ',undefined'},qo`
 		}
+
+		// a Standard Schema can't tell which keys it takes as an array
+		if (vali?.query?.mayReturnPromise)
+			parseArgs =
+				(channels?.array ? ',qa' : ',undefined') +
+				(channels?.object ? ',qo' : ',undefined') +
+				',true'
 
 		code += plain(`c.query=pq(c.request.url,c.qi${parseArgs})\n`)
 		link(parseQueryFromURL, 'pq')
@@ -937,8 +939,9 @@ export function compileHandlerJit(
 		if (!lazyCookieVerify && vali?.cookie) {
 			link(vali, 'va')
 
+			// the merged schema: a guard may require what the route has optional.
 			// t.MaybeEmpty is optional as a property only: an empty root jar is still validated
-			const cookieRoot = hook?.cookie as any
+			const cookieRoot = (vali.cookie as any).schema
 			const isMaybeEmpty =
 				isMaybeEmptySchema ?? getReconstruct()?.isMaybeEmptySchema
 			const cookieIsOptional =
@@ -976,7 +979,7 @@ export function compileHandlerJit(
 				? `${map}(${value},c.set,c.request,true)`
 				: `${map}(${value},c.request,true)`
 
-	if (isStaticResponse || isPromiseHandler) link(cloneResponse, 'cr')
+	if (isStaticResponse) link(cloneResponse, 'cr')
 
 	if (hasStaticAfterResponse) link(hook!.afterResponse!, 'ar')
 
@@ -1306,7 +1309,7 @@ export function compileHandlerJit(
 					const sync = `_vr.EncodeFrom(${expr},'response')`
 					return responseValiAsync
 						? awaitValue(
-								`(_vr.mayReturnPromise?_vr.From(${expr},'response',true):${sync})`,
+								`(_vr.mayReturnPromise?_vr.EncodeFrom(${expr},'response',true):${sync})`,
 								arm
 							)
 						: sync

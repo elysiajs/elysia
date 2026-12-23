@@ -48,8 +48,13 @@ interface LifecycleSocket {
 		'~lifecycleRun'?: unknown
 	}
 	readyState: number
+	getBufferedAmount(): number
+	close(code: number, reason: string): void
 	terminate(): void
 }
+
+// How long a graceful stop waits for WebSocket clients to read what is queued
+const WS_DRAIN_MS = 5000
 
 interface WSLifecycle {
 	closing: boolean
@@ -65,9 +70,24 @@ interface WSLifecycle {
 	): T
 }
 
+// `listen({ websocket })` wins over what a plugin or a route sets, as in 1.x
+function wsOptionsOf(
+	websocket: Partial<WebSocketHandler<any>> | undefined
+): WSOptions | undefined {
+	if (!websocket) return
+
+	const { open, close, message, drain, ping, pong, ...options } = websocket
+
+	return options
+}
+
 // only methods every `elysia/websocket` copy has, so an older provider still listens
-function createWSListenSession(bound: WSOptions | undefined) {
+function createWSListenSession(
+	bound: WSOptions | undefined,
+	listenOptions: WSOptions | undefined
+) {
 	let lifecycle: WSLifecycle | undefined
+	if (bound) bound = { ...bound, ...listenOptions }
 
 	return {
 		initial: bound ? { ...bound, message() {} } : undefined,
@@ -79,6 +99,8 @@ function createWSListenSession(bound: WSOptions | undefined) {
 			config: WSOptions | undefined,
 			run: WSLifecycle['run']
 		) {
+			if (listenOptions) config = { ...config, ...listenOptions }
+
 			const handler = provider.buildGlobalWSHandler()
 			const setter = Object.getOwnPropertyDescriptor(
 				handler,
@@ -99,11 +121,20 @@ function createWSListenSession(bound: WSOptions | undefined) {
 
 			lifecycle.closing = true
 			let failed = false
+			const drainUntil = performance.now() + WS_DRAIN_MS
 			do {
 				for (const socket of lifecycle.sockets)
 					if (socket.readyState < 3)
 						try {
-							socket.terminate()
+							if (socket.readyState !== 1) socket.terminate()
+							// a close drops what is queued if the process exits
+							else if (
+								lifecycle.abandon ||
+								!socket.getBufferedAmount() ||
+								performance.now() > drainUntil
+							)
+								// tells the client that the server goes away
+								socket.close(1001, 'Server closed')
 						} catch (error) {
 							errors.push(error)
 							failed = true
@@ -458,6 +489,10 @@ export function collectNativeRoutes(
 					return settled()
 				}
 
+				// whatever no route matches is handed off anyway, and Bun 1.4
+				// drops a PURGE, PROPFIND, ... on any path once `/*` is a route
+				if (raw === '/*') continue
+
 				const encoded = encodeURI(raw)
 				for (const target of targets) {
 					if (!/[^ -~]/.test(raw)) handoffs.push([raw, target])
@@ -559,9 +594,11 @@ export const BunAdapter = {
 		const wsProvider = app['~hasWS']
 			? app['~ext']?.capability?.ws?.provider
 			: undefined
+		const wsListenOptions = wsOptionsOf(serve.websocket)
 		let wsSession = wsProvider
 			? createWSListenSession(
-					wsProvider.declaredOptions(app as AnyElysia)
+					wsProvider.declaredOptions(app as AnyElysia),
+					wsListenOptions
 				)
 			: undefined
 		if (wsSession?.initial) serve.websocket = wsSession.initial
@@ -609,7 +646,7 @@ export const BunAdapter = {
 						'[Elysia] internal: WebSocket routes are present but no capability provider was resolved'
 					)
 
-				wsSession ??= createWSListenSession(undefined)
+				wsSession ??= createWSListenSession(undefined, wsListenOptions)
 				const ws = wsSession.build(
 					resolved.provider,
 					resolved.config,

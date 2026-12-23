@@ -94,6 +94,14 @@ export function copyNonEnumerable(
 export function cloneNode(node: BaseSchema, out: any) {
 	if (out !== node) return out
 
+	// a map of properties, where a `~kind` would read as one of them
+	if (!('~kind' in node)) {
+		const map = { ...(node as object) }
+		copyNonEnumerable(node, map)
+
+		return map
+	}
+
 	const target: any = { ...node, '~kind': (node as any)['~kind'] }
 	copyNonEnumerable(node, target, '~kind')
 

@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'bun:test'
+import { z } from 'zod'
 
 import { Elysia, t } from '../../src'
 import { TypeBoxValidator } from '../../src/type/validator'
@@ -70,6 +71,52 @@ describe('prototype-safe normalization', () => {
 		const normalized = validator.FromSync(body('__proto__', {}) as any)
 		expectSafePrototype(normalized)
 		expect((normalized as any).__proto__).toEqual({ polluted: 'default' })
+	})
+
+	// `constructor` is an ordinary field name (a Formula 1 API has one). Beside
+	// a default that is filled in at runtime, leaving it out was a 422: the
+	// inherited `Object` was validated in its place
+	it('treats an optional `constructor` the client left out as absent', async () => {
+		const app = new Elysia().post(
+			'/',
+			{
+				body: t.Object({
+					constructor: t.Optional(t.String()),
+					id: t.String({ default: () => 'generated' })
+				} as any)
+			},
+			({ body }) => body as any
+		)
+		const post = async (body: object) => {
+			const response = await app.handle('/', {
+				method: 'POST',
+				headers: { 'content-type': 'application/json' },
+				body: JSON.stringify(body)
+			})
+
+			return [response.status, await response.json()]
+		}
+
+		expect(await post({})).toEqual([200, { id: 'generated' }])
+		expect(await post({ constructor: 'McLaren' })).toEqual([
+			200,
+			{ constructor: 'McLaren', id: 'generated' }
+		] as any)
+	})
+
+	it('never writes a default onto Object.prototype', () => {
+		const validator = new TypeBoxValidator(
+			schema(
+				'__proto__',
+				t.Object({ polluted: t.String({ default: 'yes' }) })
+			)
+		)
+
+		try {
+			validator.FromSync({} as any)
+		} catch {}
+
+		expect(({} as any).polluted).toBeUndefined()
 	})
 
 	it('normalizes request bodies without changing their prototype', async () => {
@@ -201,6 +248,37 @@ describe('attacker-supplied prototypes', () => {
 			own: true,
 			keys: ['name', '__proto__']
 		})
+	})
+
+	// zod's looseObject hands back an object whose prototype the client chose
+	it('does not let the prototype of a merged member through', async () => {
+		const role = t.Object({
+			name: t.String(),
+			role: t.Optional(t.Literal('user'))
+		})
+		const loose = z.looseObject({ name: z.string() })
+
+		for (const [guard, own] of [
+			[loose, role],
+			[role, loose]
+		]) {
+			const app = new Elysia()
+				.guard({ schema: 'merge', body: guard as any })
+				.post('/', { body: own as any }, ({ body }: any) => ({
+					role: body.role ?? null,
+					prototype: Object.getPrototypeOf(body) === Object.prototype
+				}))
+
+			const response = await post(
+				app,
+				'{"name":"lilith","__proto__":{"role":"admin"}}'
+			)
+
+			expect(await response.json()).toEqual({
+				role: null,
+				prototype: true
+			})
+		}
 	})
 
 	it('does not let a merged object member reparent an array snapshot', async () => {

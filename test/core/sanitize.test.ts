@@ -154,6 +154,27 @@ describe('Sanitize', () => {
 		expect(response).toEqual({ a: 'ok', b: 'b', c: 'c' })
 	})
 
+	// it was accepted and did nothing, XSS protection that is silently off
+	it("sanitizes under normalize: 'typebox'", async () => {
+		const app = new Elysia({
+			normalize: 'typebox',
+			sanitize: [(v) => v + '1', (v) => v + '2']
+		}).post(
+			'/',
+			{
+				body: t.Object({ a: t.String(), n: t.Numeric() }),
+				response: t.Object({ a: t.String(), n: t.Number() })
+			},
+			({ body }) => body
+		)
+
+		const response = await app
+			.handle('/', json({ a: 'x', n: '1', extra: 'x' }))
+			.then((x) => x.json())
+
+		expect(response).toEqual({ a: 'x1212', n: 1 })
+	})
+
 	it('handle top-level string', async () => {
 		const app = new Elysia({
 			sanitize: (v) => (v === 'a' ? 'ok' : v)

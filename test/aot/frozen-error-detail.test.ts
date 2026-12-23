@@ -144,6 +144,21 @@ describe('sealed validation errors identify offending fields', () => {
 		expect(fErr.all[0].message).toBe('must have required properties name')
 	})
 
+	it('names the field that fails a RegExp pattern with flags', () => {
+		const schema = t.Object({
+			a: t.String({ pattern: /^x+$/i }),
+			b: t.String({ pattern: /^x+$/i })
+		})
+		freeze(schema)
+
+		const fErr = validationError(bridgeFree(schema)!.body, {
+			a: 'XX',
+			b: 'no'
+		})
+
+		expect(fErr.payload.property).toBe('/b')
+	})
+
 	// TypeBox >= 1.3.35 escapes keys in `instancePath` (RFC 6901), and the
 	// readers decode it, so a raw '/' or '~' would name a different field
 	it('escapes a property key holding pointer characters', () => {

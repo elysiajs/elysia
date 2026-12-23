@@ -137,6 +137,12 @@ const buildObserved = () =>
 			yield status(403, 'no')
 			yield 'after'
 		})
+		.get('/returned', function* () {
+			return status(403, 'no')
+		})
+		.get('/returned/async', async function* () {
+			return { early: true }
+		})
 
 for (const mode of ['lazy', 'eager', 'frozen'])
 	describe(`${mode} lane`, () => {
@@ -199,6 +205,26 @@ for (const mode of ['lazy', 'eager', 'frozen'])
 
 			await Bun.sleep(5)
 			expect(observed).toEqual(['afterResponse', 'afterResponse'])
+		})
+
+		// what a generator returns before it yields is the response: an
+		// `afterResponse` elsewhere in the app must not turn a denial into
+		// an empty 200
+		it('keeps what a generator returns on a traced route with afterResponse', async () => {
+			const app = buildMode(mode, buildObserved)
+			const get = async (path: string) => {
+				const response = await app.handle(
+					new Request('http://localhost' + path)
+				)
+
+				return [response.status, await response.text()]
+			}
+
+			expect(await get('/returned')).toEqual([403, 'no'])
+			expect(await get('/returned/async')).toEqual([
+				200,
+				'{"early":true}'
+			])
 		})
 
 		it('ends an sse() stream with the body of a yielded status', async () => {

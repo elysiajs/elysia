@@ -6,7 +6,8 @@ import {
 	hget,
 	hput,
 	isImmutableFileStatus,
-	materializeSetHeaders
+	materializeSetHeaders,
+	toWebBody
 } from '../utils'
 
 import { isProduction } from '../../universal/is-production'
@@ -43,9 +44,9 @@ function handleElysiaFile(
 	const contentType = file.type
 
 	const headers = materializeSetHeaders(set)
-	// unknown extension: keep the user's or the runtime's content-type
+	// unknown extension: keep the runtime's content-type
 	if (contentType !== 'application/octet-stream')
-		hput(headers, 'content-type', contentType)
+		hput(headers, 'content-type', contentType, 1)
 
 	const stats = file.stats
 	if (stats)
@@ -59,6 +60,27 @@ function handleElysiaFile(
 		}) as any
 
 	return handleFile(file.value as any, set, request)
+}
+
+// undici fills a FormData body from a loop that a cancel can't stop, and its
+// next chunk then throws outside any promise
+function handleForm(form: FormData, set?: Context['set']): Response {
+	if (isBun) return new Response(form, set as ResponseInit)
+
+	const multipart = new Response(form)
+
+	return multipart.blob().then((blob) => {
+		set ??= { headers: new EmptyObject() }
+		// a Blob lowercases its type, and a boundary is case-sensitive
+		hput(
+			materializeSetHeaders(set),
+			'content-type',
+			multipart.headers.get('content-type'),
+			1
+		)
+
+		return new Response(blob, set as ResponseInit)
+	}) as any
 }
 
 // a plain object or array, which needs no lookup by class name
@@ -108,9 +130,9 @@ function mapByTag(
 	) {
 		case 'ElysiaForm':
 			if (typeof (response as any)[ELYSIA_TO_FORM_DATA] === 'function')
-				return new Response(
+				return handleForm(
 					(response as any)[ELYSIA_TO_FORM_DATA](),
-					activeSet as ResponseInit
+					activeSet
 				)
 			break
 
@@ -165,10 +187,13 @@ function mapByTag(
 
 		// ? Maybe response or Blob
 		case 'Function':
+		case 'AsyncFunction':
+		case 'GeneratorFunction':
+		case 'AsyncGeneratorFunction':
 			return remap((response as Function)(), set, request, owned, hasSet)
 
 		case 'FormData':
-			return new Response(response as FormData, activeSet as ResponseInit)
+			return handleForm(response as FormData, activeSet)
 	}
 
 	return mapFallback(response, set, request, owned, hasSet) as Response
@@ -232,7 +257,8 @@ function withStatus(
 	if (extra) {
 		const headers = materializeSetHeaders(set)
 		for (const [key, value] of Object.entries(extra))
-			if (key.toLowerCase() !== 'set-cookie') hput(headers, key, value)
+			if (key.toLowerCase() !== 'set-cookie')
+				hput(headers, key.toLowerCase(), value)
 			else if (headers instanceof Headers)
 				for (const cookie of list(value)) headers.append(key, cookie)
 			else
@@ -344,10 +370,7 @@ function mapFallback(
 		response !== null &&
 		typeof (response as any)[ELYSIA_TO_FORM_DATA] === 'function'
 	)
-		return new Response(
-			(response as any)[ELYSIA_TO_FORM_DATA](),
-			activeSet as ResponseInit
-		)
+		return handleForm((response as any)[ELYSIA_TO_FORM_DATA](), activeSet)
 
 	if (
 		// @ts-expect-error
@@ -377,7 +400,7 @@ function mapFallback(
 
 	if (Cookie.isCookie(response)) return next(response.value)
 
-	return new Response(response as any, activeSet as ResponseInit)
+	return new Response(toWebBody(response), activeSet as ResponseInit)
 }
 
 function remap(

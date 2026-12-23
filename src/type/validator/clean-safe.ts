@@ -1,5 +1,6 @@
 // ! This module must be typebox free
 import { dangerousKeys } from '../../constants'
+import { ELYSIA_TYPES } from '../constants'
 import { isPlainObject } from '../../utils'
 
 export function schemaSome(
@@ -19,7 +20,7 @@ export function schemaSome(
 		if (test(n)) return true
 		if (prune?.(n)) return false
 
-		for (const map of [n.properties, n.patternProperties])
+		for (const map of [n.properties, n.patternProperties, n.$defs])
 			if (map)
 				for (const k in map)
 					if (
@@ -50,8 +51,7 @@ export function schemaSome(
 		if (walk(n.not)) return true
 
 		if (conditional)
-			for (const k of ['if', 'then', 'else'])
-				if (walk(n[k])) return true
+			for (const k of ['if', 'then', 'else']) if (walk(n[k])) return true
 
 		return false
 	}
@@ -59,16 +59,126 @@ export function schemaSome(
 	return walk(schema)
 }
 
-export const schemaHasDangerousProperties = (schema: any) =>
-	schemaSome(schema, (node) => {
-		const properties = node.properties
-		if (!properties) return false
+function declaresDangerousProperty({ properties }: any) {
+	if (!properties) return false
 
-		for (const key of dangerousKeys)
-			if (Object.hasOwn(properties, key)) return true
+	for (const key of dangerousKeys)
+		if (Object.hasOwn(properties, key)) return true
 
-		return false
-	})
+	return false
+}
+
+const isScalar = (node: any) =>
+	!node?.['~codec'] &&
+	(node?.const !== undefined ||
+		node?.type === 'string' ||
+		node?.type === 'number' ||
+		node?.type === 'integer' ||
+		node?.type === 'boolean' ||
+		node?.type === 'null')
+
+const isPlainObjectNode = (node: any) =>
+	node?.['~kind'] === 'Object' && !node['~codec'] && !!node.properties
+
+// every decoded object passes the check of one that requires nothing
+const acceptsAnyObject = (node: any): boolean =>
+	node?.['~kind'] === 'Object'
+		? !node.required?.length
+		: !!node?.anyOf?.some(acceptsAnyObject)
+
+function hasSharedProperty(members: any[]) {
+	const seen = new Set<string>()
+
+	return members.some(({ properties }) =>
+		Object.keys(properties).some((key) => seen.has(key) || !seen.add(key))
+	)
+}
+
+/**
+ * Shapes exact-mirror (1.2.8) loses data on, or hands back uncleaned
+ *
+ * - an intersect of anything but objects that share no key
+ * - an array of intersects or of `t.Cyclic`
+ * - an optional tuple with an object in it, once it is left out
+ * - a schema for unknown keys, or for keys that match a pattern
+ * - a codec next to an object that takes what it decodes to
+ */
+function isMirrorUnsafe(node: any, sanitize?: unknown): boolean {
+	const { allOf, anyOf, items, patternProperties } = node
+
+	if (
+		Array.isArray(allOf) &&
+		!(allOf.every(isPlainObjectNode) && !hasSharedProperty(allOf))
+	)
+		return true
+
+	if (items?.allOf || items?.['~kind'] === 'Cyclic') return true
+
+	if (
+		Array.isArray(items) &&
+		'~optional' in node &&
+		schemaSome(node, ({ properties }) => !!properties)
+	)
+		return true
+
+	if (
+		typeof node.additionalProperties === 'object' &&
+		(sanitize || !isScalar(node.additionalProperties))
+	)
+		return true
+
+	if (patternProperties)
+		for (const pattern in patternProperties)
+			if (pattern !== '^.*$' && pattern !== '^(.*)$') return true
+
+	return (
+		Array.isArray(anyOf) &&
+		// t.ObjectString cleans what it decodes with its own object member
+		node['~elyTyp'] !== ELYSIA_TYPES.ObjectString &&
+		anyOf.some((member: any) => member['~codec']) &&
+		anyOf.some(acceptsAnyObject)
+	)
+}
+
+// exact-mirror hands back anything below 8 objects and unions as it is, a
+// higher limit makes its source grow exponentially
+const MIRROR_LEVELS = 8
+
+function countLevels(node: any, known = new Map<object, number>()): number {
+	if (!node || typeof node !== 'object') return 0
+
+	const counted = known.get(node)
+	if (counted !== undefined) return counted
+
+	const deepest = (nodes: any[]) =>
+		nodes.reduce(
+			(max, child) => Math.max(max, countLevels(child, known)),
+			0
+		)
+
+	const members = node.anyOf ?? Object.values(node.properties ?? {})
+	const levels = Math.max(
+		members.length && deepest(members) + 1,
+		deepest(
+			[
+				node.items,
+				node.allOf,
+				Object.values(node.patternProperties ?? {})
+			].flat()
+		)
+	)
+	known.set(node, levels)
+
+	return levels
+}
+
+export const needsTypeboxClean = (schema: any, sanitize?: unknown) =>
+	countLevels(schema) > MIRROR_LEVELS ||
+	schemaSome(
+		schema,
+		(node) =>
+			declaresDangerousProperty(node) || isMirrorUnsafe(node, sanitize)
+	)
 
 export function isFullyClosedObject(schema: any) {
 	if (

@@ -72,6 +72,31 @@ describe('cookie signing configuration', () => {
 		expect(() => compileCookieConfig(schema as any, undefined)).toThrow()
 	})
 
+	// A field's own `secrets` replace the app secret. With nothing usable in
+	// them (`[process.env.ROLE_SECRET ?? null]`, unset) every client value would
+	// read as verified, so the app secret must not hide the mistake at boot
+	it('rejects a field secret with nothing usable beside an app secret', () => {
+		for (const secrets of [[null], [null, ''], '', []])
+			expect(() =>
+				compileCookieConfig(
+					{ properties: { role: { config: { secrets } } } } as any,
+					{ secrets: 'app-secret' }
+				)
+			).toThrow('role')
+
+		// no secret of its own: the app secret signs it
+		expect(() =>
+			compileCookieConfig(
+				{
+					properties: {
+						role: { config: { sign: true, secrets: null } }
+					}
+				} as any,
+				{ secrets: 'app-secret' }
+			)
+		).not.toThrow()
+	})
+
 	it('accepts a rotation list with a usable secret and null', () => {
 		expect(() =>
 			compileCookieConfig(undefined, {

@@ -270,7 +270,9 @@ describe('error handlers', () => {
 		await expect(res.text()).resolves.toBe('mapped')
 	})
 
-	it('onError maps a Blob response and honors its Range request', async () => {
+	// 206 would tell a video player or a download manager that the failed
+	// request worked (RFC 9110 14.2: Range applies only to what would be a 200)
+	it('onError maps a Blob response and keeps its status under Range', async () => {
 		const app = new Elysia()
 			.onError(() => new Blob(['error-asset'], { type: 'text/plain' }))
 			.get('/boom', () => {
@@ -286,6 +288,7 @@ describe('error handlers', () => {
 				headers: { range: 'bytes=0-3' }
 			})
 		)
-		expect(ranged.status).toBe(206)
+		expect(ranged.status).toBe(500)
+		await expect(ranged.text()).resolves.toBe('error-asset')
 	})
 })

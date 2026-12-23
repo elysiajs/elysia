@@ -1,5 +1,6 @@
 /* eslint-disable @typescript-eslint/no-unused-vars */
 import { Elysia, t } from '../../src'
+import { Validator } from '../../src/validator'
 
 import { describe, expect, it } from 'bun:test'
 import { post, json } from '../utils'
@@ -376,4 +377,38 @@ describe('Model', () => {
 
 			expect((await app.handle(post('/', rejected))).status).toBe(422)
 		})
+
+	// TypeBox leaves these three names out of a module, so a route naming one
+	// validated against `Object` or `Object.prototype` and accepted any body
+	// and any response. A skipped check must be loud, at registration
+	for (const name of ['constructor', 'prototype', '__proto__'])
+		describe(`a model named ${name}`, () => {
+			const schema = t.Object({ a: t.Number() })
+			const message = `"${name}" can't be used as a model name`
+
+			it('throws in the string form', () => {
+				expect(() => new Elysia().model(name, schema)).toThrow(message)
+			})
+
+			it('throws in the object form', () => {
+				expect(() => new Elysia().model({ [name]: schema })).toThrow(
+					message
+				)
+			})
+
+			it('throws in the mapper form', () => {
+				expect(() =>
+					new Elysia().model(() => ({ [name]: schema }))
+				).toThrow(message)
+			})
+		})
+
+	it('still validates a model named after another Object.prototype member', async () => {
+		const app = new Elysia()
+			.model('toString', t.Object({ a: t.Number() }))
+			.post('/', { body: 'toString' }, ({ body }) => body)
+
+		expect((await app.handle(post('/', { a: 1 }))).status).toBe(200)
+		expect((await app.handle(post('/', { a: 'x' }))).status).toBe(422)
+	})
 })

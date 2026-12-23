@@ -176,22 +176,37 @@ describe('value-ops differential parity with typebox/value & typebox/compile', (
 			expect(Object.keys(ours).sort()).toEqual(Object.keys(theirs).sort())
 		})
 
-		it('matches prototype-shadowed keys behavior (reads value[key] without hasOwn)', () => {
+		// TypeBox reads an inherited `toString` as a value the client sent, so
+		// the default is skipped and a valid body fails validation
+		it('differs from TypeBox on a key Object.prototype also has', () => {
 			const schema = Type.Object({
 				toString: Type.Any({ default: 'def' }),
 				normal: Type.String({ default: 'hi' })
 			})
 
-			const oursPlain = Ops.Default(schema, {})
-			const theirsPlain = TBValue.Default(schema, {})
-			expect(oursPlain).toEqual(theirsPlain)
-			expect(Object.hasOwn(oursPlain as any, 'toString')).toBe(
-				Object.hasOwn(theirsPlain as any, 'toString')
-			)
+			for (const value of [{}, Object.create(null)])
+				expect({ ...Ops.Default(schema, value) }).toEqual({
+					toString: 'def',
+					normal: 'hi'
+				} as any)
 
-			const oursNull = Ops.Default(schema, Object.create(null))
-			const theirsNull = TBValue.Default(schema, Object.create(null))
-			expect(oursNull).toEqual(theirsNull)
+			const nullProto = Object.create(null)
+			expect(Ops.Default(schema, Object.create(null))).toEqual(
+				TBValue.Default(schema, nullProto)
+			)
+		})
+
+		it('reads a getter of a class instance as its value, like TypeBox', () => {
+			class User {
+				get name() {
+					return 'saltyaom'
+				}
+			}
+			const schema = Type.Object({ name: Type.String({ default: 'x' }) })
+
+			// written back through a getter: both refuse alike
+			expect(() => Ops.Default(schema, new User())).toThrow()
+			expect(() => TBValue.Default(schema, new User())).toThrow()
 		})
 
 		it('handles tuples, arrays, records, additionalProperties, unions, cyclic/$ref, and allOf', () => {
@@ -262,12 +277,26 @@ describe('value-ops differential parity with typebox/value & typebox/compile', (
 	})
 
 	describe('Clean', () => {
-		it('mutates objects in place and strips unknown properties', () => {
-			const schema = Type.Object({ a: Type.String() })
-			const input = { a: 'ok', extra: 123 }
-			const out = Ops.Clean(schema, input)
-			expect(out).toBe(input)
-			expect(out).toEqual(TBValue.Clean(schema, { a: 'ok', extra: 123 }))
+		// TypeBox deletes in place. A response is the handler's own object, so
+		// ours leaves it alone and only the result has to match
+		it('strips unknown properties without writing to the value', () => {
+			const schema = Type.Object({
+				a: Type.String(),
+				list: Type.Array(Type.Object({ b: Type.String() })),
+				pair: Type.Tuple([Type.Object({ c: Type.String() })])
+			})
+			const make = () => ({
+				a: 'ok',
+				list: [{ b: 'b', extra: 1 }],
+				pair: [{ c: 'c', extra: 1 }, 'extra'],
+				extra: 123
+			})
+			const input = make()
+
+			expect(Ops.Clean(schema, input)).toEqual(
+				TBValue.Clean(schema, make())
+			)
+			expect(input).toEqual(make())
 		})
 
 		it('handles additionalProperties: true and additionalProperties: TSchema', () => {

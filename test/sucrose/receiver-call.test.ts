@@ -62,6 +62,26 @@ describe('context passed as the receiver of a method call', () => {
 		await app.handle(new Request('http://e.ly/?name=hit'))
 		expect(seen).toBe('hit')
 	})
+
+	// off a socket these names are the app's own
+	it.each(['send', 'publish', 'subscribe', 'unsubscribe', 'close'])(
+		'keeps query for a decorator named %s',
+		async (name) => {
+			const app = new Elysia()
+				.decorate(name, method)
+				.get('/', new Function('ctx', `return ctx.${name}()`))
+
+			expect(await nameOf(app)).toBe('hit')
+		}
+	)
+
+	it('scans one function apart on a route and on a socket', () => {
+		const handler = (ctx) => ctx.send(1)
+
+		expect(sucrose(handler, undefined, true).query).toBe(false)
+		expect(sucrose(handler, undefined).query).toBe(true)
+		expect(sucrose(handler, undefined, true).query).toBe(false)
+	})
 })
 
 // Widening on every call would parse every channel for `ctx.status(404)` or
@@ -88,16 +108,20 @@ describe('built-in members called on the context stay precise', () => {
 		).toEqual(only())
 	})
 
-	it('does not widen for WebSocket members', () => {
-		expect(sucrose((ws) => ws.send(ws.query.x), undefined)).toEqual(
+	it('does not widen for WebSocket members on a socket', () => {
+		expect(sucrose((ws) => ws.send(ws.query.x), undefined, true)).toEqual(
 			only('query')
 		)
 		expect(
-			sucrose((ws) => {
-				ws.subscribe('room')
-				ws.publish('room', 'hi')
-				ws.close()
-			}, undefined)
+			sucrose(
+				(ws) => {
+					ws.subscribe('room')
+					ws.publish('room', 'hi')
+					ws.close()
+				},
+				undefined,
+				true
+			)
 		).toEqual(only())
 	})
 

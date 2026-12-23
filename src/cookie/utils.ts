@@ -216,12 +216,18 @@ class CookieJarHandler {
 		this.cache = undefined
 	}
 
-	entryDefaults(name: string) {
-		return Object.assign(
+	entryDefaults(name: string): Record<string, any> {
+		const entry = Object.assign(
 			new EmptyObject(),
 			this.config.defaults,
 			this.config.fields[name]?.defaults
 		)
+
+		// the config's own Date must not take a request's `setTime`
+		if (entry.expires instanceof Date)
+			entry.expires = new Date(entry.expires.getTime())
+
+		return entry
 	}
 
 	materialize(store: Record<string, BaseCookie>, name: string): BaseCookie {
@@ -235,9 +241,6 @@ class CookieJarHandler {
 		entry.value = this.deferDecode
 			? maybeJsonDecode(decodeComponent(rawValue as string))
 			: rawValue
-
-		if (entry.expires instanceof Date)
-			entry.expires = new Date(entry.expires.getTime())
 
 		if (
 			(rawValue as any)?.['~invalid'] === 1 &&

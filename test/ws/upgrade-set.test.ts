@@ -235,4 +235,42 @@ describe('upgrade carries set', () => {
 			await app.stop(true)
 		}
 	})
+
+	// a `Headers` sent its own methods as headers, `append: function append()…`,
+	// and an array of cookies was joined into one that no client can read
+	it('takes a Headers or an object from upgrade, cookies kept apart', async () => {
+		const cookies: [string, string][] = [
+			['set-cookie', 'a=1'],
+			['set-cookie', 'b=2']
+		]
+
+		for (const upgradeWith of [
+			() => new Headers([['x-up', '1'], ...cookies]),
+			() => ({ 'x-up': '1', 'Set-Cookie': ['a=1', 'b=2'] })
+		]) {
+			const app = new Elysia()
+				.use(websocket())
+				.ws('/ws', {
+					upgrade({ cookie }) {
+						cookie.jar.value = 'j'
+						return upgradeWith()
+					},
+					message() {}
+				})
+				.listen(0)
+			try {
+				const res = await upgrade(app, '/ws')
+				expect(res.status).toBe(101)
+				expect(res.headers.get('x-up')).toBe('1')
+				expect(res.headers.get('append')).toBeNull()
+				expect(res.headers.getSetCookie()).toEqual([
+					'jar=j; Path=/',
+					'a=1',
+					'b=2'
+				])
+			} finally {
+				await app.stop(true)
+			}
+		}
+	})
 })

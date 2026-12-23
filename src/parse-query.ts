@@ -98,13 +98,15 @@ export function parseQueryFromURL(
 	input: string,
 	startIndex = input.indexOf('?'),
 	array?: { [key: string]: 1 },
-	object?: { [key: string]: 1 }
+	object?: { [key: string]: 1 },
+	// a repeated key becomes an array, instead of keeping the last value
+	multi = false
 ): Record<string, string> {
 	const result = new EmptyObject() as Record<string, string>
 	if (startIndex === -1) return result
 
-	if (array || object)
-		return scanQuery(input, startIndex, false, array, object)
+	if (array || object || multi)
+		return scanQuery(input, startIndex, multi, array, object)
 
 	const end = input.length
 	let start = startIndex + 1

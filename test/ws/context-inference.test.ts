@@ -161,6 +161,81 @@ describe('WebSocket context inference', () => {
 		app.stop()
 	})
 
+	// 1.x sets it in every socket hook, and HTTP does. Without it a guard that
+	// refuses by `route?.startsWith('/admin')` let every upgrade through
+	it.each([
+		['static', '', '/admin/ws', '/admin/ws'],
+		['dynamic', '', '/admin/:id/ws', '/admin/1/ws'],
+		['prefixed', '/admin', '/ws/:id', '/admin/ws/1']
+	])('has the route pattern in every hook, %s path', async (...args) => {
+		const [, prefix, path, url] = args
+		const seen: Record<string, unknown> = {}
+		const see = (hook: string) => (context: any) => {
+			seen[hook] = context.route
+		}
+
+		const app = new Elysia({ prefix })
+			.use(websocket())
+			.ws(path, {
+				transform: see('transform'),
+				beforeHandle: see('beforeHandle'),
+				upgrade: see('upgrade') as any,
+				open: see('open'),
+				message(ws) {
+					see('message')(ws)
+					ws.send('ok')
+				},
+				close: see('close')
+			})
+			.listen(0)
+
+		const ws = connect(app.server!, url)
+		await wsOpen(ws)
+		const message = wsMessage(ws)
+		ws.send('hi')
+		await message
+		await wsClosed(ws)
+		await app.stop()
+
+		const route = prefix + path
+		expect(seen).toEqual({
+			transform: route,
+			beforeHandle: route,
+			upgrade: route,
+			open: route,
+			message: route,
+			close: route
+		})
+	})
+
+	it('refuses an upgrade where the same guard refuses a request', async () => {
+		const app = new Elysia()
+			.use(websocket())
+			.onBeforeHandle(({ route, status }) => {
+				if (route?.startsWith('/admin')) return status(401)
+			})
+			.get('/admin/:id', () => 'secret')
+			.ws('/admin/:id/ws', { message() {} })
+			.listen(0)
+
+		const statusOf = (path: string, headers = {}) =>
+			fetch(`http://localhost:${app.server!.port}${path}`, {
+				headers
+			}).then((response) => response.status)
+
+		expect([
+			await statusOf('/admin/1'),
+			await statusOf('/admin/1/ws', {
+				connection: 'Upgrade',
+				upgrade: 'websocket',
+				'sec-websocket-version': '13',
+				'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ=='
+			})
+		]).toEqual([401, 401])
+
+		await app.stop(true)
+	})
+
 	it('leaves untouched channels unmaterialized', async () => {
 		const app = new Elysia()
 			.use(websocket())

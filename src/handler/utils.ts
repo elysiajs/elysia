@@ -12,9 +12,11 @@ const isPreallocateResponseUnsafe =
 	env.ELYSIA_PREALLOCATE_RESPONSE === 'false'
 
 let _emptyResponse: Response | undefined
-export const emptyResponse = isPreallocateResponseUnsafe
-	? { clone: () => new Response(null) }
-	: { clone: () => (_emptyResponse ??= new Response(null)).clone() }
+export const emptyResponse = (
+	isPreallocateResponseUnsafe
+		? { clone: () => new Response(null) }
+		: { clone: () => (_emptyResponse ??= new Response(null)).clone() }
+) as { clone(): Response }
 
 // typeBase can change after import, so cache the body and response by base.
 let notFoundBase: string | undefined

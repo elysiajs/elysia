@@ -199,7 +199,7 @@ export function coerce(
 		}
 
 		// Record (patternProperties)
-		walkRec('patternProperties', false)
+		walkRec('patternProperties', !!(options?.rootPropertiesOnly && isRoot))
 
 		if (kind === 'Cyclic') {
 			const def = node.$defs![

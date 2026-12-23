@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'bun:test'
 import { Elysia } from '../../src'
 import { websocket } from '../../src/plugin/websocket'
-import { newWebsocket, wsOpen, wsClose, wsClosed } from './utils'
+import { newWebsocket, wsOpen, wsClose, wsClosed, wsMessage } from './utils'
 
 // A plugin that tracks its sockets needs `open` and `close` beside the route's own
 const tracking = (log: string[], fail?: 'close') =>
@@ -175,25 +175,22 @@ describe('WebSocket message after close', () => {
 	})
 
 	it('still runs the handler of a message on an open socket', async () => {
-		let handled = 0
 		const app = new Elysia()
 			.use(websocket())
 			.ws('/ws', {
 				async beforeHandle() {
 					await Bun.sleep(10)
 				},
-				message() {
-					handled++
-				}
+				message: () => 'handled'
 			})
 			.listen(0)
 
 		const ws = newWebsocket(app.server!)
 		await wsOpen(ws)
+		const reply = wsMessage(ws)
 		ws.send('1')
-		await Bun.sleep(50)
 
-		expect(handled).toBe(1)
+		expect((await reply).data).toBe('handled')
 		await wsClosed(ws)
 		app.stop()
 	})

@@ -151,10 +151,12 @@ export function compileCookieConfig(
 				throw InvalidCookie.secret()
 		}
 
-		if (!hasGlobal)
-			for (const name in fields)
-				if (fields[name].sign && !hasUsableSecret(fields[name].secrets))
-					throw InvalidCookie.secret(name)
+		for (const name in fields)
+			if (
+				fields[name].sign &&
+				!hasUsableSecret(fields[name].secrets ?? globalSecrets)
+			)
+				throw InvalidCookie.secret(name)
 	}
 
 	return {
