@@ -211,6 +211,23 @@ corpus.push({
 	]
 })
 
+// Bun's router hands over a params object with fixed properties, which the
+// validator must coerce without writing to it (#2045).
+corpus.push({
+	id: 'params-coerced',
+	tags: ['safe-for-socket', 'param', 'schema'],
+	define: (app) =>
+		app.get(
+			'/item/:id',
+			{ params: t.Object({ id: t.Number() }) },
+			({ params }) => ({ id: params.id, type: typeof params.id })
+		),
+	requests: [
+		{ id: 'numeric', make: get('/item/5160') },
+		{ id: 'invalid-422', make: get('/item/x') }
+	]
+})
+
 corpus.push({
 	id: 'param-encoding',
 	tags: ['safe-for-socket', 'param', 'unicode'],
@@ -949,7 +966,18 @@ corpus.push({
 			yield 'a'
 			throw new Error('midstream')
 		}),
-	requests: [{ id: 'g', make: get('/g') }]
+	requests: [
+		{
+			id: 'g',
+			make: get('/g'),
+			// Bun closes the socket before sending a status; app.handle already
+			// returned a 200 whose body fails.
+			excludeLanePairs: [
+				'handle-vs-listen@jit',
+				'handle-vs-listen@precompile'
+			]
+		}
+	]
 })
 
 corpus.push({
@@ -1209,8 +1237,13 @@ corpus.push({
 		{
 			id: 'static',
 			make: () => new Request(url('/head/static'), { method: 'HEAD' }),
-			// The native static lane returns 200 while the JS lane returns 404.
-			excludeLanePairs: ['native-static-off-vs-on@listen']
+			// The native static lane, on by default when listening, returns 200
+			// while the JS lane returns 404.
+			excludeLanePairs: [
+				'native-static-off-vs-on@listen',
+				'handle-vs-listen@jit',
+				'handle-vs-listen@precompile'
+			]
 		},
 		{
 			id: 'dynamic',

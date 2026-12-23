@@ -106,6 +106,48 @@ const nativeStaticCandidateHeaders = (
 		? headers.filter(([name]) => name !== 'etag')
 		: headers
 
+// The server frames each message itself, whatever the Response says.
+const FRAMING_HEADERS = new Set([
+	'transfer-encoding',
+	'connection',
+	'keep-alive'
+])
+const IMPLICIT_CONTENT_TYPE = 'text/plain;charset=utf-8'
+
+// Besides framing, drop only what the server added: a header app.handle set
+// must still match, and an added content-length must describe handle's body.
+// HTTP forbids a HEAD body, so the socket never delivers the one handle returns.
+export function normalizeTransport(
+	method: string,
+	oracle: ResponseSnapshot,
+	candidate: ResponseSnapshot
+): [ResponseSnapshot, ResponseSnapshot] {
+	const own = new Set(oracle.headers.map(([name]) => name))
+	const isAdded = (name: string, value: string) =>
+		!own.has(name) &&
+		(name === 'etag' ||
+			(name === 'content-length' &&
+				value === String(oracle.body.byteLength)) ||
+			(name === 'content-type' && value === IMPLICIT_CONTENT_TYPE))
+
+	return [
+		{
+			...oracle,
+			headers: oracle.headers.filter(
+				([name]) => !FRAMING_HEADERS.has(name)
+			),
+			body: method === 'HEAD' ? new Uint8Array(0) : oracle.body
+		},
+		{
+			...candidate,
+			headers: candidate.headers.filter(
+				([name, value]) =>
+					!FRAMING_HEADERS.has(name) && !isAdded(name, value)
+			)
+		}
+	]
+}
+
 const arrayEqual = (a: string[], b: string[]) =>
 	a.length === b.length && a.every((v, i) => v === b[i])
 
