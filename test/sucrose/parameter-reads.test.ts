@@ -34,7 +34,8 @@ const everyChannel = {
 	cookie: true,
 	set: true,
 	route: true,
-	afterResponse: true
+	afterResponse: true,
+	url: true
 }
 
 describe('a renamed member reads the member, not the local', () => {
@@ -193,7 +194,7 @@ describe('reads that must not change', () => {
 		['(ctx) => ctx.me', ['me']],
 		[`({ ['user']: u }) => u.name`, ['user']],
 		// a comma inside the first parameter's pattern starts no later parameter
-		['({ iris, ...rest }) => rest.params', ['iris', 'params', 'rest']],
+		['({ iris, ...rest }) => rest.params', ['...', 'iris', 'params', 'rest']],
 		['({ params, ws }) => ws.status(404, params.id)', ['params']]
 	])
 })

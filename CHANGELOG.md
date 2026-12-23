@@ -13,7 +13,7 @@ Feature:
 - programmatic `defer` API
 - export `isPlainObject` from `elysia/utils`
 - on Bun, signed-cookie verification uses the native constant-time `crypto.timingSafeEqual` instead of loading `node:crypto`
-- a hook function's own `~inference` property (`{ route: true }`, missing fields false) replaces reading its source, so a plugin's global hook that keeps the context whole no longer makes every route parse headers, query, cookies and body
+- a hook function's own `~inference` property (`{ route: true }`, missing fields false; `url: false` also states it reads neither `path` nor `request`) replaces reading its source, so a plugin's global hook that keeps the context whole no longer makes every route parse headers, query, cookies and body
 - `.wrap()` passes the app that serves as a second argument, so a wrap a plugin registered knows which app it runs on
 
 Breaking Change:
@@ -58,7 +58,7 @@ Breaking Change:
 - AOT plugin `transform` hook and the rspack loader are now synchronous
 - AOT: `compileToSource` / `captureArtifacts` drop the `register` option and always emit the self-registering manifest (the `export const validators` / `handlers` / `groups` / `groupOf` / default-export form is gone)
 - AOT: remove `CompiledProgramRegistration.bf` and the `Compiled.reconstruct` getter (the setter stays)
-- AOT manifest format is now 13: an artifact built before this change is rejected at startup with `[elysia-aot] Mismatch fingerprint`, which now names the version and format of both sides; rebuild it
+- AOT manifest format is now 15: an artifact built before this change is rejected at startup with `[elysia-aot] Mismatch fingerprint`, which now names the version and format of both sides; rebuild it
 - remove `ElysiaConfig.handler` (`handler.standardHostname` was ignored; the path is taken from the request URL)
 - `.mount()` no longer takes a `{ detail }` argument; a mounted route is always `detail: { hide: true }`
 - remove the `NonResolvableMacroKey` type
@@ -207,6 +207,9 @@ Improvement:
 - AOT: string formats, unions, closed objects, `t.Refine`, `t.Record`, `t.File` / `t.Files` (with a `type` too) and a custom `error` no longer keep TypeBox in the bundle: about 340 KB (475 KB with a format) down to 135-180 KB minified. In such an app `error.all` and the 422 `errors` list only the first failure, with a shorter message, and `TypeSystem.Locale.Set` does not translate it. `t.Form`, `t.ArrayString` in a query, a schema merged from a guard, and `normalize: false` / `'typebox'` still ship TypeBox
 - AOT: a string format is looked up when the validator is built: an app that never registers it answers `500` instead of accepting any string
 - importing `setFileTypeDetector` or `fileType` no longer brings TypeBox into an AOT bundle (about 80 KB less minified)
+- Bun: `listen()` registers function routes in `Bun.serve` `routes`, as 1.x did, so Bun's router matches them and the JavaScript router is skipped. Some keep the JavaScript router and answer the same: a route whose handler or hooks, error hooks aside, read `path` or `request`, use `defer` or pass the whole context on; `*` and optional params; a partial param (`/v-:id`), and with it every `:param` route of the app if its method has others; `.all()`, custom methods and paths beyond plain ASCII; an app whose adapter has its own `parse`; a param value that decodes to more than plain URL characters; a WebSocket upgrade; an app with `onRequest`, `trace` or `wrap`, with its own `routes` in `listen()`, or with more than 64 children under one path. `app.server.reload({ fetch })` no longer replaces these routes, pass `routes: {}` with it. `nativeStaticResponse: false` turns it off
+- a route without a hook, schema or cookie that reads `query`, `headers` or a default-parsed `body` runs prewritten code instead of `new Function`
+- Bun: a route without a hook, schema or cookie that only returns a value, or reads one of `query` and `body` first, is answered in the native route itself. If its handler is an arrow function that takes nothing, or only names `params` and one of `query` and `body` (`({ params, query }) => …`), no context is created for it
 
 Bug fix:
 
@@ -329,7 +332,7 @@ Bug fix:
 - a WebSocket upgrade answered `500` when the app had `.headers()` defaults and an upgrade hook (`beforeHandle`, `transform`, `derive`, `upgrade`) wrote to `set.headers`
 - a successful WebSocket upgrade (`101`) now carries what its hooks wrote to `set.headers` and `set.cookie` (signed like an HTTP answer) and the `.headers()` defaults, as 1.x did; the `upgrade` option's headers win on a conflict
 - a Standard Schema whose `validate` returns a Promise (zod / valibot async refinements) failed every WebSocket upgrade and message with a `500`; it validates as on HTTP
-- handler source inference never reports a read set that omits a real read: a method with a computed name, a string holding a bracket, an escaped key, and a method called as a tag or in parentheses are read correctly or as unknown
+- handler source inference never reports a read set that omits a real read: a method with a computed name, a string holding a bracket, an escaped key, a method called as a tag or in parentheses, and a closure above the `const x = context` it reads are read correctly or as unknown
 - `const` and `enum` on `t.Number`, `t.Integer`, `t.Numeric` and `t.Boolean` were ignored for a value sent as a string in `query`, `params`, `headers` and `cookie`: `?tenant=9999` passed `t.Number({ const: 1 })`
 - a request without a usable `Host` (HTTP/1.0, an empty or malformed one) has a relative `request.url`, and lost the first segment of its path: `/x/admin` was routed, and seen by hooks, as `/admin`
 - a stripped AOT bundle answered a bare `500` for a route that differs from the build. The reason is now logged once per route

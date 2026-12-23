@@ -32,7 +32,8 @@ describe('declared inference', () => {
 			body: false,
 			cookie: false,
 			set: false,
-			route: true
+			route: true,
+			url: true
 		})
 	})
 
@@ -44,6 +45,16 @@ describe('declared inference', () => {
 		expect(inference.body).toBe(true)
 	})
 
+	// `url` came later: a hook that spreads the context may not declare it
+	it('reads the url unless it says otherwise', () => {
+		const declared = (inference) =>
+			declaredInference(declare((ctx) => ctx, inference)).url
+
+		expect(declared({ route: true })).toBe(true)
+		expect(declared({ url: false })).toBeUndefined()
+		expect(declared(Object.create({ url: false }))).toBe(true)
+	})
+
 	it('takes only own boolean data fields', () => {
 		expect(declaredInference(declare(() => {}, { body: 'yes', query: 1 }))).toEqual({
 			query: false,
@@ -51,7 +62,8 @@ describe('declared inference', () => {
 			body: false,
 			cookie: false,
 			set: false,
-			route: false
+			route: false,
+			url: true
 		})
 
 		const getter = (ctx) => ctx

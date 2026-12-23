@@ -8,7 +8,8 @@ export const inferenceKeys = [
 	'cookie',
 	'set',
 	'route',
-	'afterResponse'
+	'afterResponse',
+	'url'
 ] as const
 
 export const defaultInference = (fill = false): Sucrose.Inference => ({
@@ -18,7 +19,7 @@ export const defaultInference = (fill = false): Sucrose.Inference => ({
 	cookie: fill,
 	set: fill,
 	route: fill,
-	...(fill ? { afterResponse: true } : {})
+	...(fill ? { afterResponse: true, url: true } : {})
 })
 
 export function declaredInference(fn: unknown) {
@@ -31,6 +32,10 @@ export function declaredInference(fn: unknown) {
 
 	for (const field of inferenceKeys)
 		if (value[field] === true) declared[field] = true
+
+	// may be written before this field existed
+	if (!Object.hasOwn(value, 'url') || value.url !== false)
+		declared.url = true
 
 	return Object.freeze(declared)
 }

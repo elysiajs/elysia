@@ -29,6 +29,36 @@ describe('parseQueryFromURL', () => {
 		expect(parse('http://x.ab/a=b/c?k=v')).toEqual({ k: 'v' })
 	})
 
+	// a query with nothing to decode takes its own loop
+	it('reads a plain query like an encoded one', () => {
+		for (const [query, expected] of [
+			['a=1=2', { a: '1=2' }],
+			['a&b=1', { a: '', b: '1' }],
+			['b=1&a', { b: '1', a: '' }],
+			['a=&b', { a: '', b: '' }],
+			['=1', { '': '1' }],
+			['&&a=1&', { a: '1' }],
+			['a=1&a=2', { a: '2' }]
+		] as const) {
+			expect(parse(`http://x.ab/?${query}`)).toEqual(expected)
+			expect(parse(`http://x.ab/?${query}&z=%20`)).toEqual({
+				...expected,
+				z: ' '
+			})
+		}
+
+		expect(parse('http://x.ab/?a=%20')).toEqual({ a: ' ' })
+		expect(parse('http://x.ab/?a=1+2')).toEqual({ a: '1 2' })
+	})
+
+	it('keeps inherited names out of a plain query', () => {
+		const query = parse('http://x.ab/?a=1&__proto__=x')
+
+		expect(query.constructor).toBeUndefined()
+		expect(query.toString).toBeUndefined()
+		expect(Object.keys(query)).toEqual(['a', '__proto__'])
+	})
+
 	it('returns empty object when there is no query string', () => {
 		expect(parse('http://x.ab/no-query')).toEqual({})
 		expect(parse('http://x.ab/trailing?')).toEqual({})

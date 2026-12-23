@@ -43,7 +43,8 @@ describe('sucrose', () => {
 			body: false,
 			cookie: false,
 			set: false,
-			route: false
+			route: false,
+			url: true
 		})
 	})
 
@@ -173,7 +174,8 @@ describe('sucrose', () => {
 			cookie: true,
 			set: true,
 			route: true,
-			afterResponse: true
+			afterResponse: true,
+			url: true
 		})
 	})
 
@@ -204,7 +206,8 @@ describe('sucrose', () => {
 			cookie: true,
 			set: true,
 			route: true,
-			afterResponse: true
+			afterResponse: true,
+			url: true
 		})
 	})
 
@@ -313,8 +316,25 @@ describe('sucrose', () => {
 			body: false,
 			cookie: false,
 			set: false,
-			route: true
+			route: true,
+			url: true
 		})
+	})
+
+	// a route that may read the url stays off Bun's router
+	it('marks what reads the url', () => {
+		const url = (handler: any) => sucrose(handler, {} as any).url
+
+		for (const reads of [
+			({ path }: any) => path,
+			({ request }: any) => request,
+			({ qi }: any) => qi,
+			({ params, ...rest }: any) => rest,
+			(context: any) => context.path
+		])
+			expect(url(reads)).toBe(true)
+
+		expect(url(({ params, query }: any) => [params, query])).toBeUndefined()
 	})
 
 	it('handle context pass to function with sub context', () => {
@@ -330,7 +350,8 @@ describe('sucrose', () => {
 			cookie: true,
 			set: true,
 			route: true,
-			afterResponse: true
+			afterResponse: true,
+			url: true
 		})
 	})
 

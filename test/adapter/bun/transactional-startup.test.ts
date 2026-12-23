@@ -1532,7 +1532,7 @@ describe('Bun transactional startup', () => {
 			const reported = spyOn(console, 'error').mockImplementation(
 				() => {}
 			)
-			const app = new Elysia()
+			const app = new Elysia({ nativeStaticResponse: false })
 				.get('/', () => resource)
 				.onStop(() => {
 					resource = 'closed'

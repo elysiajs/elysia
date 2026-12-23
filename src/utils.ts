@@ -1544,6 +1544,13 @@ export const authorityEnd = (url: string) =>
 				? 8
 				: url.indexOf('://') + 3
 
+export function extractPath(url: string, context: any) {
+	const s = url.indexOf('/', authorityEnd(url))
+	const q = (context.qi = url.indexOf('?', s))
+
+	return (context.path = q === -1 ? url.slice(s) : url.substring(s, q))
+}
+
 export function replaceUrlPath(url: string, path: string) {
 	const i = url.indexOf('/', authorityEnd(url))
 	const qs = url.indexOf('?', i)
@@ -1854,3 +1861,13 @@ export const isAsyncLifecycle = (handlers: MaybeArray<Function> | undefined) =>
 	!!handlers && list(handlers).some(isAsyncFunction)
 
 export { prefix }
+
+const isBareArrow = /^(?:async\s*)?\(\s*\)\s*=>/
+const isSucroseOpaque = /arguments|eval|\[native code\]/
+
+/** `() => value`: takes no argument, so it cannot tell if one was passed */
+export const isContextFree = (handler: Function) => {
+	const source = Function.prototype.toString.call(handler)
+
+	return isBareArrow.test(source) && !isSucroseOpaque.test(source)
+}

@@ -147,7 +147,12 @@ function mapByTag(
 
 		case 'Response':
 			return hasSet || owned
-				? handleResponse(response as Response, activeSet, request, owned)
+				? handleResponse(
+						response as Response,
+						activeSet,
+						request,
+						owned
+					)
 				: (response as Response)
 
 		case 'Error':
@@ -261,8 +266,7 @@ export function mapResponse(
 	)
 		return mapResponseWithSet(response, set, request, owned)
 
-	if (typeof response === 'string')
-		return new Response(response, textHeaders)
+	if (typeof response === 'string') return new Response(response, textHeaders)
 
 	return mapByTag(response, set, request, owned, false)
 }
@@ -272,8 +276,7 @@ export function mapCompactResponse(
 	request?: Request,
 	owned?: boolean
 ): Response {
-	if (typeof response === 'string')
-		return new Response(response, textHeaders)
+	if (typeof response === 'string') return new Response(response, textHeaders)
 
 	return mapByTag(response, undefined, request, owned, false)
 }

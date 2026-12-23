@@ -158,7 +158,8 @@ export const materialiseHandlers = (
 			f: h.code
 				? (fn(Source.handlerFactory(h.alias, h.code)) as any)
 				: undefined,
-			k: h.k
+			k: h.k,
+			...(h.light && { l: h.light })
 		}
 	}
 	return m

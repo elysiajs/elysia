@@ -10,7 +10,8 @@ const allContextProperties = {
 	cookie: true,
 	set: true,
 	route: true,
-	afterResponse: true
+	afterResponse: true,
+	url: true
 }
 
 const queryOnly = {

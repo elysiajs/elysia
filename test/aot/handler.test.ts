@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from 'bun:test'
+import { createNativeLane } from '../../src/handler/fetch'
 import { Elysia, t } from '../../src'
 import { Validator } from '../../src/validator'
 import { Compiled } from '../../src/compile/aot'
@@ -7,7 +8,12 @@ import {
 	endHandlerCapture
 } from '../../src/compile/aot-capture'
 import { compileToSource } from '../../src/plugin/aot/source'
-import { materialise, materialiseHandlers, registerManifest } from './_manifest'
+import {
+	compileFromFrozenHandler,
+	materialise,
+	materialiseHandlers,
+	registerManifest
+} from './_manifest'
 import { post, json } from '../utils'
 
 /** Captured handlers bind emitted factories without request-time evaluation. */
@@ -81,6 +87,102 @@ describe('AOT handler freeze', () => {
 		await expect(jit.json()).resolves.toEqual({ ok: true, n: 5 })
 	})
 
+	// a build without function source would infer that every route reads the url
+	it('carries whether a route reads the url', async () => {
+		// only the captured hook leaves the url alone, so this process cannot infer it
+		const frozen = await compileFromFrozenHandler(() =>
+			new Elysia()
+				.onBeforeHandle(
+					process.env.ELYSIA_AOT_BUILD
+						? () => {}
+						: ({ path }) => void path
+				)
+				.get('/:id', () => 'ok')
+		)
+		expect(frozen['compiled']![0]!['~light']).toBeTruthy()
+	})
+
+	it('does not take whether it reads the url from a polluted prototype', async () => {
+		Object.defineProperty(Object.prototype, 'l', {
+			value: 2,
+			configurable: true
+		})
+		try {
+			const frozen = await compileFromFrozenHandler(() =>
+				new Elysia()
+					.onBeforeHandle(({ path }) => void path)
+					.get('/', () => 'ok')
+			)
+			expect(frozen['compiled']![0]!['~light']).toBeUndefined()
+		} finally {
+			delete (Object.prototype as any).l
+		}
+	})
+
+	// above level 1 the native lane answers without the compiled route
+	it.each([
+		[2, () => new Elysia().get('/', () => 'ok')],
+		[2, () => new Elysia().get('/', ({ params }) => params)],
+		[
+			undefined,
+			() =>
+				new Elysia().get('/', function () {
+					return arguments.length
+				})
+		],
+		[
+			undefined,
+			() => new Elysia().get('/', (...all: unknown[]) => all.length)
+		],
+		[3, () => new Elysia().get('/', ({ query }) => query)],
+		[1, () => new Elysia().get('/', ({ headers }) => headers)],
+		[1, () => new Elysia().get('/', ({ route }) => route)],
+		[1, () => new Elysia().get('/', ({ set }) => set.status)],
+		[4, () => new Elysia().post('/', ({ body }) => body)],
+		[1, () => new Elysia().post('/', ({ body, query }) => [body, query])],
+		[
+			1,
+			() => new Elysia().post('/', ({ body, headers }) => [body, headers])
+		],
+		[
+			1,
+			() => new Elysia().post('/', { body: t.Any() }, ({ body }) => body)
+		],
+		[
+			1,
+			() => new Elysia().post('/', { parse: 'text' }, ({ body }) => body)
+		],
+		[1, () => new Elysia().onError(() => {}).post('/', ({ body }) => body)],
+		[
+			1,
+			() =>
+				new Elysia()
+					.onAfterHandle(() => {})
+					.post('/', ({ body }) => body)
+		],
+		[
+			1,
+			() =>
+				new Elysia().post(
+					'/',
+					{ cookie: t.Cookie({}) },
+					({ body }) => body
+				)
+		],
+		[1, () => new Elysia().onError(() => {}).get('/', () => 'ok')],
+		[1, () => new Elysia().onAfterHandle(() => {}).get('/', () => 'ok')],
+		[1, () => new Elysia().onBeforeHandle(() => {}).get('/', () => 'ok')],
+		[1, () => new Elysia().get('/', { query: t.Object({}) }, () => 'ok')],
+		[1, () => new Elysia().get('/', { response: t.String() }, () => 'ok')]
+	] as [number | undefined, () => Elysia][])(
+		'carries how much of the route is left to run: %i, %p',
+		async (light, build) => {
+			const frozen = await compileFromFrozenHandler(build)
+
+			expect(frozen['compiled']![0]!['~light'] as unknown).toBe(light)
+		}
+	)
+
 	// The production mask lives in the shared settlement the route's error
 	// hooks resume (`aes`, then `fre`), so a manifest frozen in development
 	// must still mask a 5xx once NODE_ENV flips
@@ -124,6 +226,30 @@ describe('AOT handler freeze', () => {
 		} finally {
 			if (previousNodeEnv === undefined) delete process.env.NODE_ENV
 			else process.env.NODE_ENV = previousNodeEnv
+		}
+	})
+
+	// same route shape, but only the built handler can do without a context
+	it('passes the context to a runtime handler that has a default for it', async () => {
+		;(new Elysia().get('/', () => 'build') as any).compile()
+		const handlers = endHandlerCapture()
+		endValidatorCapture()
+		registerManifest({ handlers: materialiseHandlers(handlers) })
+
+		delete process.env.ELYSIA_AOT_BUILD
+		const handler = (context: any = { path: 'default' }) => context.path
+		const app = new Elysia().get('/', handler) as any
+		app.compile()
+		expect(app.compiled[0]['~light']).toBe(2)
+
+		const lane = createNativeLane(app, app.fetch)(0, 'GET', [], handler)
+		// the first request finds the compiled route, the next ones reuse it
+		for (let i = 0; i < 2; i++) {
+			const response = (await lane(
+				new Request('http://localhost/'),
+				null
+			)) as Response
+			expect(await response.text()).not.toBe('default')
 		}
 	})
 
@@ -179,8 +305,11 @@ describe('AOT handler emit dedup', () => {
 		expect((src.match(/const _h\d+ =/g) ?? []).length).toBe(1)
 		expect((src.match(/const _a\d+ =/g) ?? []).length).toBe(1)
 		expect(
-			(src.match(/const _w\d+ = \{ a: _a0, f: _h0, k: \d+ \}/g) ?? [])
-				.length
+			(
+				src.match(
+					/const _w\d+ = \{ a: _a0, f: _h0, k: \d+, l: [123] \}/g
+				) ?? []
+			).length
 		).toBe(3)
 
 		// the same schema three times is one shape: one wrapper

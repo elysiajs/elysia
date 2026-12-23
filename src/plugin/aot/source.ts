@@ -621,6 +621,7 @@ function emitRegistration(
 			continue
 		}
 
+		const meta = [k, h.light && `l: ${h.light}`].filter(Boolean).join(', ')
 		const src = Source.handlerFactory(h.alias, h.code)
 
 		let fref = factoryRef.get(src)
@@ -630,7 +631,7 @@ function emitRegistration(
 			handlerDecls += `const ${fref} = ${src}\n`
 		}
 
-		let wref = handlerRef.get(fref + k)
+		let wref = handlerRef.get(fref + meta)
 		if (wref === undefined) {
 			let aref = aliasRef.get(h.alias)
 			if (aref === undefined) {
@@ -642,8 +643,8 @@ function emitRegistration(
 			}
 
 			wref = `_w${handlerRef.size}`
-			handlerRef.set(fref + k, wref)
-			handlerDecls += `const ${wref} = { a: ${aref}, f: ${fref}, ${k} }\n`
+			handlerRef.set(fref + meta, wref)
+			handlerDecls += `const ${wref} = { a: ${aref}, f: ${fref}, ${meta} }\n`
 		}
 
 		;(handlerTree[h.method] ??= {})[h.path] = wref

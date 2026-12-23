@@ -82,6 +82,7 @@ export const warnAotDrift = warnDrift
 import { JITProbe } from '../jit-probe'
 
 import {
+	isContextFree,
 	compactBeforeHandleConflicts,
 	compactBeforeHandlePrefix,
 	evictOldestHalf,
@@ -114,12 +115,14 @@ export const targetsBun = () => captureHeaderShorthand ?? isBun
 const createInlineHandler = (
 	map: (value: unknown, ...rest: unknown[]) => unknown,
 	h: (context: Context) => unknown,
-	mode?: 0 | 1 | 2
+	mode?: 0 | 1 | 2,
+	// a route that parses a body awaits a thenable even if it is an `Error`
+	settleFirst?: boolean
 ) =>
 	((c: Context) => {
 		if (mode === 2) materializeSetHeaders(c.set)
 		const r = h(c)
-		if (r instanceof Error) throw r
+		if (r instanceof Error && !(settleFirst && isThenable(r))) throw r
 		if (isThenable(r))
 			return Promise.resolve(r).then((v) =>
 				mode
@@ -132,8 +135,48 @@ const createInlineHandler = (
 			: map(r, c.request, true)
 	}) as CompiledHandler
 
-const isBareArrow = /^(?:async\s*)?\(\s*\)\s*=>/
-const isSucroseOpaque = /arguments|eval|\[native code\]/
+const createInputHandler = (
+	next: CompiledHandler,
+	query: boolean,
+	headers: boolean
+) =>
+	((c: any) => {
+		if (query) c.query = parseQueryFromURL(c.request.url, c.qi)
+		if (headers) c.headers = c.request.headers.toJSON()
+
+		return next(c)
+	}) as CompiledHandler
+
+const createBodyHandler = (
+	next: CompiledHandler,
+	parse: ElysiaAdapter['parse'],
+	headers: boolean
+) =>
+	(async (c: any) => {
+		try {
+			const type = normalizeContentType(
+				(headers
+					? c.headers['content-type']
+					: c.request.headers.get('content-type')) || ''
+			)
+
+			if (type && hasRequestBody(c.request))
+				c.body = await (type === 'application/json' ||
+				type.endsWith('+json')
+					? parse.json(c)
+					: parse.default(c, type))
+		} catch (error) {
+			throw new ParseError(error as Error)
+		}
+
+		return next(c)
+	}) as CompiledHandler
+
+// what `compileHandlerJit` links for a route with no hook, schema or cookie
+const inlineAlias = /^(msh,)?(pq,)?(nc,hb,pj,pd,pe,)?(rc|rm)(,fe)?$/
+
+// the same, but at most one input is read before the handler
+const directAlias = /^(pq,|nc,hb,pj,pd,pe,)?rc(,rm)?(,fe)?$/
 
 /**
  * Live-JIT only: a context-free arrow on a bare route maps its value
@@ -149,8 +192,7 @@ export function inlineBareRoute(
 	// A forged own `toString` makes sucrose widen every channel
 	if (Object.hasOwn(handler, 'toString')) return
 
-	const source = Function.prototype.toString.call(handler)
-	if (!isBareArrow.test(source) || isSucroseOpaque.test(source)) return
+	if (!isContextFree(handler)) return
 
 	const compact = adapter.response.compact
 	return compact
@@ -727,7 +769,7 @@ export function compileHandlerJit(
 		code += tc!.init('tr', 'rid')
 	}
 
-	// paramless handler
+	// set by a statement that links no name, see `isBare`
 	let inlineUnsafe = false
 
 	// a static route too: `/a` also answers `/a/`, so `path` isn't the route
@@ -784,7 +826,7 @@ export function compileHandlerJit(
 						: fromEntries
 			}\n`
 		)
-		inlineUnsafe = true
+		if (!hasHeaderShorthand) inlineUnsafe = true
 	}
 
 	if (hasBody) {
@@ -1494,6 +1536,26 @@ export function compileHandlerJit(
 		code = `(function(){\n${factoryHelpers}return ${code}})()`
 
 	const alias = aliasKeys.join(',')
+	const isGeneratorHandler =
+		isHandleFunction &&
+		(handler as Function).constructor.name.endsWith('GeneratorFunction')
+
+	// every other statement links a name, so `alias` tells what the route does
+	const isBare =
+		isHandleFunction && !isGeneratorHandler && !hasTrace && !inlineUnsafe
+
+	const direct = isBare && !hasHeaders ? directAlias.exec(alias) : null
+	const level = !direct ? 1 : !direct[1] ? 2 : direct[1] === 'pq,' ? 3 : 4
+	const light = state.light ? level : undefined
+	const withLight = (compiled: CompiledHandler) => {
+		if (light) {
+			compiled['~light'] = light
+			compiled['~handler'] = handler as Function
+		}
+
+		return compiled
+	}
+
 	const fullAlias = alias ? `rt,fre,${alias}` : 'rt,fre'
 	captureHandler({
 		method,
@@ -1501,31 +1563,39 @@ export function compileHandlerJit(
 		alias: fullAlias,
 		code,
 		k: shape,
+		light,
 		setCookie: state.canSetCookie
 	})
 	onEmit?.(code)
 	if (vali) vali.response = undefined
 
-	const isGeneratorHandler =
-		isHandleFunction &&
-		(handler as Function).constructor.name.endsWith('GeneratorFunction')
+	if (isBare) {
+		const inline = inlineAlias.exec(alias)
+		if (inline && (!inline[5] || (!isAsync && !syncErrorHook))) {
+			let lane =
+				inline[4] === 'rc'
+					? createInlineHandler(
+							responseCompact!,
+							handler as any,
+							0,
+							!!inline[3]
+						)
+					: createInlineHandler(
+							responseMap as any,
+							handler as any,
+							inline[1] ? 2 : 1,
+							!!inline[3]
+						)
 
-	if (!hasTrace && isHandleFunction && !isGeneratorHandler && !inlineUnsafe) {
-		const syncPlain = !isAsync && !syncErrorHook
-		if (alias === 'rc' || (syncPlain && alias === 'rc,fe'))
-			return createInlineHandler(responseCompact!, handler as any)
-		if (
-			alias === 'rm' ||
-			alias === 'msh,rm' ||
-			(syncPlain && (alias === 'rm,fe' || alias === 'msh,rm,fe'))
-		)
-			return createInlineHandler(
-				responseMap as any,
-				handler as any,
-				responseMode === 'set-with-default-headers' && inference.set
-					? 2
-					: 1
+			if (inline[3])
+				lane = createBodyHandler(lane, adapter.parse, hasHeaders)
+
+			return withLight(
+				inline[2] || hasHeaders
+					? createInputHandler(lane, !!inline[2], hasHeaders)
+					: lane
 			)
+		}
 	}
 
 	// per route, hit or miss: a fresh isolate still needs `new Function`
@@ -1547,5 +1617,5 @@ export function compileHandlerJit(
 		factoryCache.set(key, factory)
 	}
 
-	return factory(handler, ...paramValues)
+	return withLight(factory(handler, ...paramValues))
 }

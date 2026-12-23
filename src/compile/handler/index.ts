@@ -841,7 +841,11 @@ export function compileHandler(
 		!isNotEmpty(frozenRoot['~ext']?.headers)
 	) {
 		const inline = inlineBareRoute(handler as Function, adapter)
-		if (inline) return inline
+		if (inline) {
+			inline['~light'] = 2
+			inline['~handler'] = handler as Function
+			return inline
+		}
 	}
 
 	const state = describeRoute({

@@ -2,6 +2,7 @@ import { env } from '../universal'
 import { isNotEmpty, nullObject } from '../utils'
 import packageJson from '../../package.json'
 import type { CoerceNode } from '../type/coerce'
+import type { LightRoute } from '../types'
 import type { gatherCookieConfig } from '../type/cookie-config'
 import type {
 	collapseCoercionErrors,
@@ -23,7 +24,7 @@ import type { buildFindCustomError } from '../type/validator/custom-error'
 import type { checkFileTypes } from '../type/elysia/file-type'
 import type { ValidatorOptions } from '../validator'
 
-export const AOT_MANIFEST_FORMAT = 14
+export const AOT_MANIFEST_FORMAT = 15
 
 export interface AotFingerprint {
 	abi: string
@@ -197,6 +198,8 @@ export interface FrozenHandler {
 	// WS only: a hook reads `cookie`. Never re-inferred on replay, a build
 	// without function source would infer that every hook reads everything
 	c?: boolean
+	// `~light` of the compiled handler, never re-inferred for the same reason
+	l?: LightRoute
 }
 
 export interface HandlerManifest {
@@ -762,6 +765,7 @@ export interface CapturedHandler {
 	// empty on a WS route
 	code: string
 	k: number | undefined
+	light?: LightRoute
 	// WS only: the route built a cookie config, see `planFromReport`
 	cookie?: boolean
 	// WS only: a hook reads `cookie`, see `FrozenHandler.c`

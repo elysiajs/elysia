@@ -16,7 +16,8 @@ import {
 	resolvedWsOf,
 	throwLifecycleErrors
 } from '../../utils'
-import { origin } from '../../constants'
+import { dangerousKeys, origin } from '../../constants'
+import { createNativeLane } from '../../handler/fetch'
 import { isProduction } from '../../universal/is-production'
 import { preloadTypebox } from '../../type/bridge'
 
@@ -217,21 +218,65 @@ function isNativePath(path: string) {
 	return true
 }
 
+const paramNames = (path: string) =>
+	path
+		.split('/')
+		.filter((s) => s[0] === ':')
+		.map((s) => s.slice(1))
+
+const shapeOf = (path: string) => path.replace(/:[^/]+/g, ':')
+
+// Bun scans siblings one by one: past this many the JS router is faster
+const MAX_CHILDREN = 64
+
+function isWide(routes: NativeRoutes) {
+	const children = new Map<string, Set<string>>()
+
+	for (const path in routes) {
+		let at = 0
+		while (at !== -1) {
+			const parent = path.slice(0, at)
+			const next = path.indexOf('/', at + 1)
+			const child = path.slice(at, next === -1 ? undefined : next)
+
+			let seen = children.get(parent)
+			if (!seen) children.set(parent, (seen = new Set()))
+			if (seen.add(child).size > MAX_CHILDREN) return true
+
+			at = next
+		}
+	}
+
+	return false
+}
+
+const isPlainPath = (path: string) =>
+	path.split('/').length <= 100 &&
+	/^(?:\/(?!\.\.?(?:\/|$))[\w\-.~!$&'()+,;=@:]*)+$/.test(path)
+
+const isNativeParamPath = (path: string) =>
+	isPlainPath(path) &&
+	isNativePath(path) &&
+	!paramNames(path).some((name) => dangerousKeys.has(name))
+
 /**
  * Routes Bun serves natively: HTML bundles, promoted static Responses (only
- * with `promote`), and with a `handoff` the `:param` / `*` bundles plus a
- * hand-off entry for every other route of their method
+ * with `promote`), function routes (only with `functions`), and with a
+ * `handoff` the `:param` / `*` bundles plus a hand-off entry for every other
+ * route of their method
  */
 export function collectNativeRoutes(
 	app: AnyElysia,
 	handoff?: (request: Request, server: unknown) => unknown,
-	promote?: boolean
-) {
+	promote?: boolean,
+	functions?: 'all' | 'static'
+): NativeRoutes | undefined {
 	// `~routeTable` outlives #invalidateRouter: trust it only right after a
 	// build (`promote` callers read `app.fetch` first), else a sealed one
 	let table =
 		app['~generation']?.routeTable ??
 		(promote ? app['~routeTable'] : undefined)
+
 	if (!table) {
 		// before the first build: bundles only, from the declared rows
 		const declared = app['~routes']
@@ -241,6 +286,7 @@ export function collectNativeRoutes(
 			)
 		)
 			return
+
 		table = buildRouteTable(declared)
 	}
 
@@ -259,12 +305,22 @@ export function collectNativeRoutes(
 			!frozenRoot['~ext']?.hoc?.length
 	}
 
+	const lane =
+		promoteResponses &&
+		functions &&
+		handoff &&
+		app['compiled'] &&
+		!app['~hasTrace']
+			? createNativeLane(app, handoff)
+			: undefined
+
 	const { method: methods, path: paths, handler: handlers, flags } = table
 	const strictPath = app['~config']?.strictPath === true
 	const routeIndex = new Map<string, Map<string, number>>()
 
 	let dynamic: Set<string> | undefined
-	let bundles: number[] | undefined
+	let natives: number[] | undefined
+	let hasParamLane = false
 	let hasCandidate = false
 
 	for (let i = 0; i < length; i++) {
@@ -283,17 +339,24 @@ export function collectNativeRoutes(
 		}
 
 		if (flags[i] & RouteFlag.Dynamic) {
-			if (bundle && handoff) {
+			const paramLane =
+				!!lane && functions === 'all' && isNativeParamPath(paths[i])
+			if (bundle ? handoff : paramLane) {
 				;(dynamic ??= new Set()).add(method)
-				;(bundles ??= []).push(i)
+				;(natives ??= []).push(i)
+				if (!bundle) hasParamLane = true
 			}
 			continue
 		}
 
-		if (bundle || (promoteResponses && typeof h !== 'function'))
+		const path = paths[i]
+		if (
+			bundle ||
+			(promoteResponses && typeof h !== 'function') ||
+			(lane && isPlainPath(path))
+		)
 			hasCandidate = true
 
-		const path = paths[i]
 		let pathsByMethod = routeIndex.get(method)
 		if (!pathsByMethod) routeIndex.set(method, (pathsByMethod = new Map()))
 
@@ -309,8 +372,18 @@ export function collectNativeRoutes(
 	if (!hasCandidate && !dynamic) return
 
 	let routes: NativeRoutes | undefined
-	const add = (method: string, path: string, value: unknown) =>
-		(((routes ??= nullObject())[path] ??= nullObject())[method] = value)
+	const add = (method: string, path: string, value: unknown) => {
+		const entry = ((routes ??= nullObject())[path] ??= nullObject())
+		entry[method] = value
+
+		// Bun answers HEAD from GET, the JS lane only from a HEAD route
+		if (method === 'GET' && lane && typeof value === 'function')
+			entry.HEAD ??= handoff
+	}
+	const settled = () =>
+		lane && routes && isWide(routes)
+			? collectNativeRoutes(app, handoff, promote)
+			: routes
 
 	if (hasCandidate)
 		for (const [method, byMethod] of routeIndex)
@@ -318,11 +391,12 @@ export function collectNativeRoutes(
 				if (i < 0) continue
 
 				const h = handlers[i]
-				const value = isHTMLBundle(h)
-					? h
-					: promoteResponses && typeof h !== 'function'
-						? buildNativeStaticResponse(routeRow(table, i), app)
-						: undefined
+				let value: unknown
+				if (isHTMLBundle(h)) value = h
+				else if (promoteResponses && typeof h !== 'function')
+					value = buildNativeStaticResponse(routeRow(table, i), app)
+				if (!value && lane && isPlainPath(path))
+					value = lane(i, method, [], h as any)
 				if (!value) continue
 
 				const needsEncode = !!(flags[i] & RouteFlag.Encode)
@@ -336,9 +410,11 @@ export function collectNativeRoutes(
 				}
 			}
 
-	if (!dynamic) return routes
+	if (!dynamic) return settled()
 
 	const handoffs: [key: string, method: string][] = []
+	// the JS router keeps the last route of a shape, Bun the last key
+	const owners = new Map<string, number>()
 
 	for (let i = 0; i < length; i++) {
 		const method = methods[i]
@@ -354,6 +430,8 @@ export function collectNativeRoutes(
 		if (!targets) continue
 
 		for (const variant of expandOptional(path)) {
+			owners.set(method + shapeOf(variant), i)
+
 			// a trailing `*` already matches the trailing slash
 			const loose =
 				strictPath || variant.endsWith('*')
@@ -364,12 +442,20 @@ export function collectNativeRoutes(
 				? [variant]
 				: [variant, loose]) {
 				if (!isNativePath(raw)) {
+					if (hasParamLane)
+						return collectNativeRoutes(
+							app,
+							handoff,
+							promote,
+							'static'
+						)
+
 					if (!isProduction())
 						console.warn(
 							`[Elysia] ${method} ${path} cannot be expressed in Bun's router, so :param / * HTML bundles are not served natively (they would shadow it)`
 						)
 
-					return routes
+					return settled()
 				}
 
 				const encoded = encodeURI(raw)
@@ -381,13 +467,29 @@ export function collectNativeRoutes(
 		}
 	}
 
-	for (const i of bundles!) add(methods[i], paths[i], handlers[i])
+	for (const i of natives!)
+		if (isHTMLBundle(handlers[i])) add(methods[i], paths[i], handlers[i])
+
+	for (const i of natives!) {
+		const method = methods[i]
+		const path = paths[i]
+		// the loose twin stays a hand-off: `/:id/` or `/*` may win over it
+		if (
+			owners.get(method + shapeOf(path)) === i &&
+			!routes?.[path]?.[method]
+		)
+			add(
+				method,
+				path,
+				lane!(i, method, paramNames(path), handlers[i] as any)
+			)
+	}
 
 	// a promoted static Response or bundle keeps its slot
 	for (const [key, method] of handoffs)
-		(routes![key] ??= nullObject())[method] ??= handoff
+		((routes ??= nullObject())[key] ??= nullObject())[method] ??= handoff
 
-	return routes
+	return settled()
 }
 
 export const collectHTMLBundleRoutes = (
@@ -441,6 +543,9 @@ export const BunAdapter = {
 		const _config = (app['~config'] as any)?.serve
 		const serve = _config ? { ..._config, ..._options } : _options
 
+		// `publish` replaces `serve.routes`
+		const hasUserRoutes = !!serve.routes
+
 		const handoff = (request: Request, server: unknown) =>
 			(serve.fetch as Function)(request, server)
 
@@ -468,7 +573,8 @@ export const BunAdapter = {
 						error: unavailableFetch,
 						routes: htmlRoutes ?? {}
 					}
-				: serve
+				: // `bun --hot` reuses the server, with the replaced app's routes
+					{ ...serve, routes: {} }
 		))
 
 		let live: ((request: Request, server: unknown) => unknown) | undefined
@@ -484,7 +590,12 @@ export const BunAdapter = {
 			let routes: NativeRoutes | undefined
 
 			try {
-				routes = collectNativeRoutes(app as AnyElysia, handoff, true)
+				routes = collectNativeRoutes(
+					app as AnyElysia,
+					handoff,
+					true,
+					hasUserRoutes ? undefined : 'all'
+				)
 			} catch (error) {
 				console.warn(SKIP_PROMOTION, error)
 			}

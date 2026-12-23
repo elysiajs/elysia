@@ -15,31 +15,37 @@ import {
 } from './utils'
 
 import { createContext, type Context } from '../context'
+import { parseQueryFromURL } from '../parse-query'
+import { mapCompactResponse } from '../adapter/web-standard/handler'
 import { origin } from '../constants'
 import { createErrorHandler, maskedResponse, signFailed } from './error'
 import { compileCookieConfig } from '../cookie/config'
 import { signCookieValues } from '../cookie/utils'
 import {
+	isContextFree,
 	flattenChain,
 	frozenRootOf,
 	nullObject,
 	isNotEmpty,
 	isThenable,
-	authorityEnd
+	extractPath
 } from '../utils'
 import { handleSet, hput, materializeSetHeaders } from '../adapter/utils'
-import { InternalServerError, NotFound, PROBLEM_JSON } from '../error'
+import {
+	InternalServerError,
+	NotFound,
+	ParseError,
+	PROBLEM_JSON
+} from '../error'
 
-import type { AppHook, CompiledHandler, MaybePromise } from '../types'
+import type {
+	AppHook,
+	CompiledHandler,
+	LightRoute,
+	MaybePromise
+} from '../types'
 import type { WSMatcher } from '../ws/types'
 import type { Server } from '../universal/server'
-
-function extractPath(url: string, context: any) {
-	const s = url.indexOf('/', authorityEnd(url))
-	const q = (context.qi = url.indexOf('?', s))
-
-	return (context.path = q === -1 ? url.slice(s) : url.substring(s, q))
-}
 
 // Default 404 that still emits `Elysia.headers` defaults / hook-set headers + cookies.
 function notFound(context: Context): Response {
@@ -308,9 +314,10 @@ function finalMap(
 	const baseMapResponse = (app['~config']?.adapter ?? defaultAdapter).response
 		.map as BaseMapResponse
 	const request = context.request
-	if (!sign) return baseMapResponse(response, set, request, true)
+	if (!sign)
+		return baseMapResponse(response, set, request, true)
 
-	// a body can write while it is mapped, signed again in `handleSet`
+		// a body can write while it is mapped, signed again in `handleSet`
 	;(set as { '~sign'?: Function })['~sign'] = sign
 
 	let pending: any
@@ -453,7 +460,6 @@ function createRouteFinalizer(
 					: plainMap) as any,
 				allowUnsafe
 			)
-
 			;(routeHandlers ??= new WeakMap()).set(route, handle)
 		}
 
@@ -917,6 +923,305 @@ function createFullFetchHandler(
 		} catch (error) {
 			return failRoute(context, error as Error)
 		}
+	}
+}
+
+const plainCodes = Uint8Array.from({ length: 128 }, (_, code) =>
+	/[\w\-.~!$&'()*+,;=:@]/.test(String.fromCharCode(code)) ? 1 : 0
+)
+
+function isPlainParam(value: string) {
+	if (!value || value === '.' || value === '..') return false
+
+	for (let i = 0; i < value.length; i++)
+		if (!plainCodes[value.charCodeAt(i)]) return false
+
+	return true
+}
+
+function isSizedJSON({ headers }: Request) {
+	if (headers.get('content-type') !== 'application/json') return false
+	const length = headers.get('content-length')
+
+	return length !== null && length !== '0'
+}
+
+const destructuredInput = /^(?:async\s*)?\(\s*\{([\w$\s:,]*)\}\s*\)\s*=>/
+
+/**
+ * `~light` level of a handler that names all it can see, as
+ * `({ params, query }) => …`, and so does not need the context itself
+ */
+function visibleLevel(handler: Function, hasParams: boolean) {
+	if (isContextFree(handler)) return 2
+
+	const input = destructuredInput.exec(
+		Function.prototype.toString.call(handler)
+	)?.[1]
+	// `({}) => …` names nothing but still needs an object
+	if (!input?.trim()) return
+
+	let level: LightRoute = 2
+	for (const property of input.split(',')) {
+		const name = property.split(':', 1)[0].trim()
+
+		if (!name || (name === 'params' && hasParams)) continue
+		if ((name !== 'query' && name !== 'body') || level !== 2) return
+		level = name === 'query' ? 3 : 4
+	}
+
+	return level
+}
+
+function readParams(request: Request, names: string[]) {
+	const matched = (request as any).params
+	const params: Record<string, string> = {}
+
+	// last first, the key order of the JS router
+	for (let i = names.length - 1; i >= 0; i--) {
+		const value = matched[names[i]]
+		if (!isPlainParam(value)) return
+		params[names[i]] = value
+	}
+
+	return params
+}
+
+/**
+ * `fetch` for a route Bun's router already matched: no routing and no read of
+ * `request.url`, the slowest part. Anything but the plain case goes to `fetch`
+ */
+export function createNativeLane(
+	app: AnyElysia,
+	fetch: (request: Request, server: unknown) => unknown
+) {
+	const Context = createContext(app)
+	const finalize = app['~finalizeError']!
+	const hasWS = !!app['~hasWS']
+	const adapter = frozenRootOf(app)['~config']?.adapter ?? defaultAdapter
+	// a custom parser may read `path`, which a lane leaves unset
+	if (adapter.parse !== defaultAdapter.parse) return
+
+	const canMap = adapter.response.compact === mapCompactResponse
+
+	const contextOf = (request: Request, server: unknown) => {
+		const context = new Context(request)
+		context.server = (server as Server) ?? null
+
+		return context
+	}
+
+	// a new context will do: these routes have no error hook to read it
+	const fail = (request: Request, server: unknown, error: unknown) =>
+		finalize(contextOf(request, server), error as Error)
+
+	// checks in the order the compiled route does, a getter can tell
+	const answer = (
+		value: any,
+		request: Request,
+		server: unknown,
+		// a route that parses a body awaits a thenable even if it is an `Error`
+		settleFirst?: boolean
+	) => {
+		if (typeof value === 'string') return new Response(value)
+
+		let thenable: boolean
+		const proto =
+			typeof value === 'object' && value !== null
+				? Object.getPrototypeOf(value)
+				: undefined
+		if (proto === Object.prototype || proto === Array.prototype) {
+			thenable = typeof value.then === 'function'
+			if (
+				!thenable &&
+				(proto === Array.prototype || typeof value.next !== 'function')
+			)
+				return Response.json(value)
+		} else {
+			if (value instanceof Error && !(settleFirst && isThenable(value)))
+				throw value
+			thenable = isThenable(value)
+		}
+
+		const response: any = thenable
+			? Promise.resolve(value).then((value) =>
+					mapCompactResponse(
+						forwardError(value) as any,
+						request,
+						true
+					)
+				)
+			: mapCompactResponse(value, request, true)
+
+		return isThenable(response)
+			? Promise.resolve(response).catch((error) =>
+					fail(request, server, error)
+				)
+			: response
+	}
+
+	const answerJSON = (
+		handler: (context: Context) => unknown,
+		request: Request,
+		server: unknown,
+		input: Partial<Context>
+	) => {
+		const parseFailed = (error: Error) =>
+			fail(request, server, new ParseError(error))
+
+		let body: unknown
+		try {
+			body = defaultAdapter.parse.json(input as Context)
+		} catch (error) {
+			return parseFailed(error as Error)
+		}
+
+		return Promise.resolve(body).then((body) => {
+			try {
+				input.body = body as any
+
+				return answer(handler(input as Context), request, server, true)
+			} catch (error) {
+				return fail(request, server, error)
+			}
+		}, parseFailed)
+	}
+
+	return (
+		index: number,
+		method: string,
+		names: string[],
+		userHandler: (context: Context) => unknown
+	) => {
+		const maybeWS = hasWS && method === 'GET'
+		const length = names.length
+
+		// kept until `.compile()` replaces the table
+		let compiled: CompiledHandler[] | undefined
+		let handler: CompiledHandler | undefined
+		let light: LightRoute | undefined
+
+		const lane = (request: Request, server: unknown) => {
+			if (!light || compiled !== app['compiled']) {
+				compiled = app['compiled']
+				handler = compiled?.[index]
+				// own: a polluted prototype must not vouch for a guarded route
+				light =
+					handler && Object.hasOwn(handler, '~light')
+						? handler['~light']
+						: undefined
+				if (!light) return fetch(request, server)
+
+				// a macro may have replaced the handler
+				if (!canMap || handler!['~handler'] !== userHandler) light = 1
+			}
+
+			if (maybeWS && request.headers.has('upgrade'))
+				return fetch(request, server)
+
+			let params: Record<string, string> | undefined
+			if (length) {
+				params = readParams(request, names)
+				if (!params) return fetch(request, server)
+			}
+
+			const context = contextOf(request, server)
+			if (params) context.params = params as any
+
+			origin.request = request
+			try {
+				if (light > 1 && (light !== 4 || isSizedJSON(request))) {
+					if (light === 4)
+						return answerJSON(userHandler, request, server, context)
+
+					if (light === 3)
+						context.query = parseQueryFromURL(request.url) as any
+
+					return answer(userHandler(context), request, server)
+				}
+
+				const result = handler!(context)
+
+				return isThenable(result)
+					? Promise.resolve(result).catch((error) =>
+							finalize(context, error)
+						)
+					: result
+			} catch (error) {
+				return finalize(context, error as Error)
+			} finally {
+				origin.request = undefined
+			}
+		}
+
+		const level =
+			typeof userHandler === 'function' && !maybeWS
+				? visibleLevel(userHandler, length !== 0)
+				: undefined
+
+		// lanes without a context, a closure each: a shared one is slower
+		if (level === 4)
+			return (request: Request, server: unknown) => {
+				if (
+					light !== 4 ||
+					compiled !== app['compiled'] ||
+					!isSizedJSON(request)
+				)
+					return lane(request, server)
+
+				const input: Partial<Context> = { request }
+				if (length) {
+					const params = readParams(request, names)
+					if (!params) return fetch(request, server)
+					input.params = params as any
+				}
+
+				return answerJSON(userHandler, request, server, input)
+			}
+
+		if (level === 3 || (level && length))
+			return (request: Request, server: unknown) => {
+				if (light !== level || compiled !== app['compiled'])
+					return lane(request, server)
+
+				const input: Partial<Context> = {}
+				if (length) {
+					const params = readParams(request, names)
+					if (!params) return fetch(request, server)
+					input.params = params as any
+				}
+
+				try {
+					if (level === 3)
+						input.query = parseQueryFromURL(request.url) as any
+
+					return answer(
+						userHandler(input as Context),
+						request,
+						server
+					)
+				} catch (error) {
+					return fail(request, server, error)
+				}
+			}
+
+		if (level)
+			return (request: Request, server: unknown) => {
+				if (light !== 2 || compiled !== app['compiled'])
+					return lane(request, server)
+
+				try {
+					return answer(
+						(userHandler as () => unknown)(),
+						request,
+						server
+					)
+				} catch (error) {
+					return fail(request, server, error)
+				}
+			}
+
+		return lane
 	}
 }
 

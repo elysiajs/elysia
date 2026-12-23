@@ -92,16 +92,49 @@ function scanQuery(
 	return result
 }
 
-// Parse query without array
+// Parse query without array. The loop is for a query with nothing to decode,
+// inlined because Bun's AOT compiler pays for every call
 export function parseQueryFromURL(
 	input: string,
-	startIndex = input.indexOf('?', 11),
+	startIndex = input.indexOf('?'),
 	array?: { [key: string]: 1 },
 	object?: { [key: string]: 1 }
 ): Record<string, string> {
-	if (startIndex === -1) return new EmptyObject()
+	const result = new EmptyObject() as Record<string, string>
+	if (startIndex === -1) return result
 
-	return scanQuery(input, startIndex, false, array, object)
+	if (array || object)
+		return scanQuery(input, startIndex, false, array, object)
+
+	const end = input.length
+	let start = startIndex + 1
+	let equal = -1
+
+	for (let i = start; i < end; i++) {
+		const code = input.charCodeAt(i)
+
+		// '&'
+		if (code === 38) {
+			if (equal !== -1)
+				result[input.slice(start, equal)] = input.slice(equal + 1, i)
+			else if (i > start) result[input.slice(start, i)] = ''
+
+			start = i + 1
+			equal = -1
+		}
+		// '='
+		else if (code === 61) {
+			if (equal === -1) equal = i
+		}
+		// '%', '+'
+		else if (code === 37 || code === 43)
+			return scanQuery(input, startIndex, false)
+	}
+
+	if (equal !== -1) result[input.slice(start, equal)] = input.slice(equal + 1)
+	else if (end > start) result[input.slice(start)] = ''
+
+	return result
 }
 
 /**

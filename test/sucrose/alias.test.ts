@@ -18,7 +18,8 @@ const everything = [
 	'headers',
 	'query',
 	'route',
-	'set'
+	'set',
+	'url'
 ]
 
 let kept
@@ -46,6 +47,31 @@ describe('sucrose alias', () => {
 				frame['ctx'] = ctx
 			})
 		).toEqual(everything)
+	})
+
+	// the native lane leaves `path` unset when no one is seen reading it
+	it('treats a name read above its alias as escaping', () => {
+		expect(
+			reads((ctx) => {
+				const read = () => x.path
+				const x = ctx
+				return read()
+			})
+		).toEqual(everything)
+		expect(
+			reads((ctx) => {
+				const read = () => rest.path
+				const { set, ...rest } = ctx
+				return read()
+			})
+		).toEqual(everything)
+		expect(
+			reads((ctx) => {
+				const x = ctx
+				const read = () => x.query
+				return read()
+			})
+		).toEqual(['query'])
 	})
 
 	it('treats the context stored in an outer variable as escaping', () => {
@@ -86,7 +112,7 @@ describe('sucrose alias', () => {
 		)
 		expect(
 			reads(new Function('ctx', 'const { ...rest } = ctx; return rest.body'))
-		).toEqual(['body'])
+		).toEqual(['body', 'url'])
 	})
 
 	it('ends a statement at every line terminator', () => {

@@ -93,6 +93,9 @@ export interface RouteCompileState {
 	// a handler or hook can write `set.cookie`: `set` effects without the
 	// response validator, recorded at AOT capture for the jar stub
 	canSetCookie: boolean
+	// nothing reads `path` or `request`, not even after the response: Bun drops
+	// an unread url by then. Error hooks don't count, see `applyErrorStatus`
+	light: boolean
 
 	beforeHandlePrefix: CompactBeforeHandlePrefix | undefined
 	traceHandlers: Function[] | undefined
@@ -205,12 +208,21 @@ export function describeRoute(input: DescribeRouteInput): RouteCompileState {
 		| undefined
 
 	JITProbe.record('sucrose')
-	let inference = sucrose(handler as any, hook as Sucrose.LifeCycle)
-	if (beforeHandlePrefix)
-		inference = mergeInference(
-			inference,
-			inferCompactPrefix(beforeHandlePrefix)
-		)
+
+	const infer = (lifeCycle: Sucrose.LifeCycle | undefined) => {
+		const inferred = sucrose(handler as any, lifeCycle)
+
+		return beforeHandlePrefix
+			? mergeInference(inferred, inferCompactPrefix(beforeHandlePrefix))
+			: inferred
+	}
+
+	let inference = infer(hook as Sucrose.LifeCycle)
+	const beforeError =
+		inference.url && hook?.error
+			? infer({ ...(hook as Sucrose.LifeCycle), error: undefined })
+			: inference
+
 	// only `set` reaches the route: the rest is read before routing
 	if (
 		requestHooks &&
@@ -456,6 +468,7 @@ export function describeRoute(input: DescribeRouteInput): RouteCompileState {
 		cookieConfig,
 		needsCookie,
 		canSetCookie,
+		light: !beforeError.url && !beforeError.afterResponse,
 
 		beforeHandlePrefix,
 		traceHandlers,

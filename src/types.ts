@@ -159,8 +159,9 @@ export interface ElysiaConfig<
 	normalize?: boolean | 'exactMirror' | 'typebox'
 
 	/**
-	 * Enable Bun adapter native static response collection for eligible literal
-	 * static routes.
+	 * Let Bun's own router serve static responses and function routes.
+	 *
+	 * Off when the app has `onRequest`, `trace` or `wrap`.
 	 *
 	 * @default true
 	 * @since 1.1.11
@@ -922,9 +923,20 @@ export type InlineHandlerNonMacro<
 			  >)
 
 export type Handler = (context: Context) => unknown
-export type CompiledHandler = (
+export type LightRoute = 1 | 2 | 3 | 4
+export type CompiledHandler = ((
 	context: Partial<Context>
-) => MaybePromise<Response>
+) => MaybePromise<Response>) & {
+	/**
+	 * nothing but an error hook can read `path` or `request`
+	 *
+	 * 2: and the route only maps what its handler returns, 3: after reading
+	 * `query`, 4: after reading `body`
+	 */
+	'~light'?: LightRoute
+	/** the function a route above level 1 calls, a macro may have replaced the user's */
+	'~handler'?: Function
+}
 
 export type InternalRoute = readonly [
 	method: string,

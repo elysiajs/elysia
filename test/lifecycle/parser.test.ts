@@ -1,7 +1,10 @@
 import { Elysia, ParseError, t } from '../../src'
 
-import { describe, expect, it } from 'bun:test'
+import { afterEach, describe, expect, it } from 'bun:test'
 import { post, json } from '../utils'
+import { WebStandardAdapter } from '../../src/adapter/web-standard'
+import { Compiled } from '../../src/compile/aot'
+import { buildMode } from '../aot/_manifest'
 
 describe('Parser', () => {
 	it('handle onParse', async () => {
@@ -613,4 +616,167 @@ describe('Parser', () => {
 		await expect(call('/before')).resolves.toEqual({ real: 'payload' })
 		await expect(call('/after')).resolves.toEqual({ real: 'payload' })
 	})
+})
+
+// lazy runs prewritten code, eager and frozen generated code
+describe('a body route answers the same lazy, eager and frozen', () => {
+	afterEach(() => Compiled.clear())
+
+	const request = (
+		body: string,
+		length = `${body.length}`,
+		type = 'application/json'
+	) =>
+		new Request('http://localhost/', {
+			method: 'POST',
+			body,
+			headers: { 'content-type': type, 'content-length': length }
+		})
+
+	const answer = async (response: Response) => [
+		response.status,
+		await response.text()
+	]
+
+	for (const mode of ['lazy', 'eager', 'frozen'])
+		describe(mode, () => {
+			const serve = (
+				handler: (context: any) => unknown,
+				app = () => new Elysia()
+			) => buildMode(mode, () => app().post('/', handler))
+
+			it('leaves every other request to the full parser', async () => {
+				const app = serve(({ body }) => ({ body, type: typeof body }))
+
+				expect(
+					await answer(await app.handle(request('{"a":1}')))
+				).toEqual([200, '{"body":{"a":1},"type":"object"}'])
+				expect(
+					await answer(
+						await app.handle(request('hi', '2', 'text/plain'))
+					)
+				).toEqual([200, '{"body":"hi","type":"string"}'])
+				expect(
+					await answer(await app.handle(request('', '0')))
+				).toEqual([200, '{"type":"undefined"}'])
+
+				const noLength = new Request('http://localhost/', {
+					method: 'POST',
+					headers: { 'content-type': 'application/json' }
+				})
+				expect(await answer(await app.handle(noLength))).toEqual([
+					200,
+					'{"type":"undefined"}'
+				])
+			})
+
+			// `route` is a literal in the compiled code, not a linked name
+			it('keeps the rest of the context', async () => {
+				const app = serve(({ body, route, query, headers }) => ({
+					body,
+					route,
+					query,
+					type: headers['content-type']
+				}))
+
+				expect(await answer(await app.handle(request('[1]')))).toEqual([
+					200,
+					'{"body":[1],"route":"/","query":{},"type":"application/json"}'
+				])
+
+				const withHeaders = serve(({ body, headers }) => ({
+					body,
+					type: headers['content-type']
+				}))
+				expect(
+					await answer(await withHeaders.handle(request('[1]')))
+				).toEqual([200, '{"body":[1],"type":"application/json"}'])
+
+				const routeOnly = serve(({ body, route }) => ({ body, route }))
+				expect(
+					await answer(await routeOnly.handle(request('[1]')))
+				).toEqual([200, '{"body":[1],"route":"/"}'])
+			})
+
+			it('sends a returned or resolved error to the error pipeline', async () => {
+				class Teapot extends Error {
+					status = 418
+				}
+
+				for (const handler of [
+					({ body }: any) => new Teapot(body.a),
+					async ({ body }: any) => new Teapot(body.a),
+					({ body }: any) => {
+						throw new Teapot(body.a)
+					}
+				])
+					expect(
+						(await serve(handler).handle(request('{"a":"b"}')))
+							.status
+					).toBe(418)
+			})
+
+			it('awaits a returned error that is a thenable', async () => {
+				const app = serve(({ body }) =>
+					Object.assign(new Error('pending'), {
+						then: (resolve: (value: unknown) => void) =>
+							resolve(body)
+					})
+				)
+
+				expect(
+					await answer(await app.handle(request('{"a":1}')))
+				).toEqual([200, '{"a":1}'])
+			})
+
+			it('reports a failed parse as ParseError', async () => {
+				const failing = (parse: () => unknown) => () =>
+					new Elysia({
+						adapter: {
+							...WebStandardAdapter,
+							parse: {
+								...WebStandardAdapter.parse,
+								json: parse as any
+							}
+						}
+					})
+
+				for (const app of [
+					undefined,
+					failing(() => Promise.reject(new Error('rejected'))),
+					failing(() => {
+						throw new Error('thrown')
+					})
+				])
+					expect(
+						await (
+							await serve(({ body }) => body, app).handle(
+								request('{"a":')
+							)
+						).json()
+					).toMatchObject({ status: 400, code: 'parse' })
+			})
+
+			it("reaches the route's own error hook", async () => {
+				const app = buildMode(mode, () =>
+					new Elysia({ abortSignal: false }).use(
+						new Elysia({ name: 'plugin' })
+							.onError(
+								({ error }) =>
+									`plugin ${error instanceof ParseError ? 'parse' : 'thrown'}`
+							)
+							.post('/', ({ body }) => {
+								throw new Error(`${body}`)
+							})
+					)
+				)
+
+				expect(
+					await (await app.handle(request('{"a":1}'))).text()
+				).toBe('plugin thrown')
+				expect(await (await app.handle(request('{"a":'))).text()).toBe(
+					'plugin parse'
+				)
+			})
+		})
 })

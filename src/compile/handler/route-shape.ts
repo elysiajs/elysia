@@ -91,7 +91,13 @@ export function replayHandler(
 	})
 	if (vali) (vali as any).response = undefined
 
-	return reconstructed.f!(handler, ...params) as CompiledHandler
+	const compiled = reconstructed.f!(handler, ...params) as CompiledHandler
+	if (Object.hasOwn(reconstructed, 'l')) {
+		compiled['~light'] = reconstructed.l
+		compiled['~handler'] = handler as Function
+	}
+
+	return compiled
 }
 
 /**

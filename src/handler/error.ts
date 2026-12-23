@@ -16,7 +16,13 @@ import {
 	PROBLEM_JSON
 } from '../error'
 import { StatusMap } from '../constants'
-import { EmptyObject, isNotEmpty, isPlainObject, isThenable } from '../utils'
+import {
+	EmptyObject,
+	extractPath,
+	isNotEmpty,
+	isPlainObject,
+	isThenable
+} from '../utils'
 import { materializeSetHeaders } from '../adapter/utils'
 
 import type { Context } from '../context'
@@ -397,6 +403,10 @@ export function fallbackErrorResponse(
 }
 
 export function applyErrorStatus(context: Context, error: any) {
+	// the native lane leaves the url unread (see `~light`)
+	if (context.path === undefined && context.request?.url)
+		extractPath(context.request.url, context)
+
 	if (error?.status) context.set.status = errorStatus(error.status)
 	else default500(context.set)
 }

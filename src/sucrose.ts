@@ -21,6 +21,8 @@ export namespace Sucrose {
 		set: boolean
 		route: boolean
 		afterResponse?: boolean
+		/** may read `path` or `request`, or hold the whole context */
+		url?: boolean
 	}
 
 	export type LifeCycle = Partial<AppHook>
@@ -57,7 +59,8 @@ export const mergeInference = (
 	query: a.query || b.query,
 	set: a.set || b.set,
 	route: a.route || b.route,
-	...(a.afterResponse || b.afterResponse ? { afterResponse: true } : {})
+	...(a.afterResponse || b.afterResponse ? { afterResponse: true } : {}),
+	...(a.url || b.url ? { url: true } : {})
 })
 
 const emptyInference = Object.freeze(defaultInference())
@@ -70,9 +73,14 @@ const directChannels = new Set<string>(inferenceKeys.slice(0, 6))
 const channel = (value: string): keyof Sucrose.Inference | undefined =>
 	value === 'defer'
 		? 'afterResponse'
-		: directChannels.has(value)
-			? (value as keyof Sucrose.Inference)
-			: undefined
+		: value === 'path' ||
+			  value === 'request' ||
+			  value === 'qi' ||
+			  value === '...'
+			? 'url'
+			: directChannels.has(value)
+				? (value as keyof Sucrose.Inference)
+				: undefined
 
 function computedDestructuringChannel<K extends string>(
 	tokens: ScanToken[],
@@ -106,7 +114,7 @@ export function inferParameterReads<K extends string>(
 	source: string,
 	channelOf: (value: string, call?: boolean) => K | undefined,
 	// bail on any alias made by `=`: the scan does not follow it through a
-	// member store, a forward use or an assignment inside an expression
+	// member store or an assignment inside an expression
 	strict = false
 ): Set<K> | null {
 	if (
@@ -229,9 +237,11 @@ export function inferParameterReads<K extends string>(
 		const prev = tv(i - 1)
 		if (token.value === '[' && (prev === '{' || prev === ','))
 			onKey(computedDestructuringChannel(toks, i, channelOf))
-		else if (token.value === '...' && toks[i + 1]?.k === 'i')
+		else if (token.value === '...' && toks[i + 1]?.k === 'i') {
+			const rest = channelOf('...')
+			if (rest) onKey(rest)
 			onRest(toks[i + 1].value)
-		else if (isOpaqueKey(i)) onKey(false)
+		} else if (isOpaqueKey(i)) onKey(false)
 		else if (token.k === 'i' && prev !== ':') {
 			const key = channelOf(token.value)
 			if (key) onKey(key)
@@ -339,8 +349,18 @@ export function inferParameterReads<K extends string>(
 	const patterns: Pattern[] = []
 	let closedPattern: Pattern | undefined
 
+	// a closure above `const x = ctx` may read `x`, and the scan is past it
+	const firstUse = new Map<string, number>()
+
 	for (let i = bodyStart; i < toks.length; i++) {
 		const token = toks[i]
+		if (
+			token.k === 'i' &&
+			!isDot(tv(i - 1)) &&
+			!firstUse.has(token.value)
+		)
+			firstUse.set(token.value, i)
+
 		if (token.value === '{') {
 			patterns.push([new Set(), undefined, i])
 			closedPattern = undefined
@@ -377,7 +397,12 @@ export function inferParameterReads<K extends string>(
 				const left = toks[i - 1]
 				if (left?.k === 'i') {
 					// only a new local holds the context: a member or an outer variable lets it escape
-					if (strict || isDot(tv(i - 2)) || !declared(i - 1))
+					if (
+						strict ||
+						isDot(tv(i - 2)) ||
+						!declared(i - 1) ||
+						firstUse.get(left.value)! < i - 1
+					)
 						return null
 
 					aliases.add(left.value)
@@ -389,7 +414,11 @@ export function inferParameterReads<K extends string>(
 
 					if (closedPattern[1]) {
 						// `({ ...kept } = ctx)` keeps the rest of the context in an outer variable
-						if (!declared(closedPattern[2])) return null
+						if (
+							!declared(closedPattern[2]) ||
+							firstUse.get(closedPattern[1])! < closedPattern[2]
+						)
+							return null
 						aliases.add(closedPattern[1])
 					}
 				}
