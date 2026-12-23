@@ -175,6 +175,36 @@ describe('Sanitize', () => {
 		expect(response).toEqual({ a: 'x1212', n: 1 })
 	})
 
+	// each matching pattern describes the value, so one that declares nothing
+	// must not hide a string that another one declares
+	it('escapes a string under any pattern its key matches', async () => {
+		const app = new Elysia({ sanitize: (v) => v + '!' }).post(
+			'/',
+			{
+				body: t.Object({
+					labels: t.Unsafe<Record<string, unknown>>({
+						type: 'object',
+						patternProperties: {
+							'^x-': t.Object({}, { additionalProperties: true }),
+							'-name$': t.Object({ text: t.String() })
+						},
+						additionalProperties: false
+					})
+				})
+			},
+			({ body }) => body
+		)
+
+		const response = await app.handle(
+			'/',
+			json({ labels: { 'x-name': { text: 'a' } } })
+		)
+
+		expect(await response.json()).toEqual({
+			labels: { 'x-name': { text: 'a!' } }
+		})
+	})
+
 	it('handle top-level string', async () => {
 		const app = new Elysia({
 			sanitize: (v) => (v === 'a' ? 'ok' : v)

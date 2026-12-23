@@ -376,7 +376,7 @@ Bug fix:
 - an optional property named `constructor` next to a default was a `422` when the body left it out
 - unknown fields stay out of a response or body whose schema has an array of `t.Intersect`, a `t.Intersect` of arrays, a union of intersects or more than 8 nested levels, and declared ones stay in
 - a `t.Intersect` with a `t.Record` or with a schema for unknown keys keeps the keys those declare, and one of strings or lists no longer comes out as `{}` with `sanitize`
-- `sanitize` reaches every declared string: with `normalize: 'typebox'`, in an array of `t.Intersect`, below 8 nested levels and under `additionalProperties: t.String()` it was skipped
+- `sanitize` no longer skips a declared string with `normalize: 'typebox'`, in an array of `t.Intersect`, below 8 nested levels, under `additionalProperties: t.String()` or when its key matches several `patternProperties`
 - a `t.Record` keyed by a pattern strips keys that don't match when its values are plain strings or numbers too
 - leaving out an optional `t.Tuple` whose object has an optional field was a `500`
 - a getter of a class instance was missing from a response declared as a list of `t.Intersect`

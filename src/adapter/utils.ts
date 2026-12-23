@@ -93,7 +93,7 @@ function isResumable(request: Request, headers?: Context['set']['headers']) {
 	)
 }
 
-// A Node stream is safe to cancel
+// A Node stream is not safe to cancel so convert it to web stream
 // undici keeps the file open when cancelled unread and closes outside any promise
 // `Readable.toWeb` enqueues after a cancel so both end the process
 export function toWebBody(body: any) {

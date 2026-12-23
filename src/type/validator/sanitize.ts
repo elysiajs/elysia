@@ -37,15 +37,17 @@ function resolveNodes([node, definitions]: Node, value: unknown): Node[] {
 	return resolveNodes([member, definitions], value)
 }
 
-function propertyNode(node: any, key: string) {
+// a key can match several patterns, and each of them describes the value
+function propertyNodes(node: any, key: string): unknown[] {
+	const nodes = []
 	if (node.properties && Object.hasOwn(node.properties, key))
-		return node.properties[key]
+		nodes.push(node.properties[key])
 
 	for (const pattern in node.patternProperties)
 		if (new RegExp(pattern).test(key))
-			return node.patternProperties[pattern]
+			nodes.push(node.patternProperties[pattern])
 
-	return node.additionalProperties
+	return nodes.length ? nodes : [node.additionalProperties]
 }
 
 /**
@@ -86,10 +88,11 @@ export function sanitizeValue(
 	for (const key of Object.keys(value))
 		assignOwn(sanitized, {
 			[key]: sanitizeValue(
-				nodes.map(([node, definitions]) => [
-					propertyNode(node, key),
-					definitions
-				]),
+				nodes.flatMap(([node, definitions]) =>
+					propertyNodes(node, key).map(
+						(property): Node => [property, definitions]
+					)
+				),
 				value[key],
 				escape
 			)

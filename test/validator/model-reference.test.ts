@@ -345,6 +345,39 @@ describe('a model reference', () => {
 		)
 	})
 
+	// a derived reference becomes a model of its own, under a generated name
+	it('keeps an app model whose name looks generated', async () => {
+		const app = new Elysia()
+			.model({
+				'Partial@0': t.Literal('secret'),
+				'inline@': t.Literal('secret'),
+				profile: t.Object({ name: t.String() })
+			})
+			.post(
+				'/',
+				{
+					body: t.Object({
+						token: t.Ref('Partial@0'),
+						key: t.Ref('inline@'),
+						profile: t.Partial(t.Ref('profile'))
+					})
+				},
+				() => 'accepted'
+			)
+
+		const status = async (body: object) =>
+			(await app.handle(post({ profile: {}, ...body }))).status
+
+		expect(await status({ token: 'secret', key: 'secret' })).toBe(200)
+		expect(await status({ token: {}, key: 'secret' })).toBe(422)
+		expect(
+			await status({
+				token: 'secret',
+				key: { token: 'secret', key: 'secret', profile: {} }
+			})
+		).toBe(422)
+	})
+
 	it('refuses every value for an unknown model', async () => {
 		const app = new Elysia().post(
 			'/',

@@ -373,8 +373,13 @@ describe('Mount', () => {
 			)
 
 			expect(
-				await paths(app, ['/acme/auth/sign-in', '/auth/sign-in'])
-			).toEqual(['/sign-in', '/sign-in'])
+				await paths(app, [
+					'/acme/auth/sign-in',
+					'/auth/sign-in',
+					// the router takes the first `auth` as the static segment
+					'/auth/auth/sign-in'
+				])
+			).toEqual(['/sign-in', '/sign-in', '/auth/sign-in'])
 		})
 
 		// params can't tell which segments the request has

@@ -313,8 +313,12 @@ function collectRefinements(
 	return out
 }
 
-// the name an inline schema has among the models it refers to
-const INLINE = 'inline@'
+// a name for a generated model, which an app's own model may already have
+function freeName(name: string, models: Record<string, unknown>) {
+	while (Object.hasOwn(models, name)) name += '@'
+
+	return name
+}
 
 // a reference to a model, not a `t.Cyclic` that holds its own definitions
 const isModelRef = (node: any) =>
@@ -468,7 +472,8 @@ function module(source: Record<string, TSchema>) {
 			const evaluated = evaluate(node)
 			if (!evaluated) return
 
-			names.set(node.parameters, (name = `${node.action}@${names.size}`))
+			name = freeName(`${node.action}@${names.size}`, source)
+			names.set(node.parameters, name)
 			models[name] = replaceNodes(evaluated, nameDeferred)
 		}
 
@@ -705,8 +710,9 @@ export class TypeBoxValidator<
 					: {}
 			schemaHasRef = !isEmpty(models)
 			if (schemaHasRef) {
-				models[INLINE] = schema as TSchema
-				schema = module(models)(INLINE) as T
+				const inline = freeName('inline@', models)
+				models[inline] = schema as TSchema
+				schema = module(models)(inline) as T
 			}
 		}
 
