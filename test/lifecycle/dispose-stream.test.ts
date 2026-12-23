@@ -275,3 +275,74 @@ describe('resources outlive a returned ReadableStream', () => {
 		expect(log).toEqual(['afterResponse'])
 	})
 })
+
+// A handler may hand back a full `Response` whose body is a stream (Web
+// Standard transports, fetch pass-through). Its body is read after the handler
+// returns just like a bare stream, so release must wait for the same point.
+describe('resources outlive a returned Response body stream', () => {
+	it('disposes a derived value after the Response body is read', async () => {
+		const log: string[] = []
+		const app = new Elysia()
+			.derive(() => ({
+				db: {
+					closed: false,
+					[Symbol.dispose]() {
+						this.closed = true
+						log.push('dispose')
+					}
+				}
+			}))
+			.get('/csv', ({ db }) => new Response(rows(log, db)))
+
+		const res = await app.handle(new Request('http://localhost/csv'))
+		expect(await res.text()).toBe('closed=false\n')
+		await Bun.sleep(1)
+		expect(log).toEqual(['start', 'drained', 'dispose'])
+	})
+
+	it('runs afterResponse after the Response body is read', async () => {
+		const log: string[] = []
+		const resource = { closed: false }
+		const app = new Elysia()
+			.onAfterResponse(() => {
+				resource.closed = true
+				log.push('afterResponse')
+			})
+			.get('/csv', () => new Response(rows(log, resource)))
+
+		const res = await app.handle(new Request('http://localhost/csv'))
+		expect(await res.text()).toBe('closed=false\n')
+		await Bun.sleep(1)
+		expect(log).toEqual(['start', 'drained', 'afterResponse'])
+	})
+
+	it('keeps the Response status and headers', async () => {
+		const log: string[] = []
+		const resource = { closed: false }
+		const app = new Elysia()
+			.derive(() => ({
+				db: {
+					closed: false,
+					[Symbol.dispose]() {
+						this.closed = true
+						log.push('dispose')
+					}
+				}
+			}))
+			.get(
+				'/csv',
+				({ db }) =>
+					new Response(rows(log, db), {
+						status: 201,
+						headers: { 'x-test': 'kept' }
+					})
+			)
+
+		const res = await app.handle(new Request('http://localhost/csv'))
+		expect(res.status).toBe(201)
+		expect(res.headers.get('x-test')).toBe('kept')
+		expect(await res.text()).toBe('closed=false\n')
+		await Bun.sleep(1)
+		expect(log).toEqual(['start', 'drained', 'dispose'])
+	})
+})
