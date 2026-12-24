@@ -1,12 +1,19 @@
 import {
+	assign,
 	assignOwn,
+	create,
 	deriveQueues,
+	getPrototypeOf,
+	hasOwn,
+	isArray,
 	isAsyncFunction,
 	isMapDeriveEntry,
 	isPlainDeriveEntry,
 	isThenable,
 	joinDeriveEntries,
+	keys,
 	list as toArray,
+	mergeResults,
 	type CompactBeforeHandleChunk,
 	type CompactBeforeHandlePrefix,
 	type DeriveEntry
@@ -17,7 +24,7 @@ import { ElysiaStatus } from '../../error'
 import { scanTokens } from '../lexer'
 import { registerDeriveDisposable } from '../../handler/utils'
 
-import type { AppEvent, AppHook, MaybeArray } from '../../types'
+import type { AppHook, MaybeArray } from '../../types'
 
 export type Link = (v: unknown, key: string) => string
 
@@ -40,13 +47,27 @@ export function cloneResponse(r: unknown) {
 	return r
 }
 
+// every request gets the same value, a hook of one may write to it
+export function copyShared(value: unknown, hasHooks: boolean): unknown {
+	if (value instanceof ElysiaStatus)
+		return new ElysiaStatus(
+			value.status as any,
+			copyShared(value.response, hasHooks) as any,
+			copyShared(value.headers, true) as any
+		)
+
+	if (value instanceof Response) return cloneResponse(value)
+
+	return hasHooks ? mergeResults(value, value) : value
+}
+
 export function cloneStaticValue(value: unknown) {
 	// structuredClone drops the class and would serve the path as JSON
 	if (isElysiaFile(value)) return value
 
 	try {
 		const cloned = structuredClone(value)
-		if (Object.getPrototypeOf(value) === ElysiaStatus.prototype)
+		if (getPrototypeOf(value) === ElysiaStatus.prototype)
 			Object.setPrototypeOf(cloned, ElysiaStatus.prototype)
 
 		return cloned
@@ -86,17 +107,29 @@ export const traceName = (fn: unknown) =>
 const traceChild = (report: TraceReporter | undefined, fn: Function) =>
 	report?.resolveChild(traceName(fn)) ?? noTrace
 
-export const mapTransform = /*#__PURE__*/ map<
-	'transform',
-	[mode: AsyncMode, report?: TraceReporter, arm?: string]
->((i, fn, [mode, report, arm]) => {
-	const t = traceChild(report, fn)
-	const call = mode
-		? awaitSite(`tf${at(i)}(c)`, fn, mode, '_tf', arm)
-		: `tf${at(i)}(c)\n`
-
-	return t.begin + call + t.end()
-})
+export const mapTransform = (
+	event: MaybeArray<AppHook['transform'][0]>,
+	mode: AsyncMode,
+	report?: TraceReporter,
+	arm?: string,
+	abortGuard?: string,
+	tail?: TailMode
+) =>
+	mapHooks(
+		event,
+		(i, fn) => {
+			const t = traceChild(report, fn)
+			return (
+				t.begin +
+				(mode
+					? awaitSite(`tf${at(i)}(c)`, fn, mode, '_tf', arm)
+					: `tf${at(i)}(c)\n`) +
+				t.end()
+			)
+		},
+		abortGuard,
+		tail
+	)
 
 const deriveKeyCache = new WeakMap<Function, string[] | null>()
 
@@ -232,12 +265,12 @@ function returnedObjectKeys(src: string): string[] | null {
 }
 
 export function mergeDerive(context: any, derivative: any) {
-	if (Object.hasOwn(derivative, '__proto__')) {
-		for (const key of Object.keys(derivative))
+	if (hasOwn(derivative, '__proto__')) {
+		for (const key of keys(derivative))
 			registerDeriveDisposable(context, derivative[key])
 		assignOwn(context, derivative)
 	} else {
-		const own: any = Object.assign({}, derivative)
+		const own: any = assign({}, derivative)
 		for (const key of Reflect.ownKeys(own)) {
 			registerDeriveDisposable(context, own[key])
 			context[key] = own[key]
@@ -251,7 +284,7 @@ const deriveContextKeys =
 	)
 
 export function replaceDeriveContext(context: any, derivative: any) {
-	const next = Object.create(Object.getPrototypeOf(context))
+	const next = create(getPrototypeOf(context))
 	// an own `__proto__` would reach the inherited setter and reparent the
 	// context — `assignOwn` defines it as inert data instead
 	assignOwn(next, derivative)
@@ -451,26 +484,35 @@ export function mapChainHook(
 
 const isThen = (v: string) => `typeof ${v}?.then==='function'`
 
-export const mapAfterResponse = /*#__PURE__*/ map<
-	'afterResponse',
-	[report?: TraceReporter]
->((i, fn, [report]) => {
-	const t = traceChild(report, fn)
-	const call = isAsyncFunction(fn)
-		? `await ar${at(i)}(c)\n`
-		: `let _ar=ar${at(i)}(c)\nif(${isThen('_ar')})await _ar\n`
+export const mapAfterResponse = (
+	event: MaybeArray<AppHook['afterResponse'][0]>,
+	report?: TraceReporter
+) =>
+	mapHooks(event, (i, fn) => {
+		const t = traceChild(report, fn)
+		const call = isAsyncFunction(fn)
+			? `await ar${at(i)}(c)\n`
+			: `let _ar=ar${at(i)}(c)\nif(${isThen('_ar')})await _ar\n`
 
-	return `try{${t.begin}${call}${t.end()}}catch(_e){${t.end('_e')}console.error(_e)}\n`
-})
+		return `try{${t.begin}${call}${t.end()}}catch(_e){${t.end('_e')}console.error(_e)}\n`
+	})
 
-export const mapError = /*#__PURE__*/ map<
-	'error',
-	[mode: AsyncMode, arm: string | undefined, answered: string]
->(
-	(i, fn, [mode, arm, answered]) =>
-		awaitSite(`er${at(i)}(c)`, fn, mode, '_r', arm) +
-		`if(_r!==undefined){\n${answered}}\n`
-)
+export const mapError = (
+	event: MaybeArray<AppHook['error'][0]>,
+	mode: AsyncMode,
+	arm: string | undefined,
+	answered: string,
+	abortGuard?: string,
+	tail?: TailMode
+) =>
+	mapHooks(
+		event,
+		(i, fn) =>
+			awaitSite(`er${at(i)}(c)`, fn, mode, '_r', arm) +
+			`if(_r!==undefined){\n${answered}}\n`,
+		abortGuard,
+		tail
+	)
 
 function wrapStage(
 	tail: TailMode | undefined,
@@ -484,35 +526,25 @@ function wrapStage(
 			: body()
 }
 
-// NOTE: must stay a `function` declaration so `mapTransform`,
-// `mapAfterResponse`, and `mapError` above can use it.
-function map<Event extends AppEvent, T extends unknown[] = []>(
-	map: (index: number | undefined, fn: AppHook[Event][0], rest: T) => string
+function mapHooks<T extends Function>(
+	event: MaybeArray<T>,
+	render: (index: number | undefined, fn: T) => string,
+	abortGuard?: string,
+	// the async tail flattens the chain into one resumable stage per hook
+	tail?: TailMode
 ) {
-	return function (
-		event: MaybeArray<AppHook[Event][0]>,
-		rest?: T,
-		abortGuard?: string,
-		// the async tail flattens the chain into one resumable stage per hook
-		tail?: TailMode
-	) {
-		if (Array.isArray(event)) {
-			let code = ''
+	if (!isArray(event))
+		return wrapStage(tail, undefined, () => render(undefined, event))
 
-			for (let i = 0; i < event.length; i++)
-				code += wrapStage(
-					tail,
-					i > 0 && abortGuard ? `!${abortGuard}` : undefined,
-					() => map(i, event[i], rest as T)
-				)
-
-			return code
-		}
-
-		return wrapStage(tail, undefined, () =>
-			map(undefined, event, rest as T)
+	let code = ''
+	for (let i = 0; i < event.length; i++)
+		code += wrapStage(
+			tail,
+			i > 0 && abortGuard ? `!${abortGuard}` : undefined,
+			() => render(i, event[i])
 		)
-	}
+
+	return code
 }
 
 const at = (index: number | undefined) =>

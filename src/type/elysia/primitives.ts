@@ -19,22 +19,30 @@ import type {
 } from 'typebox'
 
 import { ELYSIA_TYPES, noEnumerable } from '../constants'
-import { evictOldestHalf, isEmpty } from '../../utils'
+import {
+	assign,
+	create,
+	defineProperty,
+	evictOldestHalf,
+	freeze,
+	getPrototypeOf,
+	isEmpty,
+	keys as keysOf
+} from '../../utils'
 import {
 	copyNonEnumerable,
 	referenceCache,
-	SHARED_REFERENCE_CACHE_LIMIT
+	SHARED_REFERENCE_CACHE_LIMIT,
+	touchCache
 } from '../shared'
 
 export function elyType<T extends TSchema>(
 	name: ELYSIA_TYPES[keyof ELYSIA_TYPES],
 	schema: T
 ): T {
-	const target = Object.assign(
-		Object.create(Object.getPrototypeOf(schema)),
-		schema,
-		{ '~elyTyp': name }
-	) as T
+	const target = assign(create(getPrototypeOf(schema)), schema, {
+		'~elyTyp': name
+	}) as T
 
 	copyNonEnumerable(schema, target, '~elyTyp')
 
@@ -51,7 +59,7 @@ export function primitive(type: string, kind: string) {
 		if (!options || isEmpty(options)) return empty
 
 		const schema = { ...options, type, '~kind': kind }
-		return Object.defineProperty(schema, '~kind', noEnumerable)
+		return defineProperty(schema, '~kind', noEnumerable)
 	}
 }
 
@@ -69,25 +77,22 @@ referenceCache(stringFormatCache)
 export function StringType(options?: TStringOptions): TString {
 	if (!options) return emptyString
 
-	const totalOptions = Object.keys(options).length
+	const totalOptions = keysOf(options).length
 	if (!totalOptions) return emptyString
 
 	if (totalOptions === 1 && options.format) {
-		const cached = stringFormatCache.get(options.format)
+		const format = options.format
+		const cached = stringFormatCache.get(format)
 		if (cached) {
-			if (stringFormatCache.size >= SHARED_REFERENCE_CACHE_LIMIT) {
-				stringFormatCache.delete(options.format)
-				stringFormatCache.set(options.format, cached)
-			}
-
+			touchCache(stringFormatCache, format, cached)
 			return cached
 		}
 
 		if (stringFormatCache.size >= SHARED_REFERENCE_CACHE_LIMIT)
 			evictOldestHalf(stringFormatCache)
 
-		const schema = Object.freeze(makeString({ format: options.format }))
-		stringFormatCache.set(options.format, schema)
+		const schema = freeze(makeString({ format }))
+		stringFormatCache.set(format, schema)
 		return schema
 	}
 
@@ -117,7 +122,7 @@ export function ObjectType<T extends TProperties>(
 	properties: T,
 	options?: TObjectOptions
 ): TObject<T> {
-	const keys = Object.keys(properties)
+	const keys = keysOf(properties)
 
 	// faster than loop splice despite being O(2n)
 	let optional = 0
@@ -137,7 +142,7 @@ export function ObjectType<T extends TProperties>(
 		}
 	}
 
-	return Object.defineProperty(
+	return defineProperty(
 		{ ...options, type: 'object', properties, required },
 		'~kind',
 		objectKind
@@ -150,7 +155,7 @@ export function ArrayType<T extends TSchema>(
 	options?: TSchemaOptions
 ): TArray<T> {
 	// own `~kind`, see ObjectType
-	return Object.defineProperty(
+	return defineProperty(
 		{ ...options, type: 'array', items },
 		'~kind',
 		arrayKind
@@ -166,12 +171,9 @@ let OptionalShared: WeakMap<TSchema, TSchema>
 export function Optional<T extends TSchema>(schema: T): TOptional<T> {
 	if (OptionalShared?.has(schema)) return OptionalShared.get(schema) as any
 
-	const result = Object.assign(
-		Object.create(Object.getPrototypeOf(schema)),
-		schema
-	)
+	const result = assign(create(getPrototypeOf(schema)), schema)
 	copyNonEnumerable(schema, result)
-	Object.defineProperty(result, '~optional', optionalTrue)
+	defineProperty(result, '~optional', optionalTrue)
 
 	OptionalShared ??= new WeakMap()
 	OptionalShared.set(schema, result)
@@ -184,7 +186,7 @@ export function Union<T extends TSchema[]>(
 	options?: TSchemaOptions
 ): TUnion<T> {
 	const schema = { ...options, '~kind': 'Union', anyOf: schemas }
-	return Object.defineProperty(schema, '~kind', noEnumerable) as any
+	return defineProperty(schema, '~kind', noEnumerable) as any
 }
 
 export function Intersect<T extends TSchema[]>(
@@ -192,7 +194,7 @@ export function Intersect<T extends TSchema[]>(
 	options?: TSchemaOptions
 ): TIntersect<T> {
 	const schema = { ...options, '~kind': 'Intersect', allOf: schemas }
-	return Object.defineProperty(schema, '~kind', noEnumerable) as any
+	return defineProperty(schema, '~kind', noEnumerable) as any
 }
 
 const nullSchema = Object.freeze(
@@ -224,7 +226,7 @@ export function MaybeEmpty<T extends TSchema>(
 	schema: T,
 	options?: TSchemaOptions
 ): TMaybeEmpty<T> {
-	return Object.defineProperty(
+	return defineProperty(
 		elyType(
 			ELYSIA_TYPES.MaybeEmpty,
 			Union([schema, nullSchema, undefinedSchema], {

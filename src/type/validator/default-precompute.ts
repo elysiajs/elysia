@@ -1,7 +1,16 @@
 import { Default } from '../typebox-value'
 import type { TSchema } from 'typebox/type'
 
-import { EmptyObject, nullObject } from '../../utils'
+import {
+	EmptyObject,
+	getOwnPropertyDescriptor,
+	getPrototypeOf,
+	hasOwn,
+	isArray,
+	keys as keysOf,
+	nullObject
+} from '../../utils'
+import { isObj, ownNames, ownSymbols } from '../shared'
 import { schemaSome } from './clean-safe'
 import { isProduction } from '../../universal/is-production'
 
@@ -23,7 +32,7 @@ const someCond = (node: any, test: (n: any) => boolean) =>
 	schemaSome(node, test, undefined, undefined, true)
 
 function isPrecomputeSafe(schema: any, depth = 0) {
-	if (!schema || typeof schema !== 'object') return true
+	if (!isObj(schema)) return true
 	if (isBailKind(schema['~kind']) || schema['~codec'] || schema['~refine'])
 		return false
 
@@ -35,14 +44,11 @@ function isPrecomputeSafe(schema: any, depth = 0) {
 	for (const map of [schema.properties, schema.patternProperties])
 		if (map)
 			for (const key in map)
-				if (
-					Object.hasOwn(map, key) &&
-					!isPrecomputeSafe(map[key], depth + 1)
-				)
+				if (hasOwn(map, key) && !isPrecomputeSafe(map[key], depth + 1))
 					return false
 
 	if (schema.items) {
-		if (Array.isArray(schema.items)) {
+		if (isArray(schema.items)) {
 			for (const v of schema.items)
 				if (!isPrecomputeSafe(v, depth + 1)) return false
 		} else if (!isPrecomputeSafe(schema.items, depth + 1)) return false
@@ -68,16 +74,16 @@ function nestedOwnDefaultDiverges(objectSchema: any) {
 
 	for (const key in props) {
 		const child = props[key]
-		if (!child || typeof child !== 'object') continue
+		if (!isObj(child)) continue
 
 		if ('default' in child) {
 			if (
-				!Object.hasOwn(own, key) ||
+				!hasOwn(own, key) ||
 				stableStringify(own[key]) !== stableStringify(child.default)
 			)
 				return true
 		} else if (isObjSchema(child)) {
-			if (Object.hasOwn(own, key)) {
+			if (hasOwn(own, key)) {
 				if (nestedOwnDefaultDiverges({ ...child, default: own[key] }))
 					return true
 			} else if (hasDefaultBelow(child)) return true
@@ -140,16 +146,16 @@ const containsRefLike = (node: any) =>
 	)
 
 function structuralPreallocatable(schema: any, depth = 0) {
-	if (!schema || typeof schema !== 'object') return true
+	if (!isObj(schema)) return true
 
 	if (
 		!(
 			isObjSchema(schema) &&
 			!schema['~codec'] &&
 			!schema['~refine'] &&
-			!Array.isArray(schema.anyOf) &&
-			!Array.isArray(schema.allOf) &&
-			!Array.isArray(schema.oneOf) &&
+			!isArray(schema.anyOf) &&
+			!isArray(schema.allOf) &&
+			!isArray(schema.oneOf) &&
 			schema.$ref === undefined &&
 			schema.if === undefined &&
 			schema.not === undefined
@@ -210,8 +216,8 @@ function emitLiteral(
 
 	seen.add(v)
 	try {
-		if (Array.isArray(v)) {
-			if (Object.getOwnPropertySymbols(v).length) return
+		if (isArray(v)) {
+			if (ownSymbols(v).length) return
 			const values: string[] = []
 			for (let i = 0; i < v.length; i++) {
 				if (!(i in v)) return
@@ -223,18 +229,18 @@ function emitLiteral(
 			return '[' + values.join(',') + ']'
 		}
 
-		const proto = Object.getPrototypeOf(v)
+		const proto = getPrototypeOf(v)
 		if (
 			(proto !== Object.prototype && proto !== null) ||
-			Object.getOwnPropertySymbols(v).length
+			ownSymbols(v).length
 		)
 			return
-		const keys = Object.keys(v)
-		if (Object.getOwnPropertyNames(v).length !== keys.length) return
+		const keys = keysOf(v)
+		if (ownNames(v).length !== keys.length) return
 
 		const entries: string[] = []
 		for (const k of keys) {
-			const d = Object.getOwnPropertyDescriptor(v, k)
+			const d = getOwnPropertyDescriptor(v, k)
 			if (
 				!d ||
 				d.get ||
@@ -346,7 +352,7 @@ function buildObjectMergeFunction(
 
 	const acc = newAcc()
 
-	for (const key of Object.keys(defaults)) {
+	for (const key of keysOf(defaults)) {
 		const d = defaults[key]
 		const value = emitLiteral(d)
 		if (value === undefined) return
@@ -393,9 +399,7 @@ function fromSource<T extends Function>(source: string) {
 		compileFailures++
 
 		console.warn(
-			'[Elysia] default precompute emitted source that does not compile; ' +
-				'falling back to the interpreted default path. ' +
-				'This is a bug, please report it:',
+			'[Elysia] default precompute compile failed, falling back:',
 			error,
 			// The source is developer-authored schema defaults, never request
 			// data, but a default may still hold a sensitive literal — keep it
@@ -433,15 +437,14 @@ export function createMergerFromSource(source: string) {
 type MergeCategory = 'identity' | 'object' | 'array' | 'bail'
 
 function mergeCategory(node: any): MergeCategory {
-	if (!node || typeof node !== 'object' || !subtreeHasDefault(node))
-		return 'identity'
+	if (!isObj(node) || !subtreeHasDefault(node)) return 'identity'
 	if (node['~codec'] || node['~refine'] || isBailKind(node['~kind']))
 		return 'bail'
 	if (isObjSchema(node)) return 'object'
 	if (
 		(node['~kind'] === 'Array' || node.type === 'array') &&
 		node.items &&
-		!Array.isArray(node.items) &&
+		!isArray(node.items) &&
 		subtreeHasDefault(node.items)
 	)
 		return 'array'
@@ -485,7 +488,7 @@ function emitMerger(
 		const acc = newAcc()
 
 		for (const key in props) {
-			if (!Object.hasOwn(props, key)) continue
+			if (!hasOwn(props, key)) continue
 			const ps = props[key]
 			if (!subtreeHasDefault(ps)) continue
 			if (isUnsafeEmittedKey(key)) return
@@ -547,8 +550,7 @@ export function setDefaultProbeImpl(impl: DefaultProbeImpl) {
 function probe() {
 	if (!probeImpl)
 		throw new Error(
-			'[Elysia] validating a preallocatable default requires the ' +
-				'build-only AOT capture module (src/compile/aot-capture)'
+			'[Elysia] default precompute validation requires aot-capture'
 		)
 
 	return probeImpl
@@ -557,12 +559,12 @@ function probe() {
 export function stableStringify(v: unknown): string {
 	if (v === undefined) return '\0u'
 	if (Object.is(v, -0)) return '-0'
-	if (v === null || typeof v !== 'object') return JSON.stringify(v) ?? '\0u'
-	if (Array.isArray(v)) return '[' + v.map(stableStringify).join(',') + ']'
+	if (!isObj(v)) return JSON.stringify(v) ?? '\0u'
+	if (isArray(v)) return '[' + v.map(stableStringify).join(',') + ']'
 
 	return (
 		'{' +
-		Object.keys(v)
+		keysOf(v)
 			.sort()
 			.map(
 				(k) =>
@@ -597,7 +599,7 @@ export function verifyPreallocatableDefault(schema: TSchema, validate = true) {
 		rootIsObject &&
 		isRecord(podRaw) &&
 		// empty pod = no present-object defaults → passthrough, not a no-op copy
-		Object.keys(podRaw).length !== 0
+		keysOf(podRaw).length !== 0
 			? podRaw
 			: undefined
 

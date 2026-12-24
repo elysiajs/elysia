@@ -2,13 +2,12 @@ import {
 	constantTimeEqual,
 	evictOldestHalf,
 	getNodeCrypto,
+	isArray,
+	isFn,
+	isStr,
 	textEncoder
 } from '../utils'
 import { InvalidCookie } from './error'
-
-// eslint-disable-next-line sonarjs/slow-regex -- anchored, single-char class over base64 padding (<=2 chars); linear
-const removeTrailingEquals = /=+$/g
-const algorithm = { name: 'HMAC', hash: 'SHA-256' } as const
 
 interface BunKeyedHasher {
 	update: (data: string) => { digest: (encoding: 'base64') => string }
@@ -18,22 +17,17 @@ interface BunKeyedHasher {
 type BunCryptoHasher = new (algorithm: 'sha256', key: string) => BunKeyedHasher
 
 const formatSigned = (val: string, b64: string) =>
-	`${val}.${b64.replace(removeTrailingEquals, '')}`
+	// eslint-disable-next-line sonarjs/slow-regex -- anchored, single-char class over base64 padding (<=2 chars); linear
+	`${val}.${b64.replace(/=+$/g, '')}`
 
-const bunCryptoHasher = (() => {
-	const hasher = (globalThis as any).Bun?.CryptoHasher as
-		| BunCryptoHasher
-		| undefined
-
-	return typeof hasher === 'function' &&
-		typeof hasher.prototype?.copy === 'function'
-		? hasher
-		: undefined
-})()
+let bunCryptoHasher: BunCryptoHasher | undefined = (globalThis as any).Bun
+	?.CryptoHasher
+if (!isFn(bunCryptoHasher) || !isFn(bunCryptoHasher.prototype?.copy))
+	bunCryptoHasher = undefined
 
 export const hmacProvider: 'bun' | 'node' | 'subtle' = bunCryptoHasher
 	? 'bun'
-	: typeof getNodeCrypto()?.createHmac === 'function'
+	: isFn(getNodeCrypto()?.createHmac)
 		? 'node'
 		: 'subtle'
 
@@ -41,7 +35,7 @@ export const hasSyncHmac = hmacProvider !== 'subtle'
 
 function coerceValue(val: unknown) {
 	if (typeof val === 'object') return JSON.stringify(val)
-	if (typeof val !== 'string') return val + ''
+	if (!isStr(val)) return val + ''
 
 	return val
 }
@@ -59,9 +53,7 @@ export function signCookieBun(val: string, secret: string) {
 				.digest('base64') !==
 			'bzs6y9cVmkYub8fplSKaOuuqMqJlDwhMypFT/jSdCEk='
 		)
-			throw new Error(
-				'Bun.CryptoHasher failed the HMAC self-test, refusing to sign or verify cookies'
-			)
+			throw new Error('Bun.CryptoHasher failed HMAC self-test')
 
 		bunHasherVerified = true
 	}
@@ -81,7 +73,10 @@ export function signCookieBun(val: string, secret: string) {
 export const signCookieNode = (val: string, secret: string) =>
 	formatSigned(
 		val,
-		getNodeCrypto()!.createHmac('sha256', secret).update(val).digest('base64')
+		getNodeCrypto()!
+			.createHmac('sha256', secret)
+			.update(val)
+			.digest('base64')
 	)
 
 export const signCookieSyncImpl =
@@ -106,7 +101,7 @@ export function importSecretKey(secret: string): Promise<CryptoKey> {
 	key = crypto.subtle.importKey(
 		'raw',
 		textEncoder.encode(secret),
-		algorithm,
+		{ name: 'HMAC', hash: 'SHA-256' },
 		false,
 		['sign']
 	)
@@ -167,8 +162,7 @@ export function signCookieSync(
 ) {
 	const [coerced, key] = prepareSign(val, secret, name)
 
-	if (!hasSyncHmac)
-		throw new Error('signCookieSync called without a sync HMAC available')
+	if (!hasSyncHmac) throw new Error('signCookieSync: no sync HMAC')
 
 	return signCookieSyncImpl(coerced, key)
 }
@@ -183,7 +177,7 @@ function unsignCookieCore(
 		name?: string
 	) => string | Promise<string>
 ): string | false | Promise<string | false> {
-	if (typeof input !== 'string')
+	if (!isStr(input))
 		throw new TypeError('Signed cookie string must be provided.')
 
 	const dot = input.lastIndexOf('.')
@@ -227,43 +221,46 @@ export function unsignCookieSync(
 		| false
 }
 
-function unsignWithSecretsCore(
+export function unsignWithSecretsCore(
 	name: string,
 	value: unknown,
 	secrets: string | null | (string | null)[] | undefined,
 	legacy: boolean | undefined,
-	unsign: (
-		input: string,
-		secret: string | null,
-		name?: string
-	) => string | false | Promise<string | false>
+	sign: (val: string, key: string) => string | Promise<string>
 ): string | Promise<string> {
-	if (typeof value !== 'string') throw InvalidCookie.signature(name)
+	if (!isStr(value)) throw InvalidCookie.signature(name)
 
-	const isArr = Array.isArray(secrets)
-	const len = isArr ? secrets.length : typeof secrets === 'string' ? 1 : 0
+	const isArr = isArray(secrets)
+	const dot = value.lastIndexOf('.')
+	if (dot === -1) {
+		if (isArr && secrets.includes(null)) return value
+		throw InvalidCookie.signature(name)
+	}
+
+	const len = isArr ? secrets.length : isStr(secrets) ? 1 : 0
 	const passes = legacy ? 2 : 1
+	const tentative = value.slice(0, dot)
 
 	const run = (
 		startPass: number,
 		startIdx: number
 	): string | Promise<string> => {
 		for (let pass = startPass; pass < passes; pass++) {
-			const bound = pass === 0 ? name : undefined
 			for (let i = pass === startPass ? startIdx : 0; i < len; i++) {
-				const temp = unsign(
-					value,
-					isArr ? secrets[i]! : (secrets as string),
-					bound
+				const secret = isArr ? secrets[i] : (secrets as string)
+				if (!secret?.trim()) continue
+
+				const expected = sign(
+					tentative,
+					pass === 0 ? deriveSignKey(secret, name) : secret
 				)
-				if (temp instanceof Promise) {
-					const nextPass = pass
-					const nextIdx = i + 1
-					return temp.then((v) =>
-						v !== false ? v : run(nextPass, nextIdx)
+				if (expected instanceof Promise)
+					return expected.then((sig) =>
+						constantTimeEqual(sig, value)
+							? tentative
+							: run(pass, i + 1)
 					)
-				}
-				if (temp !== false) return temp
+				if (constantTimeEqual(expected, value)) return tentative
 			}
 		}
 
@@ -273,48 +270,49 @@ function unsignWithSecretsCore(
 	return run(0, 0)
 }
 
-export function unsignWithSecretsSync(
+export const unsignWithSecretsSync = (
 	name: string,
 	value: unknown,
 	secrets: string | null | (string | null)[] | undefined,
 	legacy?: boolean
-) {
-	return unsignWithSecretsCore(
+) =>
+	unsignWithSecretsCore(
 		name,
 		value,
 		secrets,
 		legacy,
-		unsignCookieSync
+		hasSyncHmac
+			? signCookieSyncImpl
+			: () => {
+					throw new Error('signCookieSync: no sync HMAC')
+				}
 	) as string
-}
 
-export async function unsignWithSecrets(
+export const unsignWithSecrets = async (
 	name: string,
 	value: unknown,
 	secrets: string | null | (string | null)[] | undefined,
 	legacy?: boolean
-) {
-	return unsignWithSecretsCore(
+) =>
+	unsignWithSecretsCore(
 		name,
 		value,
 		secrets,
 		legacy,
-		hasSyncHmac ? unsignCookieSync : unsignCookie
+		hasSyncHmac ? signCookieSyncImpl : signCookieSubtle
 	)
-}
 
 export const rawJsonValue = new WeakMap<object, string>()
 
 export function maybeJsonDecode(value: unknown) {
-	if (typeof value === 'string' && value.length > 1) {
+	if (isStr(value)) {
 		const starts = value.charCodeAt(0)
 		const ends = value.charCodeAt(value.length - 1)
 
 		if ((starts === 123 && ends === 125) || (starts === 91 && ends === 93))
 			try {
 				const parsed = JSON.parse(value)
-				if (parsed !== null && typeof parsed === 'object')
-					rawJsonValue.set(parsed, value)
+				rawJsonValue.set(parsed, value)
 
 				return parsed
 			} catch {}
@@ -338,16 +336,16 @@ export function resolvePendingCookie(
 
 	let decoded: unknown
 	try {
-		if (typeof value !== 'string') throw InvalidCookie.signature(name)
-		if (!hasSyncHmac)
-			throw new Error(`sync HMAC missing on "${name}"`)
+		if (!isStr(value)) throw InvalidCookie.signature(name)
+		if (!hasSyncHmac) throw new Error(`sync HMAC missing on "${name}"`)
 
-		decoded = unsignWithSecretsSync(
+		decoded = unsignWithSecretsCore(
 			name,
 			value,
 			entry['~unsign'] as string | (string | null)[],
 			// the jar marks the entry when the app opted out of the legacy fallback
-			!entry['~strict']
+			!entry['~strict'],
+			signCookieSyncImpl
 		)
 	} catch (error) {
 		if (!set?.['~forgedAbsent'] || !(error instanceof InvalidCookie))
@@ -359,6 +357,7 @@ export function resolvePendingCookie(
 
 	// Success: update entry in-place, then remove the pending marker.
 	const resolvedValue = maybeJsonDecode(decoded)
+
 	entry.value = resolvedValue
 	recordRawJson(entry, resolvedValue)
 	entry['~unsign'] = undefined

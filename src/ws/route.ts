@@ -18,7 +18,6 @@ import {
 	buildCookieJar,
 	hasSyncHmac,
 	parseCookieRaw,
-	parseCookieRawDeferred,
 	parseCookieRawLazy,
 	signCookieValues
 } from '../cookie/utils'
@@ -1116,10 +1115,9 @@ export function buildWSRoute(
 				} else if (!cookieConfig.hasSign) {
 					;(context as any).cookie = buildCookieJar(
 						(context as any).set,
-						parseCookieRawDeferred(cookieHeader, cookieConfig),
+						parseCookieRawLazy(cookieHeader, cookieConfig, 1),
 						cookieConfig,
-						undefined,
-						1
+						2
 					)
 				} else if (hasSyncHmac && cookieConfig.verify === 'lazy') {
 					;(context as any).cookie = buildCookieJar(

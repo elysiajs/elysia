@@ -621,7 +621,7 @@ function emitRegistration(
 			continue
 		}
 
-		const meta = [k, h.light && `l: ${h.light}`].filter(Boolean).join(', ')
+		const meta = [k, h.light && 'l: true'].filter(Boolean).join(', ')
 		const src = Source.handlerFactory(h.alias, h.code)
 
 		let fref = factoryRef.get(src)

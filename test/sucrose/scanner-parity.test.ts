@@ -112,7 +112,8 @@ describe('Sucrose scanner parity', () => {
 			set: true,
 			route: true,
 			afterResponse: true,
-			url: true
+			url: true,
+			request: true
 		})
 	})
 

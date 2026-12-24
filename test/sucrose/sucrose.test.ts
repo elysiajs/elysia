@@ -175,7 +175,8 @@ describe('sucrose', () => {
 			set: true,
 			route: true,
 			afterResponse: true,
-			url: true
+			url: true,
+			request: true
 		})
 	})
 
@@ -207,7 +208,8 @@ describe('sucrose', () => {
 			set: true,
 			route: true,
 			afterResponse: true,
-			url: true
+			url: true,
+			request: true
 		})
 	})
 
@@ -321,13 +323,17 @@ describe('sucrose', () => {
 		})
 	})
 
-	// a route that may read the url stays off Bun's router
+	// a route that may read `path` stays off Bun's router, one that reads
+	// `request` only when something runs after the response
 	it('marks what reads the url', () => {
 		const url = (handler: any) => sucrose(handler, {} as any).url
 
+		const request = sucrose(({ request }: any) => request, {} as any)
+		expect(request.request).toBe(true)
+		expect(request.url).toBeUndefined()
+
 		for (const reads of [
 			({ path }: any) => path,
-			({ request }: any) => request,
 			({ qi }: any) => qi,
 			({ params, ...rest }: any) => rest,
 			(context: any) => context.path
@@ -351,7 +357,8 @@ describe('sucrose', () => {
 			set: true,
 			route: true,
 			afterResponse: true,
-			url: true
+			url: true,
+			request: true
 		})
 	})
 

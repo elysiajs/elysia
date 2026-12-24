@@ -42,11 +42,21 @@ import { dangerousKeys, isBun } from './constants'
 import {
 	buildRouteTable,
 	routeRow,
-	RouteFlag,
+	ROUTE_DYNAMIC,
+	ROUTE_ENCODE,
+	ROUTE_EXACT_DUPLICATE,
+	ROUTE_JIT_COLD,
+	ROUTE_LOOSE,
+	ROUTE_WS,
 	type RouteTable
 } from './route-table'
 import { BunAdapter } from './adapter/bun'
 import {
+	assign,
+	create,
+	entries,
+	freeze,
+	keys,
 	clonePlainDecorators,
 	clearFlattenChainMemo,
 	coalesceSchemas,
@@ -59,12 +69,15 @@ import {
 	topPath,
 	macroSource,
 	pathOf,
+	isArray,
+	isFn,
 	isHTMLBundle,
 	isNotEmpty,
 	isObject,
 	isPlainObject,
 	isRecordNumber,
 	isSingleSchema,
+	isStr,
 	isThenable,
 	joinPath,
 	list,
@@ -109,11 +122,9 @@ import type {
 	PublicRoute,
 	RouteBase,
 	SingletonBase,
-	UnwrapArray,
 	EventFn,
 	LocalHook,
 	AppHook,
-	AppEvent,
 	AnyErrorConstructor,
 	Macro,
 	ContextAppendType,
@@ -156,7 +167,6 @@ import type {
 	DefaultEphemeral,
 	DefaultSingleton,
 	DefaultMetadata,
-	Handler,
 	HistoryEntry,
 	MacroToProperty,
 	MacroOptionContext,
@@ -182,7 +192,6 @@ import type {
 	GlobalHookReturn,
 	ScopedHookReturn,
 	ScopedMapDeriveReturn,
-	LegacyScope,
 	GuardHookSingleton,
 	MergeMetadata,
 	IgnoresApp,
@@ -203,9 +212,12 @@ import {
 
 export type AnyElysia = Elysia<any, any, any, any, any, any, any, any>
 
-const { isArray } = Array
-const { assign } = Object
-const isFn = (v: unknown): v is Function => typeof v === 'function'
+function fail(msg: string, cause?: unknown): never {
+	throw new Error(
+		'[Elysia] ' + msg,
+		arguments.length > 1 ? { cause } : undefined
+	)
+}
 
 const useNodesBuffer: ChainNode[] = []
 
@@ -236,7 +248,7 @@ type HocOrigin =
 	  }
 	| undefined
 const hocOriginOf = (o: HocOrigin) => (typeof o === 'object' ? o.origin : o)
-const emptyHistory = Object.freeze([]) as readonly HistoryEntry[]
+const emptyHistory = freeze([]) as readonly HistoryEntry[]
 
 type CookieConfig = NonNullable<ElysiaConfig<any, any>['cookie']>
 
@@ -291,8 +303,8 @@ function stripDangerous(obj: Record<string, any>) {
 	for (const key of dangerousKeys) delete obj[key]
 }
 
-const duplicateMacroError = (name: string) =>
-	new Error(`[Elysia] Macro "${name}" can be only define once`)
+const duplicateMacroError = (name: string): never =>
+	fail(`Macro "${name}" can be only define once`)
 
 function hollow(added: object) {
 	for (const key in added)
@@ -341,14 +353,12 @@ const routerStateFields = [
 	'jitTable',
 	'jitRoute',
 	'~hasDynamicWS',
-	'~generation'
+	'~generation',
+	'jitColdRemaining'
 ] as const
 
-const canRegisterLoose = (path: string, isDynamic: boolean) =>
-	!isDynamic && (path.length === 0 || path.charCodeAt(path.length - 1) === 47)
-
 const isSchemaValue = (value: unknown) => {
-	if (value == null || typeof value === 'string') return true
+	if (value == null || isStr(value)) return true
 	// A Standard Schema can also be a function.
 	if (typeof value !== 'object' && !isFn(value)) return false
 
@@ -375,7 +385,7 @@ const toModel = (key: string, value: AnySchema) => {
 	// TypeBox leaves these names out of a module: a route naming one would
 	// validate against `Object.prototype` members, which accept anything
 	if (dangerousKeys.has(key))
-		throw new Error(`[Elysia] "${key}" can't be used as a model name`)
+		fail(`"${key}" can't be used as a model name`)
 
 	if ('~standard' in value) return value
 
@@ -388,20 +398,6 @@ const toModel = (key: string, value: AnySchema) => {
 	}
 
 	return value
-}
-
-let warnedLegacyScope = false
-
-// 1.x `{ as }` hook options, still accepted
-function legacyScope({ as }: { as?: string }) {
-	if (!warnedLegacyScope) {
-		warnedLegacyScope = true
-		console.warn(
-			'[Elysia] { as: scope } is deprecated, use literal string instead'
-		)
-	}
-
-	return as === 'scoped' ? 'plugin' : as
 }
 
 // Runtime hook keys plus legacy Swagger metadata.
@@ -426,9 +422,7 @@ function assertNoResolve(
 	const resolve = hook.resolve
 
 	if ((isFn(resolve) || isArray(resolve)) && !(macro && 'resolve' in macro))
-		throw new Error(
-			`[Elysia] ${where}: "resolve" was removed in 2.0, use "derive" instead`
-		)
+		fail(`${where}: "resolve" was removed in 2.0, use "derive" instead`)
 }
 
 function assertHookShape(
@@ -454,8 +448,8 @@ function assertHookShape(
 			if (isStatusMap) continue
 		}
 
-		throw new Error(
-			`[Elysia] ${where}: "${key}" is not a schema — use t.Object({ ... })${key === 'response' ? ' or { 200: schema }' : ''}`
+		fail(
+			`${where}: "${key}" is not a schema — use t.Object({ ... })${key === 'response' ? ' or { 200: schema }' : ''}`
 		)
 	}
 
@@ -488,6 +482,109 @@ function expandPaths(
 	}
 
 	return paths
+}
+
+const mountHandler = (
+	handle: (request: Request) => MaybePromise<Response>,
+	suffixLen: number
+) =>
+	assign(
+		() => fail('unresolved mount handler'),
+		{ '~mount': { handle, suffixLen } }
+	) as any
+
+function walkSchemaSlots(
+	h: Record<string, unknown> | undefined,
+	visit: (value: unknown, slot: string) => boolean
+): boolean {
+	if (!h || typeof h !== 'object') return false
+
+	for (const key in h) {
+		if (key === 'schemas') {
+			const schemas = h[key]
+			if (isArray(schemas))
+				for (let s = 0; s < schemas.length; s++)
+					if (walkSchemaSlots(schemas[s], visit)) return true
+			continue
+		}
+
+		if (!schemaProperties.has(key)) continue
+
+		const v = h[key]
+		if (
+			key === 'response' &&
+			v &&
+			typeof v === 'object' &&
+			!isSingleSchema(v)
+		) {
+			for (const status in v)
+				if (
+					visit(
+						(v as Record<string, unknown>)[status],
+						'response ' + status
+					)
+				)
+					return true
+		} else if (visit(v, key)) return true
+	}
+
+	return false
+}
+
+const hookHasString = (
+	h: Record<string, unknown> | undefined,
+	onRef?: (ref: string, slot: string) => void
+) =>
+	walkSchemaSlots(h, (v, slot) => {
+		if (!isStr(v)) return false
+		if (!onRef) return true
+		onRef(v, slot)
+		return false
+	})
+
+// Mirror Validator.create: Standard Schema does not load TypeBox.
+const hookHasTypeBox = (
+	h: Record<string, unknown> | undefined,
+	models: Record<string, unknown> | undefined
+) =>
+	walkSchemaSlots(h, (v) => {
+		if (isStr(v)) v = models?.[v]
+		return !!v && typeof v === 'object' && ('~kind' in v || '~elyAcl' in v)
+	})
+
+function chainHasTypeBox(
+	node: ChainNode | undefined,
+	models: Record<string, unknown> | undefined,
+	seen: Set<ChainNode>,
+	// Resolve guard macros the same way as composeRouteHook.
+	resolve: ((node: ChainNode) => Partial<AppHook> | undefined) | undefined
+): boolean {
+	while (node) {
+		if (seen.has(node)) return false
+		seen.add(node)
+
+		if ('added' in node) {
+			if (
+				hookHasTypeBox(
+					(resolve ? resolve(node) : node.added) as Record<
+						string,
+						unknown
+					>,
+					models
+				)
+			)
+				return true
+
+			node = node.parent
+		} else {
+			if (chainHasTypeBox(node.combine, models, seen, resolve))
+				return true
+
+			node = node.over
+		}
+	}
+
+	return false
 }
 
 export class Elysia<
@@ -571,19 +668,17 @@ export class Elysia<
 	declare private cachedHistory?: readonly HistoryEntry[]
 
 	get history(): readonly HistoryEntry[] {
-		const generation = this['~generation']
-
-		if (this.#cacheValid(generation) && this.cachedHistory !== undefined)
+		if (this.#cache() && this.cachedHistory !== undefined)
 			return this.cachedHistory
 
 		const declared = this.#declared()
 		if (!declared?.length) return emptyHistory
 
-		const history = Object.freeze(
+		const history = freeze(
 			declared.map((route, sequence) => {
 				const source = this.routeSources?.[sequence]
 
-				return Object.freeze({
+				return freeze({
 					sequence,
 					method: route[0],
 					path: route[1],
@@ -592,10 +687,7 @@ export class Elysia<
 			})
 		)
 
-		if (this.#isCacheable) {
-			this.#cacheRoutes(generation!)
-			this.cachedHistory = history
-		}
+		if (this.#cache(true)) this.cachedHistory = history
 
 		return history
 	}
@@ -782,9 +874,7 @@ export class Elysia<
 	 * so its metadata can be released after startup.
 	 */
 	get routes() {
-		const generation = this['~generation']
-
-		if (this.#cacheValid(generation) && this.cachedRoutes !== undefined)
+		if (this.#cache() && this.cachedRoutes !== undefined)
 			return this.cachedRoutes
 
 		const declared = this['~routes']
@@ -832,10 +922,9 @@ export class Elysia<
 			} as PublicRoute
 		})
 
-		if (this.#isCacheable && !isProduction()) {
+		if (!isProduction() && this.#cache(true)) {
 			// Later readers share this array.
-			Object.freeze(routes)
-			this.#cacheRoutes(generation!)
+			freeze(routes)
 			this.cachedRoutes = routes
 		}
 
@@ -1048,13 +1137,14 @@ export class Elysia<
 		)
 			fresh = !app['~ext']?.[field]
 
+		const override = as === 'override'
 		const target = this.#table(field)
 
 		switch (typeof value) {
 			case 'object':
 				if (!value) {
 					// null under a name is a value like any other
-					if (name && (as === 'override' || !(name in target)))
+					if (name && (override || !(name in target)))
 						target[name] = value
 
 					return this
@@ -1062,8 +1152,6 @@ export class Elysia<
 
 				if (name) {
 					const existing = target[name]
-
-					const override = as === 'override'
 
 					// an instance is replaced or kept whole: a plain object may
 					// only add keys to it
@@ -1097,7 +1185,7 @@ export class Elysia<
 						target,
 						value as any,
 						undefined,
-						as === 'override'
+						override
 					)
 
 				markStoredSingletons(ext[field], value)
@@ -1118,7 +1206,7 @@ export class Elysia<
 				}
 			// fallthrough
 			default:
-				if (as === 'override' || !(name in target)) {
+				if (override || !(name in target)) {
 					target[name] = value
 					if (isFn(value)) markSingletons(value)
 				}
@@ -1292,19 +1380,16 @@ export class Elysia<
 		return this
 	}
 
-	#on<Event extends keyof AppHook>(
-		type: Event,
-		fn: UnwrapArray<AppHook[Event]>,
-		scope: EventScope = this['~config']?.as as EventScope
-	): this {
+	#on(type: keyof AppHook, scopeOrFn: any, fn?: any): this {
 		this.#assertMutable(type)
 
-		// `{}` falls back to the instance default, like an omitted scope
+		const hasScope = !!fn || type === 'request'
+		const scope = (hasScope ? scopeOrFn : undefined) ?? this['~config']?.as
 		if (scope && typeof scope === 'object')
-			scope = (legacyScope(scope) ?? this['~config']?.as) as EventScope
+			fail('{ as: scope } was removed in 2.0; use a scope literal')
 
 		const added: Partial<AppHook> = nullObject()
-		;(added as any)[type] = fn
+		;(added as any)[type] = hasScope ? fn : scopeOrFn
 		hookOrigin.set(added, true)
 
 		if (type === 'trace') this['~hasTrace'] = true
@@ -1328,7 +1413,7 @@ export class Elysia<
 		const parent = this['~hookChain']
 		const refs =
 			(parent !== undefined && parent.refs) ||
-			Elysia.#hookHasString(added as Record<string, unknown>)
+			hookHasString(added as Record<string, unknown>)
 
 		// an own exported registration is named here; a `local` one once
 		// `.as()` exports it, a copy by `#propagateHooks`
@@ -1398,19 +1483,9 @@ export class Elysia<
 		return [counter.p, counter.n++].join('')
 	}
 
-	#onBranch(
-		type: AppEvent,
-		scopeOrFn: EventScope | EventFn<AppEvent>,
-		fn?: EventFn<AppEvent>
-	): this {
-		return fn
-			? this.#on(type, fn, scopeOrFn as EventScope)
-			: this.#on(type, scopeOrFn as EventFn<'beforeHandle'>)
-	}
-
 	onRequest(fn: MaybeArray<PreHandler<{}, Singleton>>): this
 	onRequest(fn?: any): this {
-		return this.#on('request', fn, 'global')
+		return this.#on('request', 'global', fn)
 	}
 
 	onParse(
@@ -1422,18 +1497,6 @@ export class Elysia<
 		>
 	): this
 	onParse(name: string): this
-	/** @deprecated 1.x syntax, use `.onParse('plugin', fn)`, `'scoped'` is now `'plugin'` */
-	onParse<const As extends 'local' | 'scoped' | 'global'>(
-		options: { as: As },
-		fn: MaybeArray<
-			BodyHandler<
-				MergeSchema<{}, {}, BasePath>,
-				HookContextSingleton<Singleton, Ephemeral, Volatile>,
-				undefined,
-				LegacyScope<As>
-			>
-		>
-	): this
 	onParse<const HookScope extends EventScope>(
 		scope: HookScope,
 		fn: MaybeArray<
@@ -1449,12 +1512,11 @@ export class Elysia<
 		// bind a name this instance already knows now, before absorption merges
 		// it into the root table where the last plugin wins; unknown names stay
 		// strings and resolve at compile time (parser may be registered later)
-		if (fn === undefined && typeof scopeOrFnOrName === 'string') {
-			const named = this['~ext']?.parser?.[scopeOrFnOrName]
-			if (named) return this.#onBranch('parse', named as any)
-		}
+		if (fn === undefined && isStr(scopeOrFnOrName))
+			scopeOrFnOrName =
+				this['~ext']?.parser?.[scopeOrFnOrName] ?? scopeOrFnOrName
 
-		return this.#onBranch('parse', scopeOrFnOrName as any, fn as any)
+		return this.#on('parse', scopeOrFnOrName, fn)
 	}
 
 	parser<const Name extends string>(
@@ -1528,18 +1590,6 @@ export class Elysia<
 			>
 		>
 	): this
-	/** @deprecated 1.x syntax, use `.onTransform('plugin', fn)`, `'scoped'` is now `'plugin'` */
-	onTransform<const As extends 'local' | 'scoped' | 'global'>(
-		options: { as: As },
-		fn: MaybeArray<
-			PreValidationTransform<
-				MergeSchema<{}, {}, BasePath>,
-				HookContextSingleton<Singleton, Ephemeral, Volatile>,
-				undefined,
-				LegacyScope<As>
-			>
-		>
-	): this
 	onTransform<const HookScope extends EventScope>(
 		scope: HookScope,
 		fn: MaybeArray<
@@ -1552,7 +1602,7 @@ export class Elysia<
 		>
 	): this
 	onTransform(scopeOrFn: any, fn?: any): this {
-		return this.#onBranch('transform', scopeOrFn, fn)
+		return this.#on('transform', scopeOrFn, fn)
 	}
 
 	onBeforeHandle<
@@ -1648,33 +1698,6 @@ export class Elysia<
 		ElysiaHandlerToResponseSchemaAmbiguous<Handler>
 	>
 
-	/** @deprecated 1.x syntax, use `.onBeforeHandle('plugin', fn)`, `'scoped'` is now `'plugin'` */
-	onBeforeHandle<
-		const As extends 'local' | 'scoped' | 'global',
-		const Handler extends MaybeArray<
-			OptionalHandler<
-				HookContextSchema<Metadata, Ephemeral, Volatile, BasePath>,
-				HookContextSingleton<Singleton, Ephemeral, Volatile>,
-				undefined,
-				LegacyScope<As>
-			>
-		>
-	>(
-		options: { as: As },
-		fn: Handler
-	): ScopedHookReturn<
-		LegacyScope<As>,
-		BasePath,
-		Scope,
-		Singleton,
-		Definitions,
-		Metadata,
-		Routes,
-		Ephemeral,
-		Volatile,
-		ElysiaHandlerToResponseSchemaAmbiguous<Handler>
-	>
-
 	onBeforeHandle<
 		const HookScope extends EventScope,
 		const Handler extends MaybeArray<
@@ -1702,7 +1725,7 @@ export class Elysia<
 	>
 
 	onBeforeHandle(scopeOrFn: any, fn?: any): any {
-		return this.#onBranch('beforeHandle', scopeOrFn, fn)
+		return this.#on('beforeHandle', scopeOrFn, fn)
 	}
 
 	derive<
@@ -1834,38 +1857,6 @@ export class Elysia<
 		ExcludeElysiaResponse<Derivative>
 	>
 
-	/** @deprecated 1.x syntax, use `.derive('plugin', fn)`, `'scoped'` is now `'plugin'` */
-	derive<
-		const As extends 'local' | 'scoped' | 'global',
-		const Derivative extends
-			| Record<string, unknown>
-			| ElysiaStatus<any, any, any>
-			| Error
-			| void
-	>(
-		options: { as: As },
-		transform: (
-			context: LifecycleContext<
-				HookContextSchema<Metadata, Ephemeral, Volatile, BasePath>,
-				HookContextSingleton<Singleton, Ephemeral, Volatile>,
-				undefined,
-				LegacyScope<As>
-			>
-		) => MaybePromise<Derivative>
-	): ScopedHookReturn<
-		LegacyScope<As>,
-		BasePath,
-		Scope,
-		Singleton,
-		Definitions,
-		Metadata,
-		Routes,
-		Ephemeral,
-		Volatile,
-		DeriveResponse<Derivative>,
-		ExcludeElysiaResponse<Derivative>
-	>
-
 	derive<
 		const HookScope extends EventScope,
 		const Derivative extends
@@ -1897,26 +1888,21 @@ export class Elysia<
 		ExcludeElysiaResponse<Derivative>
 	>
 
-	derive(
-		scopeOrFn: EventScope | Function | { as: string },
-		fn?: Function
-	): any {
+	derive(scopeOrFn: EventScope | Function, fn?: Function): any {
 		return this.#derive(scopeOrFn, fn)
 	}
 
 	#derive(
-		scopeOrFn: EventScope | Function | { as: string },
+		scopeOrFn: EventScope | Function,
 		fn: Function | undefined,
 		map?: (fn: Function) => unknown
 	): this {
-		this.#onBranch('beforeHandle', scopeOrFn as any, fn as any)
+		this.#on('beforeHandle', scopeOrFn, fn)
 
-		const d = fn ?? scopeOrFn
-		const entries = ((this['~hookChain'] as { added: any }).added[
-			'~deriveEntries'
-		] ??= [])
-
-		for (const f of list(d)) entries.push(map ? map(f) : f)
+		const items = list(fn ?? scopeOrFn)
+		;(this['~hookChain'] as { added: any }).added['~deriveEntries'] = map
+			? items.map(map)
+			: items.slice()
 
 		return this
 	}
@@ -2065,38 +2051,6 @@ export class Elysia<
 		Volatile
 	>
 
-	/** @deprecated 1.x syntax, use `.mapDerive('plugin', fn)`, `'scoped'` is now `'plugin'` */
-	mapDerive<
-		const As extends 'local' | 'scoped' | 'global',
-		const Derivative extends
-			| Record<string, unknown>
-			| ElysiaStatus<any, any, any>
-			| Error
-			| void
-	>(
-		options: { as: As },
-		transform: (
-			context: LifecycleContext<
-				HookContextSchema<Metadata, Ephemeral, Volatile, BasePath>,
-				HookContextSingleton<Singleton, Ephemeral, Volatile>,
-				undefined,
-				LegacyScope<As>
-			>
-		) => MaybePromise<Derivative>
-	): ScopedMapDeriveReturn<
-		LegacyScope<As>,
-		BasePath,
-		Scope,
-		Singleton,
-		Definitions,
-		Metadata,
-		Routes,
-		Ephemeral,
-		Volatile,
-		DeriveResponse<Derivative>,
-		ExcludeElysiaResponse<Derivative>
-	>
-
 	mapDerive<
 		const HookScope extends EventScope,
 		const Derivative extends
@@ -2128,10 +2082,7 @@ export class Elysia<
 		ExcludeElysiaResponse<Derivative>
 	>
 
-	mapDerive(
-		scopeOrFn: EventScope | Function | { as: string },
-		fn?: Function
-	): any {
+	mapDerive(scopeOrFn: EventScope | Function, fn?: Function): any {
 		return this.#derive(scopeOrFn, fn, mapDeriveEntry)
 	}
 
@@ -2228,33 +2179,6 @@ export class Elysia<
 		ElysiaHandlerToResponseSchemaAmbiguous<Handler>
 	>
 
-	/** @deprecated 1.x syntax, use `.onAfterHandle('plugin', fn)`, `'scoped'` is now `'plugin'` */
-	onAfterHandle<
-		const As extends 'local' | 'scoped' | 'global',
-		const Handler extends MaybeArray<
-			AfterHandler<
-				HookContextSchema<Metadata, Ephemeral, Volatile, BasePath>,
-				HookContextSingleton<Singleton, Ephemeral, Volatile>,
-				undefined,
-				LegacyScope<As>
-			>
-		>
-	>(
-		options: { as: As },
-		fn: Handler
-	): ScopedHookReturn<
-		LegacyScope<As>,
-		BasePath,
-		Scope,
-		Singleton,
-		Definitions,
-		Metadata,
-		Routes,
-		Ephemeral,
-		Volatile,
-		ElysiaHandlerToResponseSchemaAmbiguous<Handler>
-	>
-
 	onAfterHandle<
 		const HookScope extends EventScope,
 		const Handler extends MaybeArray<
@@ -2282,7 +2206,7 @@ export class Elysia<
 	>
 
 	onAfterHandle(scopeOrFn: any, fn?: any): any {
-		return this.#onBranch('afterHandle', scopeOrFn, fn)
+		return this.#on('afterHandle', scopeOrFn, fn)
 	}
 
 	mapResponse(
@@ -2290,18 +2214,6 @@ export class Elysia<
 			MapResponse<
 				HookContextSchema<Metadata, Ephemeral, Volatile, BasePath>,
 				HookContextSingleton<Singleton, Ephemeral, Volatile>
-			>
-		>
-	): this
-	/** @deprecated 1.x syntax, use `.mapResponse('plugin', fn)`, `'scoped'` is now `'plugin'` */
-	mapResponse<const As extends 'local' | 'scoped' | 'global'>(
-		options: { as: As },
-		fn: MaybeArray<
-			MapResponse<
-				HookContextSchema<Metadata, Ephemeral, Volatile, BasePath>,
-				HookContextSingleton<Singleton, Ephemeral, Volatile>,
-				undefined,
-				LegacyScope<As>
 			>
 		>
 	): this
@@ -2317,23 +2229,13 @@ export class Elysia<
 		>
 	): this
 	mapResponse(scopeOrFn: any, fn?: any): this {
-		return this.#onBranch('mapResponse', scopeOrFn, fn)
+		return this.#on('mapResponse', scopeOrFn, fn)
 	}
 
 	onAfterResponse(
 		fn: AfterResponseHandler<
 			HookContextSchema<Metadata, Ephemeral, Volatile, BasePath>,
 			HookContextSingleton<Singleton, Ephemeral, Volatile>
-		>
-	): this
-	/** @deprecated 1.x syntax, use `.onAfterResponse('plugin', fn)`, `'scoped'` is now `'plugin'` */
-	onAfterResponse<const As extends 'local' | 'scoped' | 'global'>(
-		options: { as: As },
-		fn: AfterResponseHandler<
-			HookContextSchema<Metadata, Ephemeral, Volatile, BasePath>,
-			HookContextSingleton<Singleton, Ephemeral, Volatile>,
-			undefined,
-			LegacyScope<As>
 		>
 	): this
 	onAfterResponse<const HookScope extends EventScope>(
@@ -2346,7 +2248,7 @@ export class Elysia<
 		>
 	): this
 	onAfterResponse(scopeOrFn: any, fn?: any): this {
-		return this.#onBranch('afterResponse', scopeOrFn, fn)
+		return this.#on('afterResponse', scopeOrFn, fn)
 	}
 
 	onError<
@@ -2562,37 +2464,6 @@ export class Elysia<
 		Volatile,
 		Handler
 	>
-	/** @deprecated 1.x syntax, use `.onError('plugin', fn)`, `'scoped'` is now `'plugin'` */
-	onError<
-		const As extends 'local' | 'scoped' | 'global',
-		const Handler extends MaybeArray<
-			ErrorHandler<
-				[
-					...Definitions['error'],
-					...Ephemeral['error'],
-					...Volatile['error']
-				],
-				{},
-				Singleton & {
-					derive: Partial<Ephemeral['derive'] & Volatile['derive']>
-				}
-			>
-		>
-	>(
-		options: { as: As },
-		fn: Handler
-	): CatchAllHookReturn<
-		LegacyScope<As>,
-		BasePath,
-		Scope,
-		Singleton,
-		Definitions,
-		Metadata,
-		Routes,
-		Ephemeral,
-		Volatile,
-		Handler
-	>
 	onError<
 		const HookScope extends EventScope,
 		const Handler extends MaybeArray<
@@ -2767,63 +2638,47 @@ export class Elysia<
 					}
 				>
 	onError(
-		a: EventScope | { as: string } | EventFn<'error'> | AnyErrorConstructor,
+		a: EventScope | EventFn<'error'> | AnyErrorConstructor,
 		b?: AnyErrorConstructor | EventFn<'error'> | unknown,
 		c?: EventFn<'error'> | unknown
 	): AnyElysia {
 		this.#assertMutable('onError')
-		switch (arguments.length) {
-			case 1:
-				if (isObject(a))
-					throw new Error(
-						'[Elysia] .onError({ CODE: Class }) was removed in 2.0 — use .onError(Class, handler)'
-					)
+		const n = arguments.length
+		if (n === 1) {
+			if (isObject(a))
+				fail(
+					'.onError({ CODE: Class }) was removed in 2.0 — use .onError(Class, handler)'
+				)
 
-				return this.#onBranch('error', a as EventFn<'error'>)
-
-			case 2:
-				// Any class counts, Error or not (zod v4 `ZodError`). An arrow has no
-				// prototype, `instanceof` would throw on it
-				return isFn(a) && a.prototype instanceof Object
-					? this.#onErrorClass(a, b)
-					: this.#onBranch(
-							'error',
-							a as EventScope,
-							b as EventFn<'error'>
-						)
-
-			case 3:
-				return this.#onErrorClass(b, c, a as EventScope)
+			return this.#on('error', a)
 		}
+		// Any class counts, Error or not (zod v4 `ZodError`). An arrow has no
+		// prototype, `instanceof` would throw on it
+		if (n === 2 && !(isFn(a) && a.prototype instanceof Object))
+			return this.#on('error', a, b)
+		if (n !== 2 && n !== 3) return this
 
-		return this
-	}
-
-	#onErrorClass(ErrorClass: unknown, fn: unknown, scope?: EventScope): this {
-		const run = (isFn(fn) ? fn : () => fn) as EventFn<'error'>
-
+		const fn = n === 3 ? c : b
 		return this.#on(
 			'error',
-			createErrorEventHandler(run, ErrorClass as Error) as any,
-			scope
+			n === 3 ? a : undefined,
+			createErrorEventHandler(
+				(isFn(fn) ? fn : () => fn) as EventFn<'error'>,
+				(n === 3 ? b : a) as Error
+			)
 		)
 	}
 
 	trace(fn: TraceHandler<any, any>): this
-	/** @deprecated 1.x syntax, use `.trace('plugin', fn)`, `'scoped'` is now `'plugin'` */
-	trace<const As extends 'local' | 'scoped' | 'global'>(
-		options: { as: As },
-		fn: TraceHandler<any, any>
-	): this
 	trace<const HookScope extends EventScope>(
 		scope: HookScope,
 		fn: TraceHandler<any, any>
 	): this
 	trace(
-		scopeOrFn: EventScope | { as: string } | TraceHandler<any, any>,
+		scopeOrFn: EventScope | TraceHandler<any, any>,
 		fn?: TraceHandler<any, any>
 	): this {
-		return this.#onBranch('trace', scopeOrFn as any, fn as any)
+		return this.#on('trace', scopeOrFn, fn)
 	}
 
 	as(type: 'plugin'): Elysia<
@@ -2890,16 +2745,11 @@ export class Elysia<
 
 		// 'local' or a typo would otherwise lift every hook into the parent
 		if (target !== 'plugin' && target !== 'global')
-			throw new Error(
-				`[Elysia] Invalid .as() scope ${JSON.stringify(target)}, expected 'plugin' or 'global' (1.x 'scoped' is 'plugin')`
+			fail(
+				`Invalid .as() scope ${JSON.stringify(target)}, expected 'plugin' or 'global' (1.x 'scoped' is 'plugin')`
 			)
 
-		this.#as(this['~hookChain'], target)
-
-		return this
-	}
-
-	#as(node: ChainNode | undefined, scope: EventScope) {
+		let node: ChainNode | undefined = this['~hookChain']
 		const tail = node
 		// a promoted key a D1 twin already put on this chain
 		let collided = false
@@ -2910,9 +2760,9 @@ export class Elysia<
 			if (
 				!node.pinned &&
 				node.scope !== 'global' &&
-				(node.scope !== scope || node.propagated)
+				(node.scope !== target || node.propagated)
 			) {
-				node.scope = scope
+				node.scope = target
 				node.propagated = false
 				if (node.key === undefined && !hollow(node.added)) {
 					node.key = this.#nameRegistration()
@@ -2935,6 +2785,8 @@ export class Elysia<
 		if (collided)
 			for (let n = tail; n; n = (n as { parent?: ChainNode }).parent)
 				(n as { dup?: true }).dup = true
+
+		return this
 	}
 
 	/**
@@ -4142,7 +3994,7 @@ export class Elysia<
 		// 1.x accepted the scope INSIDE the hook (`guard({ as: 'scoped' })`).
 		// 2.0 takes it as the first argument; silently treating the 1.x form
 		// as `'local'` would drop the guard from every parent route
-		const maybeHook = typeof a === 'string' ? b : a
+		const maybeHook = isStr(a) ? b : a
 		if (
 			maybeHook &&
 			typeof maybeHook === 'object' &&
@@ -4153,18 +4005,13 @@ export class Elysia<
 				`[elysia] guard({ as: '${maybeHook.as}' }) was removed in 2.0, use guard('${maybeHook.as === 'scoped' ? 'plugin' : maybeHook.as}', { ... })`
 			)
 
-		if (arguments.length === 1) return this.#guard('local', a)
+		const n = arguments.length
+		// `guard(hook, callback)` is `group('', hook, callback)`
+		if (n === 2 && isFn(b)) return (this as any).group('', a, b)
+		if (n !== 1 && n !== 2)
+			fail('use guard(hook), guard(hook, callback) or guard(scope, hook)')
 
-		if (arguments.length === 2)
-			// `guard(hook, callback)` is `group('', hook, callback)`
-			return isFn(b) ? (this as any).group('', a, b) : this.#guard(a, b)
-
-		throw new Error(
-			'[Elysia] use guard(hook), guard(hook, callback) or guard(scope, hook)'
-		)
-	}
-
-	#guard(scope: EventScope, hook: Partial<AnyLocalHook>): this {
+		let hook = n === 1 ? a : b
 		// Invalid guard schemas would disable every nested route.
 		if (hook)
 			assertHookShape(
@@ -4176,9 +4023,7 @@ export class Elysia<
 		hook = snapshotHook(hook, this.models)
 		hookToGuard(hook as any)
 
-		this.#pushHook(hook as Partial<AppHook>, scope)
-
-		return this
+		return this.#pushHook(hook as Partial<AppHook>, n === 1 ? 'local' : a)
 	}
 
 	group<const Prefix extends string, const NewElysia extends AnyElysia>(
@@ -4548,7 +4393,7 @@ export class Elysia<
 				if (src[field])
 					(ext as Record<string, unknown>)[field] = src[field]
 
-			if (src.macro) ext.macro = Object.create(src.macro)
+			if (src.macro) ext.macro = create(src.macro)
 		}
 
 		if (isSchema) child.guard({ ...schemaOrRun } as Partial<AnyLocalHook>)
@@ -4584,29 +4429,31 @@ export class Elysia<
 		| TraceCapability
 		| { provider: WSCapability; options: WSOptions | undefined }
 		| undefined {
-		const cap = this['~ext']?.capability
+		const cap = this['~ext']?.capability?.[kind]
+		const provider = cap?.provider
 		if (kind === 'ws') {
-			const ws = cap?.ws
-			const provider = ws?.provider
 			if (this['~hasWS'] && !provider)
 				throw new Error(wsCapabilityRequired)
 
+			const opts = (cap as { options?: WSOptionsEntry[] } | undefined)
+				?.options
 			return provider
 				? {
-						provider,
+						provider: provider as WSCapability,
 						options:
-							this['~hasWS'] && ws!.options?.length
-								? provider.resolveOptions(ws!.options)
+							this['~hasWS'] && opts?.length
+								? (provider as WSCapability).resolveOptions(
+										opts
+									)
 								: undefined
 					}
 				: undefined
 		}
 
-		const provider = cap?.trace?.provider
 		if (this['~hasTrace'] && !provider)
 			throw new Error(traceCapabilityRequired)
 
-		return provider
+		return provider as TraceCapability | undefined
 	}
 
 	#ensureMacroTable(): NonNullable<NonNullable<this['~ext']>['macro']> {
@@ -4622,9 +4469,7 @@ export class Elysia<
 		if (ext.macro) return ext.macro
 
 		const parent = this['~scopeChild'] ? this.scopeParent : undefined
-		ext.macro = parent
-			? Object.create(parent.#ensureMacroTable())
-			: nullObject()
+		ext.macro = parent ? create(parent.#ensureMacroTable()) : nullObject()
 
 		return ext.macro!
 	}
@@ -4715,8 +4560,8 @@ export class Elysia<
 
 	macro(macro: Macro, definition?: unknown) {
 		this.#assertMutable('macro')
-		if (definition != null || isFn(macro) || typeof macro === 'string')
-			throw new Error('[Elysia] use .macro({ name: definition })')
+		if (definition != null || isFn(macro) || isStr(macro))
+			fail('use .macro({ name: definition })')
 
 		const m = this.#ensureMacroTable() as any
 
@@ -4743,7 +4588,7 @@ export class Elysia<
 				key in m &&
 				(m as any)[key] !== macro[key]
 			)
-				throw duplicateMacroError(key)
+				duplicateMacroError(key)
 		}
 
 		assign(m, macro)
@@ -4785,7 +4630,7 @@ export class Elysia<
 				installed.push(fn, role, keys.slice(depth))
 		}
 
-		for (const [key, value] of Object.entries(toApply)) {
+		for (const [key, value] of entries(toApply)) {
 			if (key in macro === false) continue
 
 			const keys = pathOf(path, key)
@@ -5303,12 +5148,6 @@ export class Elysia<
 		return this.childrenHash?.has(plugin.hash!) ?? false
 	}
 
-	#macroEntries() {
-		return new Map<string, unknown>(
-			Object.entries(this['~ext']?.macro ?? nullObject())
-		)
-	}
-
 	#useFn(app: (app: any) => unknown) {
 		const prevBaseline = this.macroBaseline
 		const baseline = new Set<string>()
@@ -5323,7 +5162,7 @@ export class Elysia<
 
 		queueMicrotask(() => {
 			if (wantSnapshot && !settled) {
-				beforeMacro = this.#macroEntries()
+				beforeMacro = new Map(entries(this['~ext']?.macro ?? {}))
 				;(this.macroSnapshots ??= new Set()).add(beforeMacro)
 			}
 		})
@@ -5349,7 +5188,7 @@ export class Elysia<
 
 						const after = beforeMacro && this['~ext']?.macro
 						if (after)
-							for (const [k, def] of Object.entries(after))
+							for (const [k, def] of entries(after))
 								if (beforeMacro!.get(k) !== def)
 									throw new Error(
 										`Macro ${k} can only run in sync plugin`
@@ -5454,7 +5293,7 @@ export class Elysia<
 					for (const h of addedByThisCall)
 						this.childrenHash!.delete(h)
 
-				throw duplicateMacroError(macroName)
+				duplicateMacroError(macroName)
 			}
 	}
 
@@ -5507,7 +5346,8 @@ export class Elysia<
 		// place, can hand over an own `__proto__`
 		if (ext.store) stripDangerous(ext.store)
 
-		for (const field of sharedTables.slice(2)) {
+		for (let i = 2; i < 5; i++) {
+			const field = sharedTables[i]
 			const table: any = source[field]
 			const target: any = ext[field]
 
@@ -5522,8 +5362,7 @@ export class Elysia<
 			// a plugin seen below adds only what this instance lacks, as a
 			// scope child's plugin macros do
 			const fill = app['~scopeChild'] || append
-			const incoming =
-				fill && !append ? app.pluginMacros : Object.entries(macro)
+			const incoming = fill && !append ? app.pluginMacros : entries(macro)
 			let changed = !fill
 
 			if (incoming) {
@@ -5877,7 +5716,7 @@ export class Elysia<
 			.then((plugin) => {
 				const snapshots = this.macroSnapshots
 				const before = snapshots?.size
-					? this.#macroEntries()
+					? new Map(entries(this['~ext']?.macro ?? {}))
 					: undefined
 
 				// what this plugin still waits for lands before the next plugin
@@ -5896,7 +5735,7 @@ export class Elysia<
 
 				const after = before && this['~ext']?.macro
 				if (after)
-					for (const [k, def] of Object.entries(after))
+					for (const [k, def] of entries(after))
 						if (before!.get(k) !== def)
 							for (const snap of snapshots!)
 								if (
@@ -5948,10 +5787,10 @@ export class Elysia<
 			const macro = this['~ext']?.macro
 			if (
 				hasHookKeys(fn) ||
-				(macro && Object.keys(fn).some((k) => k in macro))
+				(macro && keys(fn).some((k) => k in macro))
 			)
-				throw new Error(
-					`[Elysia] .${verbName()}('${path}', handler, hook) is a legacy order, use (path, hook, handler) instead`
+				fail(
+					`.${verbName()}('${path}', handler, hook) is a legacy order, use (path, hook, handler) instead`
 				)
 		}
 
@@ -5968,17 +5807,17 @@ export class Elysia<
 			: undefined
 
 		const appHook = this['~hookChain']
-
 		const verb = this['~generation'] === undefined ? 'route' : verbName()
-
-		this.#assertMutable(verb in this ? verb : 'route')
 		const row: any[] = [method, path, handler, this]
 		if (hook || appHook) row.push(hook)
 		if (appHook) row.push(appHook)
-		this.#declared(true)!.push(row as unknown as InternalRoute)
 
-		if (this.#routerBuilt || this.compiled !== undefined)
-			this.#invalidateRouter()
+		this.#registerRoute(
+			row as unknown as InternalRoute,
+			undefined,
+			undefined,
+			verb in this ? verb : 'route'
+		)
 
 		return this
 	}
@@ -5991,8 +5830,8 @@ export class Elysia<
 		// `#on` passes the event key, name its public `on*` method if it has one
 		const on = 'on' + api[0].toUpperCase() + api.slice(1)
 
-		throw new Error(
-			`[Elysia] .${on in this ? on : api}() called after the app was sealed by its first request, listen or compile`
+		fail(
+			`.${on in this ? on : api}() called after the app was sealed by its first request, listen or compile`
 		)
 	}
 
@@ -6009,28 +5848,21 @@ export class Elysia<
 			app.#assertMutable(api)
 	}
 
-	get #isCacheable() {
-		return (
-			this['~generation'] !== undefined &&
-			this.#routerBuilt &&
-			!inAotBuild()
-		)
-	}
+	#cache(write?: boolean) {
+		const gen = this['~generation']
+		if (gen === undefined || !this.#routerBuilt || inAotBuild())
+			return false
 
-	#cacheValid(generation: Generation | undefined) {
-		return (
-			this.#isCacheable &&
-			this.cachedGeneration === generation &&
-			this.cachedEpoch === mutationEpoch
-		)
-	}
+		const valid =
+			this.cachedGeneration === gen && this.cachedEpoch === mutationEpoch
+		if (!write) return valid
+		if (!valid) {
+			this.cachedGeneration = gen
+			this.cachedEpoch = mutationEpoch
+			this.cachedRoutes = this.cachedHistory = undefined
+		}
 
-	#cacheRoutes(generation: Generation) {
-		if (this.#cacheValid(generation)) return
-
-		this.cachedGeneration = generation
-		this.cachedEpoch = mutationEpoch
-		this.cachedRoutes = this.cachedHistory = undefined
+		return true
 	}
 
 	#declared(create?: boolean) {
@@ -6054,9 +5886,10 @@ export class Elysia<
 	#registerRoute(
 		route: InternalRoute,
 		source?: string,
-		cookieConfig?: CookieConfig
+		cookieConfig?: CookieConfig,
+		api = 'route'
 	) {
-		this.#assertMutable('route')
+		this.#assertMutable(api)
 
 		const routes = this.#declared(true)!
 		const sequence = routes.length
@@ -6158,7 +5991,7 @@ export class Elysia<
 
 		switch (typeof name) {
 			case 'object':
-				for (const [key, value] of Object.entries(name))
+				for (const [key, value] of entries(name))
 					if (!(key in models)) models[key] = toModel(key, value)
 
 				return this
@@ -7544,7 +7377,7 @@ export class Elysia<
 		fn?: unknown
 	): any {
 		return this.#add(
-			typeof method === 'string' ? method.toUpperCase() : method,
+			isStr(method) ? method.toUpperCase() : method,
 			path,
 			hookOrFn,
 			fn
@@ -7649,9 +7482,7 @@ export class Elysia<
 		>
 	>(path: Path, fn: Handle & Metadata['macro']): this
 	all(path: string, hookOrFn: unknown, fn?: unknown): this {
-		this.#add('*', path, hookOrFn, fn)
-
-		return this
+		return this.#add('*', path, hookOrFn, fn)
 	}
 
 	/**
@@ -7869,9 +7700,7 @@ export class Elysia<
 			// 3-arg form: (path, options, handler)
 			opts = assign(nullObject(), optionsOrHandler)
 			if (opts.message != null && opts.message !== handler)
-				throw new Error(
-					"[Elysia] .ws(): cannot specify 'message' as both positional handler and options.message"
-				)
+				fail(".ws(): cannot specify 'message' twice")
 
 			opts.message = handler
 		} else if (isFn(optionsOrHandler))
@@ -7904,33 +7733,16 @@ export class Elysia<
 		const options = { parse: 'none', detail: { hide: true } } as any
 
 		if (path === '' || path === '/')
-			return this.all('/*', options, Elysia.#mountHandler(handler, 2))
+			return this.all('/*', options, mountHandler(handler, 2))
 
 		const endsStar = path.endsWith('*') ? 1 : 0
 		const suffix = path.endsWith('/') ? '*' : '/*'
 
-		return this.all(
-			path,
-			options,
-			Elysia.#mountHandler(handler, endsStar)
-		).all(
+		return this.all(path, options, mountHandler(handler, endsStar)).all(
 			path + suffix,
 			options,
-			Elysia.#mountHandler(handler, suffix.length + endsStar)
+			mountHandler(handler, suffix.length + endsStar)
 		)
-	}
-
-	static #mountHandler(
-		handle: (request: Request) => MaybePromise<Response>,
-		suffixLen: number
-	) {
-		const placeholder = (() => {
-			throw new Error('[Elysia] unresolved mount handler')
-		}) as Handler & { '~mount'?: unknown }
-
-		placeholder['~mount'] = { handle, suffixLen }
-
-		return placeholder as any
 	}
 
 	#initMap() {
@@ -7996,8 +7808,8 @@ export class Elysia<
 		table: RouteTable | undefined,
 		installStatic?: boolean
 	): CompiledHandler {
-		const exactDuplicate = Boolean(
-			(table?.flags[index] ?? 0) & RouteFlag.ExactDuplicate
+		const exactDuplicate = !!(
+			(table?.flags[index] ?? 0) & ROUTE_EXACT_DUPLICATE
 		)
 
 		let handler: CompiledHandler
@@ -8007,25 +7819,45 @@ export class Elysia<
 				compileHandler,
 				row,
 				this,
-				exactDuplicate && hasProgram(this['~programId'])
+				exactDuplicate && hasProgram(this)
 			)
 		} catch (error) {
 			// lazy: nothing but `onError` sees what this throws
-			if (installStatic && hasProgram(this['~programId']))
+			if (installStatic && hasProgram(this))
 				reportAotFailure(row[0], row[1], error)
 
-			throw new Error(
-				`[Elysia] Failed to compile route ${row[0]} ${row[1]}: ${(error as Error)?.message ?? error}`,
-				{ cause: error }
+			fail(
+				`Failed to compile route ${row[0]} ${row[1]}: ${(error as Error)?.message ?? error}`,
+				error
 			)
 		}
 
 		this.compiled![index] = handler
 
-		if (installStatic && !exactDuplicate)
-			this.#saveHandler(row[0], row[1], handler)
+		if (
+			installStatic &&
+			!exactDuplicate &&
+			row[1].indexOf(':') === -1 &&
+			row[1].indexOf('*') === -1
+		) {
+			this.#initMap()
+			;(this['~map']![row[0]] ??= nullObject() as any)[row[1]] = handler
+		}
 
-		const releasedNow = table ? this.#satisfyJit(table, index) : false
+		let releasedNow = false
+		if (
+			table &&
+			!exactDuplicate &&
+			this.jitColdRemaining !== undefined &&
+			table.flags[index] & ROUTE_JIT_COLD
+		) {
+			table.flags[index] &= ~ROUTE_JIT_COLD
+			if (--this.jitColdRemaining <= 0) {
+				this.#releaseJit()
+				releasedNow = true
+			}
+		}
+
 		if (installStatic && !releasedNow && this.jitRoute)
 			this.jitRoute[index] = undefined
 
@@ -8039,13 +7871,12 @@ export class Elysia<
 		route?: InternalRoute,
 		table?: RouteTable
 	): CompiledHandler {
-		if (this.compiled?.[index]) return this.compiled![index]
+		if (this.compiled?.[index]) return this.compiled[index]
 
 		const indexedTable =
 			table ?? (this.#routerBuilt ? this['~routeTable'] : undefined)
-		this.compiled ??= new Array(
-			indexedTable?.length ?? this['~routes'].length
-		)
+		const routes = indexedTable ? undefined : this['~routes']
+		this.compiled ??= new Array(indexedTable?.length ?? routes!.length)
 
 		if (immediate ?? this['~config']?.precompile)
 			return this.#compileAt(
@@ -8053,15 +7884,14 @@ export class Elysia<
 				route ??
 					(indexedTable
 						? routeRow(indexedTable, index)
-						: this['~routes'][index]),
+						: routes![index]),
 				indexedTable
 			)
 
-		const jitRoute =
-			route ?? (indexedTable ? undefined : this['~routes'][index])
+		const jitRoute = route ?? routes?.[index]
 
-		if (indexedTable !== undefined) this.jitTable = indexedTable
-		if (jitRoute !== undefined) (this.jitRoute ??= [])[index] = jitRoute
+		if (indexedTable) this.jitTable = indexedTable
+		if (jitRoute) (this.jitRoute ??= [])[index] = jitRoute
 
 		return (context) => this['~dispatch'](index, context)
 	}
@@ -8069,24 +7899,9 @@ export class Elysia<
 	#releaseJit() {
 		// build-time memos keyed by route functions the table still pins
 		releaseAnalysisCaches()
-		releaseProgram(this['~programId'])
+		releaseProgram(this)
 		clearFlattenChainMemo(this)
 		this.jitColdRemaining = this.jitRoute = this.jitTable = undefined
-	}
-
-	#satisfyJit(table: RouteTable, index: number) {
-		if (
-			table.flags[index] & RouteFlag.ExactDuplicate ||
-			this.jitColdRemaining === undefined ||
-			!(table.flags[index] & RouteFlag.JITCold)
-		)
-			return false
-
-		table.flags[index] &= ~RouteFlag.JITCold
-		if (--this.jitColdRemaining > 0) return false
-
-		this.#releaseJit()
-		return true
 	}
 
 	'~dispatch'(index: number, context: any) {
@@ -8114,137 +7929,6 @@ export class Elysia<
 		return handler(context)
 	}
 
-	#saveHandler(method: string, path: string, handler: CompiledHandler) {
-		if (path.indexOf(':') !== -1 || path.indexOf('*') !== -1) return
-
-		this.#initMap()
-
-		const map = (this['~map']![method] ??= nullObject() as any)
-		map[path] = handler
-	}
-
-	static #walkSchemaSlots(
-		h: Record<string, unknown> | undefined,
-		visit: (value: unknown, slot: string) => boolean
-	): boolean {
-		if (!h || typeof h !== 'object') return false
-
-		for (const key in h) {
-			if (key === 'schemas') {
-				const schemas = h[key]
-				if (isArray(schemas))
-					for (let s = 0; s < schemas.length; s++)
-						if (Elysia.#walkSchemaSlots(schemas[s], visit))
-							return true
-				continue
-			}
-
-			if (!schemaProperties.has(key)) continue
-
-			const v = h[key]
-			if (
-				key === 'response' &&
-				v &&
-				typeof v === 'object' &&
-				!isSingleSchema(v)
-			) {
-				for (const status in v)
-					if (
-						visit(
-							(v as Record<string, unknown>)[status],
-							'response ' + status
-						)
-					)
-						return true
-			} else if (visit(v, key)) return true
-		}
-
-		return false
-	}
-
-	static #hookHasString(
-		h: Record<string, unknown> | undefined,
-		onRef?: (ref: string, slot: string) => void
-	) {
-		return Elysia.#walkSchemaSlots(h, (v, slot) => {
-			if (typeof v !== 'string') return false
-			if (!onRef) return true
-			onRef(v, slot)
-			return false
-		})
-	}
-
-	// Mirror Validator.create: Standard Schema does not load TypeBox.
-	static #hookHasTypeBox(
-		h: Record<string, unknown> | undefined,
-		models: Record<string, unknown> | undefined
-	) {
-		return Elysia.#walkSchemaSlots(h, (v) => {
-			if (typeof v === 'string') v = models?.[v]
-			return (
-				!!v && typeof v === 'object' && ('~kind' in v || '~elyAcl' in v)
-			)
-		})
-	}
-
-	static #chainHasTypeBox(
-		node: ChainNode | undefined,
-		models: Record<string, unknown> | undefined,
-		seen: Set<ChainNode>,
-		// Resolve guard macros the same way as composeRouteHook.
-		resolve: ((node: ChainNode) => Partial<AppHook> | undefined) | undefined
-	): boolean {
-		while (node) {
-			if (seen.has(node)) return false
-			seen.add(node)
-
-			if ('added' in node) {
-				if (
-					Elysia.#hookHasTypeBox(
-						(resolve ? resolve(node) : node.added) as Record<
-							string,
-							unknown
-						>,
-						models
-					)
-				)
-					return true
-
-				node = node.parent
-			} else {
-				if (
-					Elysia.#chainHasTypeBox(node.combine, models, seen, resolve)
-				)
-					return true
-
-				node = node.over
-			}
-		}
-
-		return false
-	}
-
-	#assertRouteModelRefs(route: InternalRoute, method: string) {
-		const models = this['~ext']?.models
-
-		Elysia.#hookHasString(
-			composeRouteHook(
-				route[3] as AnyElysia,
-				route[4] as any,
-				route[5] as any,
-				route[6] as any,
-				this as any,
-				route[7] as AnyElysia | undefined
-			) as Record<string, unknown> | undefined,
-			(ref, slot) => {
-				if (!models || !(ref in models))
-					throw new Error(
-						`[Elysia] Unknown model reference "${ref}" for ${slot} on route ${method} ${route[1]}.`
-					)
-			}
-		)
-	}
-
 	#routerBuilt = false
 	#buildRouter(seal = false) {
 		if (this.#routerBuilt) {
@@ -8259,7 +7943,6 @@ export class Elysia<
 		const prev = routerStateFields.map((k) => (this as any)[k])
 		for (const k of routerStateFields) (this as any)[k] = undefined
 		this.compiled = prev[2]?.slice()
-		this.jitColdRemaining = undefined
 		let buildSucceeded = false
 
 		try {
@@ -8282,7 +7965,6 @@ export class Elysia<
 		} catch (error) {
 			for (let i = 0; i < routerStateFields.length; i++)
 				(this as any)[routerStateFields[i]] = prev[i]
-			this.jitColdRemaining = undefined
 
 			throw error
 		} finally {
@@ -8301,7 +7983,7 @@ export class Elysia<
 			'~applyMacro': (this['~ext']?.macro
 				? this['~applyMacro'].bind(this)
 				: undefined) as AnyElysia['~applyMacro'],
-			'~programId': this['~programId'],
+			'~programId': this,
 			'~wsConfig': this['~wsConfig']
 		}
 
@@ -8313,16 +7995,16 @@ export class Elysia<
 				let cold = 0
 
 				for (let i = 0; i < routeCount; i++) {
-					const f = (flags[i] &= ~RouteFlag.JITCold)
+					const f = (flags[i] &= ~ROUTE_JIT_COLD)
 					// Bun serves an HTML bundle natively, it never reaches `~dispatch`
 					if (
-						f & (RouteFlag.WS | RouteFlag.ExactDuplicate) ||
+						f & (ROUTE_WS | ROUTE_EXACT_DUPLICATE) ||
 						compiled?.[i] !== undefined ||
 						isHTMLBundle(handler[i])
 					)
 						continue
 
-					flags[i] = f | RouteFlag.JITCold
+					flags[i] = f | ROUTE_JIT_COLD
 					cold++
 				}
 
@@ -8350,17 +8032,18 @@ export class Elysia<
 
 				macroScope?.clear()
 
-				for (let i = 0; i < length; i++)
-					if (
-						!owner[i]['~scopeChild'] &&
-						!inheritedChain[i] &&
-						!appHook[i]
-					)
-						owner[i] = this as unknown as AnyElysia
-					else if (owner[i] !== (this as unknown as AnyElysia))
-						owner[i] = owner[i]['~scopeChild']
-							? foreignScopeOwner
-							: foreignOwner
+				for (let i = 0; i < length; i++) {
+					const o = owner[i]
+					if (o !== (this as unknown as AnyElysia))
+						owner[i] =
+							!o['~scopeChild'] &&
+							!inheritedChain[i] &&
+							!appHook[i]
+								? (this as unknown as AnyElysia)
+								: o['~scopeChild']
+									? foreignScopeOwner
+									: foreignOwner
+				}
 			}
 		}
 
@@ -8381,54 +8064,9 @@ export class Elysia<
 		requestOrigins.delete(this)
 	}
 
-	#registerWSRoute(
-		table: RouteTable,
-		i: number,
-		routePath: string,
-		routeFlags: number,
-		wsCap: { provider: WSCapability; options: WSOptions | undefined },
-		wsConfig: WSOptions | undefined,
-		isLoose: boolean,
-		explicitPaths: Map<string, Map<string, number>> | undefined,
-		getRouter: () => Memoirist<any>
-	): WSOptions | undefined {
-		const ws = this['~withRouteCookie'](i, () =>
-			wsCap.provider.buildWSRoute(routeRow(table, i), this)
-		)
-		const handler = ws[0] as unknown as CompiledHandler
-		const options = ws[1]
-
-		wsConfig ??= wsCap.options
-
-		const isDynamic = !!(routeFlags & RouteFlag.Dynamic)
-		const wsLoose = !isDynamic && isLoose
-		const wsPaths = expandPaths(
-			routePath,
-			!!(routeFlags & RouteFlag.Encode),
-			wsLoose,
-			wsLoose ? explicitPaths?.get('WS') : undefined
-		)
-
-		if (isDynamic) {
-			const wsRouter = getRouter()
-			// Memoirist owns the loose lane for dynamic paths
-			for (const p of wsPaths) wsRouter.add('WS', p, handler)
-			this['~hasDynamicWS'] = true
-		} else {
-			const wsMap = (this['~map']!['WS'] ??= nullObject() as any)
-			for (const p of wsPaths) wsMap[p] = handler
-		}
-
-		if (options && isNotEmpty(options)) {
-			wsConfig ??= nullObject() as WSOptions
-			wsCap.provider.accumulateOptions(wsConfig, options as WSOptions)
-		}
-
-		return wsConfig
-	}
-
 	#buildRouterUnsafe() {
-		const precompile = this['~config']?.precompile
+		const cfg = this['~config']
+		const precompile = cfg?.precompile
 
 		this['~resolvedCapability']('trace')
 		const wsCap = this['~resolvedCapability']('ws')
@@ -8474,7 +8112,7 @@ export class Elysia<
 
 					if (
 						!localRoot['~ext']?.macro &&
-						!Elysia.#hookHasString(
+						!hookHasString(
 							localHook[i] as Record<string, unknown>
 						) &&
 						!(appHook[i] as ChainNode | undefined)?.refs &&
@@ -8483,7 +8121,23 @@ export class Elysia<
 						continue
 				}
 
-				this.#assertRouteModelRefs(routeRow(table, i), method[i])
+				hookHasString(
+					composeRouteHook(
+						owner[i],
+						localHook[i] as any,
+						appHook[i] as any,
+						inheritedChain[i] as any,
+						this as any,
+						macroScope?.get(i)
+					) as Record<string, unknown> | undefined,
+					(ref, slot) => {
+						const models = this['~ext']?.models
+						if (!models || !(ref in models))
+							fail(
+								`Unknown model reference "${ref}" for ${slot} on route ${method[i]} ${path[i]}.`
+							)
+					}
+				)
 			}
 
 		let hasTypeBoxSchema = false
@@ -8497,7 +8151,7 @@ export class Elysia<
 			let seen: Set<ChainNode> | undefined
 			const hasTB = (node: ChainNode | undefined) =>
 				!!node &&
-				Elysia.#chainHasTypeBox(
+				chainHasTypeBox(
 					node,
 					models,
 					(seen ??= new Set<ChainNode>()),
@@ -8506,7 +8160,7 @@ export class Elysia<
 
 			for (let i = 0; i < length; i++)
 				if (
-					Elysia.#hookHasTypeBox(
+					hookHasTypeBox(
 						localHook[i] as Record<string, unknown>,
 						models
 					) ||
@@ -8525,25 +8179,23 @@ export class Elysia<
 		let eager = false
 
 		if (length) {
-			const programId = this['~programId']
-
 			// keyed as the AOT build keys each manifest (`manifestKey`)
-			claimProgram(programId, undefined, this['~config']?.name || '')
+			claimProgram(this, undefined, cfg?.name || '')
 
 			markDuplicates =
-				hasProgram(programId) ||
+				hasProgram(this) ||
 				(precompile !== true && isProduction() && !isAotBuildEnv())
 
 			if (hasTypeBoxSchema)
 				try {
 					warmTypebox()
 				} catch {
-					if (!isBridgeLive() && !hasProgram(programId))
+					if (!isBridgeLive() && !hasProgram(this))
 						eager = markDuplicates = true
 				}
 		}
 
-		const isLoose = this['~config']?.strictPath !== true
+		const isLoose = cfg?.strictPath !== true
 		const collectExplicit = isLoose && table.hasLoose
 
 		let explicitPaths: Map<string, Map<string, number>> | undefined
@@ -8558,15 +8210,15 @@ export class Elysia<
 				let paths = seen.get(m)
 				if (!paths) seen.set(m, (paths = new Map()))
 
-				if (markDuplicates && !(flags[i] & RouteFlag.WS)) {
+				if (markDuplicates && !(flags[i] & ROUTE_WS)) {
 					const displaced = paths.get(p)
 					if (displaced !== undefined && displaced >= 0)
-						flags[displaced] |= RouteFlag.ExactDuplicate
+						flags[displaced] |= ROUTE_EXACT_DUPLICATE
 
 					paths.set(p, i)
 				} else paths.set(p, -1)
 
-				if (collectExplicit && flags[i] & RouteFlag.Encode) {
+				if (collectExplicit && flags[i] & ROUTE_ENCODE) {
 					const encoded = encodeURI(p)
 					if (encoded !== p && !paths.has(encoded))
 						paths.set(encoded, -1)
@@ -8581,44 +8233,50 @@ export class Elysia<
 			const routeMethod = method[i]
 			const routePath = path[i]
 			const routeFlags = flags[i]
-			const has = (bit: number) => (routeFlags & bit) !== 0
+			const isDynamic = !!(routeFlags & ROUTE_DYNAMIC)
+			const needsEncode = !!(routeFlags & ROUTE_ENCODE)
 
-			if (has(RouteFlag.WS)) {
-				wsConfig = this.#registerWSRoute(
-					table,
-					i,
-					routePath,
-					routeFlags,
-					wsCap!,
-					wsConfig,
-					isLoose,
-					explicitPaths,
-					getRouter
+			let entry: CompiledHandler | number
+			let registerLoose: boolean
+
+			if (routeFlags & ROUTE_WS) {
+				const [wsHandler, options] = this['~withRouteCookie'](i, () =>
+					wsCap!.provider.buildWSRoute(routeRow(table, i), this)
 				)
-				continue
+				entry = wsHandler as unknown as CompiledHandler
+				wsConfig ??= wsCap!.options
+
+				if (options && isNotEmpty(options)) {
+					wsConfig ??= nullObject() as WSOptions
+					wsCap!.provider.accumulateOptions(
+						wsConfig,
+						options as WSOptions
+					)
+				}
+
+				if (isDynamic) this['~hasDynamicWS'] = true
+				registerLoose = !isDynamic && isLoose
+			} else {
+				// `~dispatch` compiles lazy route on first hit so
+				// displaced duplicate is never hit
+				const lazy =
+					(eager
+						? !!(routeFlags & ROUTE_EXACT_DUPLICATE)
+						: !precompile) && !this.compiled?.[i]
+				if (lazy) {
+					this.compiled ??= new Array(length)
+					this.jitTable = table
+				}
+
+				if (isDynamic && isHTMLBundle(handler[i])) continue
+
+				registerLoose = isLoose && !!(routeFlags & ROUTE_LOOSE)
+				entry = lazy
+					? isDynamic
+						? i
+						: ~i
+					: this.handler(i, true, undefined, table)
 			}
-
-			// `~dispatch` compiles lazy route on first hit so
-			// displaced duplicate is never hit
-			const lazy =
-				(eager ? has(RouteFlag.ExactDuplicate) : !precompile) &&
-				!this.compiled?.[i]
-			if (lazy) {
-				this.compiled ??= new Array(length)
-				this.jitTable = table
-			}
-
-			const isDynamic = has(RouteFlag.Dynamic)
-			if (isDynamic && isHTMLBundle(handler[i])) continue
-
-			const needsEncode = has(RouteFlag.Encode)
-			const registerLoose =
-				isLoose && canRegisterLoose(routePath, isDynamic)
-			const entry = lazy
-				? isDynamic
-					? i
-					: ~i
-				: this.handler(i, true, undefined, table)
 
 			if (!isDynamic && !needsEncode && !registerLoose) {
 				;(methods[routeMethod] ??= nullObject() as any)[routePath] =
@@ -8713,8 +8371,8 @@ export class Elysia<
 		)?.listen
 
 		if (!listen)
-			throw new Error(
-				'[Elysia] listen() requires an adapter on this runtime, see https://elysiajs.com/integrations/node'
+			fail(
+				'listen() requires an adapter on this runtime, see https://elysiajs.com/integrations/node'
 			)
 
 		if (!isAotBuildEnv()) listen(this, options, callback)

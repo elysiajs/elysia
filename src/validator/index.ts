@@ -19,6 +19,8 @@ import {
 	isAsyncFunction,
 	isMergeable,
 	isSingleSchema,
+	isStr,
+	isThenable,
 	mergeResults
 } from '../utils'
 
@@ -51,18 +53,6 @@ export type ToSubTypeValidator<T> = T extends AnySchema
 const UNSUPPORTED_SCHEMA =
 	'Elysia Validator support only TypeBox and Standard Schema'
 
-function shiftSchema<T, O extends { schemas?: any[] }>(
-	schema: T | undefined | null,
-	options?: O
-): [T, O | undefined] | undefined {
-	if (schema != null) return [schema, options]
-	if (!options?.schemas?.length) return
-	return [
-		options.schemas[0],
-		{ ...options, schemas: options.schemas.slice(1) }
-	]
-}
-
 export abstract class Validator {
 	isAsync: boolean = true
 	mayReturnPromise = false
@@ -74,7 +64,7 @@ export abstract class Validator {
 		schema: string | TSchema | StandardSchemaV1Like,
 		models: Record<keyof any, AnySchema> | undefined
 	): AnySchema {
-		if (typeof schema !== 'string') return schema as unknown as AnySchema
+		if (!isStr(schema)) return schema as unknown as AnySchema
 		if (models && schema in models) return models[schema]
 
 		throw new Error(`Schema reference "${schema}" not found in models`)
@@ -86,7 +76,7 @@ export abstract class Validator {
 		allowAsync?: boolean
 	): MaybePromise<unknown>
 
-	Clean: ((value: unknown) => unknown) | undefined
+	Clean: ((value: unknown, encodeContext?: {}) => unknown) | undefined
 
 	static create<const Schema extends TSchema>(
 		schema: Schema,
@@ -107,13 +97,15 @@ export abstract class Validator {
 		name: AnySchema | string | undefined | null,
 		options?: ValidatorOptions
 	) {
-		const shifted = shiftSchema(name, options)
-		if (!shifted) return
-		;[name, options] = shifted
+		if (name == null) {
+			if (!options?.schemas?.length) return
+			name = options.schemas[0]
+			options = { ...options, schemas: options.schemas.slice(1) }
+		}
 
 		const schema = Validator.reference(name, options?.models)
 
-		if (options?.schemas?.some((v) => typeof v === 'string')) {
+		if (options?.schemas?.some((v) => isStr(v))) {
 			const models = options.models
 			options = {
 				...options,
@@ -146,7 +138,7 @@ export abstract class Validator {
 			return createTypeBoxValidator(
 				schema as TSchema,
 				options,
-				typeof name === 'string' ? name : undefined,
+				isStr(name) ? name : undefined,
 				isIntersectable
 			) as any
 
@@ -166,11 +158,15 @@ export abstract class Validator {
 	): Map<number, Validator> | undefined {
 		const members = [schema, ...(options?.schemas ?? [])]
 			.filter((member) => member != null)
-			.map((member) =>
-				toStatusBased(
-					Validator.reference(member as any, options?.models) as any
+			.map((member) => {
+				const ref = Validator.reference(
+					member as any,
+					options?.models
 				)
-			)
+				return (
+					isSingleSchema(ref) ? { 200: ref } : ref
+				) as Record<number, AnySchema>
+			})
 		if (!members.length) return
 
 		// a merged guard may be the only one to declare a status
@@ -204,24 +200,11 @@ export abstract class Validator {
 	}
 }
 
-// a single TypeBox / Standard / Acl schema vs a `Record<status, schema>` map
-const toStatusBased = (
-	schema:
-		| TSchema
-		| StandardSchemaV1Like
-		| Record<number, TSchema | StandardSchemaV1Like>
-): Record<number, AnySchema> =>
-	isSingleSchema(schema)
-		? { 200: schema as unknown as AnySchema }
-		: (schema as Record<number, AnySchema>)
-
-const isAsyncStandardSchema = (schema: StandardSchemaV1Like) =>
-	isAsyncFunction((schema['~standard'] as any).validate)
-
-const asyncStandardSchemaError = () =>
-	new Error(
+const throwAsync = (): never => {
+	throw new Error(
 		'[Elysia] An asynchronous Standard Schema was used where only synchronous validation is supported.'
 	)
+}
 
 type StandardValidate = (
 	value: unknown
@@ -230,33 +213,10 @@ type StandardValidate = (
 	| { issues: unknown[] }
 	| Promise<{ value: unknown } | { issues: unknown[] }>
 
-function syncStandard(validate: StandardValidate, value: unknown): any {
-	const q = validate(value)
-	if (typeof (q as any)?.then === 'function') throw asyncStandardSchemaError()
-
-	return q
-}
-
 const unwrapStandard = (r: any, type: string | undefined, value: unknown) => {
 	if (r.issues) throw new ValidationError(type, value, r.issues)
 
 	return r.value
-}
-
-function runStandard(
-	validate: StandardValidate,
-	value: unknown,
-	type: string | undefined,
-	allowAsync: boolean
-): unknown {
-	const q = validate(value)
-	if (typeof (q as any)?.then === 'function') {
-		if (!allowAsync) throw asyncStandardSchemaError()
-
-		return Promise.resolve(q).then((r) => unwrapStandard(r, type, value))
-	}
-
-	return unwrapStandard(q, type, value)
 }
 
 export class StandardValidator extends Validator {
@@ -269,15 +229,26 @@ export class StandardValidator extends Validator {
 
 		// @ts-expect-error
 		this.#validate = schema['~standard'].validate
-		this.isAsync = isAsyncStandardSchema(schema)
+		this.isAsync = isAsyncFunction(this.#validate)
+	}
+
+	#call(value: unknown, allowAsync?: boolean): any {
+		const validate = this.#validate
+		const q = validate(value)
+		if (isThenable(q)) {
+			if (!allowAsync) throwAsync()
+			return Promise.resolve(q)
+		}
+
+		return q
 	}
 
 	Check(value: unknown): boolean {
-		return 'value' in syncStandard(this.#validate, value)
+		return 'value' in this.#call(value)
 	}
 
 	Errors(value: unknown): TLocalizedValidationError[] {
-		return syncStandard(this.#validate, value).issues ?? []
+		return this.#call(value).issues ?? []
 	}
 
 	EncodeFrom(value: unknown, type?: string, allowAsync?: boolean) {
@@ -285,13 +256,14 @@ export class StandardValidator extends Validator {
 	}
 
 	From(value: unknown, type?: string, allowAsync = this.isAsync): unknown {
-		return runStandard(this.#validate, value, type, allowAsync)
+		const q = this.#call(value, allowAsync)
+		return q instanceof Promise
+			? q.then((r) => unwrapStandard(r, type, value))
+			: unwrapStandard(q, type, value)
 	}
 }
 
 export class MultiValidator extends Validator {
-	override isAsync = false
-
 	// for the query parser: which keys a TypeBox member takes as an array
 	schema?: { allOf: TSchema[] }
 
@@ -308,9 +280,7 @@ export class MultiValidator extends Validator {
 
 		const objects: TSchema[] = []
 		const compile = (schemas: TSchema[]) =>
-			compileMultiTypeBoxMember(schemas, options, (s, o) =>
-				Validator.create(s, o)
-			)
+			compileMultiTypeBoxMember(schemas, options, Validator.create as any)
 
 		for (const current of [schema, ...options.schemas!] as (
 			| TSchema
@@ -350,7 +320,7 @@ export class MultiValidator extends Validator {
 	EncodeFrom(
 		value: unknown,
 		type?: string,
-		allowAsync = this.isAsync
+		allowAsync?: boolean
 	): MaybePromise<unknown> {
 		return this.#run('EncodeFrom', value, 0, undefined, type, allowAsync)
 	}
@@ -358,7 +328,7 @@ export class MultiValidator extends Validator {
 	From(
 		value: unknown,
 		type?: string,
-		allowAsync = this.isAsync
+		allowAsync?: boolean
 	): MaybePromise<unknown> {
 		return this.#run('From', value, 0, undefined, type, allowAsync)
 	}
@@ -369,11 +339,11 @@ export class MultiValidator extends Validator {
 		start: number,
 		merged: unknown,
 		type: string | undefined,
-		allowAsync: boolean
+		allowAsync = this.isAsync
 	): MaybePromise<unknown> {
 		for (let i = start; i < this.#members.length; i++) {
 			const member = this.#members[i]
-			if (member.isAsync && !allowAsync) throw asyncStandardSchemaError()
+			if (member.isAsync && !allowAsync) throwAsync()
 
 			const result: unknown = member[direction](
 				value as never,
@@ -388,13 +358,13 @@ export class MultiValidator extends Validator {
 						direction,
 						value,
 						i + 1,
-						this.#merge(merged, settled, i),
+						this.#merge(merged, settled, i, value),
 						type,
 						allowAsync
 					)
 				)
 
-			merged = this.#merge(merged, result, i)
+			merged = this.#merge(merged, result, i, value)
 		}
 
 		return merged
@@ -402,9 +372,9 @@ export class MultiValidator extends Validator {
 
 	// where results can't merge, the handler gets what the route's own schema
 	// returned
-	#merge(merged: unknown, result: unknown, index: number) {
+	#merge(merged: unknown, result: unknown, index: number, input: unknown) {
 		if (index && isMergeable(merged, result))
-			return mergeResults(merged, result)
+			return mergeResults(merged, result, input)
 
 		return index === 0 || index === this.#own ? result : merged
 	}

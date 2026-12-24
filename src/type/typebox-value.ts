@@ -1,7 +1,10 @@
 import type { Compile as CompileType } from 'typebox/compile'
 import type {
 	Build as BuildType,
-	Compile as SchemaCompileType
+	Compile as SchemaCompileType,
+	NextStack as NextStackType,
+	Resolve as ResolveType,
+	Stack as StackType
 } from 'typebox/schema'
 import type {
 	Check as CheckType,
@@ -42,7 +45,10 @@ export interface TypeboxNamespaces {
 		| 'Errors'
 		| 'HasCodec'
 	>
-	schema: Pick<typeof import('typebox/schema'), 'Compile' | 'Build'>
+	schema: Pick<
+		typeof import('typebox/schema'),
+		'Compile' | 'Build' | 'NextStack' | 'Stack'
+	> & { Resolve: Pick<typeof ResolveType, 'Ref'> }
 	compile: Pick<typeof import('typebox/compile'), 'Compile'>
 }
 
@@ -84,7 +90,7 @@ function resolveNamespaces(): TypeboxNamespaces {
 
 	if (!req)
 		throw new Error(
-			"TypeBox couldn't be loaded: runtime has no synchronous module loader. Try building with the AOT plugin or register it with setupTypebox()"
+			"TypeBox couldn't load: no sync require. Use the AOT plugin or setupTypebox()."
 		)
 
 	return {
@@ -116,28 +122,31 @@ export let HasCodec: typeof HasCodecType = stub(() => HasCodec)
 
 export let SchemaCompile: typeof SchemaCompileType = stub(() => SchemaCompile)
 export let Build: typeof BuildType = stub(() => Build)
+export let NextStack: typeof NextStackType = stub(() => NextStack)
+export let ResolveRef: typeof ResolveType.Ref = stub(() => ResolveRef)
+export let Stack: typeof StackType = stub(() => Stack)
 
 export let Compile: typeof CompileType = stub(() => Compile)
 
 export function injectTypebox(typebox: TypeboxNamespaces) {
+	// throws when it is missing, before anything is set
+	ResolveRef = typebox.schema.Resolve.Ref
 	loaded = true
 
 	loadTypeNamespace()
-
-	Check = typebox.value.Check
-	Clean = typebox.value.Clean
-	Clone = typebox.value.Clone
-	Create = typebox.value.Create
-	Decode = typebox.value.Decode
-	DecodeUnsafe = typebox.value.DecodeUnsafe
-	Default = typebox.value.Default
-	Encode = typebox.value.Encode
-	EncodeUnsafe = typebox.value.EncodeUnsafe
-	Errors = typebox.value.Errors
-	HasCodec = typebox.value.HasCodec
-
-	SchemaCompile = typebox.schema.Compile
-	Build = typebox.schema.Build
-
+	;({
+		Check,
+		Clean,
+		Clone,
+		Create,
+		Decode,
+		DecodeUnsafe,
+		Default,
+		Encode,
+		EncodeUnsafe,
+		Errors,
+		HasCodec
+	} = typebox.value)
+	;({ Compile: SchemaCompile, Build, NextStack, Stack } = typebox.schema)
 	Compile = typebox.compile.Compile
 }

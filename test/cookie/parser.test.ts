@@ -4,10 +4,8 @@ import { parse } from '../../src/cookie/lib'
 import { compileCookieConfig } from '../../src/cookie/config'
 import {
 	parseCookieRaw,
-	parseCookieRawDeferred,
 	parseCookieRawLazy,
-	parseCookieRawSigned,
-	parseCookieRawSync
+	parseCookieRawSigned
 } from '../../src/cookie/utils'
 
 it('rejects unsafe names without changing duplicate, empty, or quoted values', () => {
@@ -26,12 +24,13 @@ it('rejects unsafe names without changing duplicate, empty, or quoted values', (
 
 it('keeps decoding and request isolation across raw cookie paths', async () => {
 	const config = compileCookieConfig(undefined, undefined)
+	const deferred = (h: string, c: typeof config) =>
+		parseCookieRawLazy(h, c, 1)
 	for (const read of [
 		parseCookieRaw,
 		parseCookieRawLazy,
 		parseCookieRawSigned,
-		parseCookieRawSync,
-		parseCookieRawDeferred
+		deferred
 	]) {
 		const header = 'data=%7B%22ok%22%3Atrue%7D; bad=%E0%A4%A; __proto__=bad'
 		const first = await read(header, config)
@@ -42,9 +41,7 @@ it('keeps decoding and request isolation across raw cookie paths', async () => {
 		expect(Object.keys(first)).toEqual(['data', 'bad'])
 		expect(first.bad).toBe('%E0%A4%A')
 		expect(first.data).toEqual(
-			read === parseCookieRawDeferred
-				? '%7B%22ok%22%3Atrue%7D'
-				: { ok: true }
+			read === deferred ? '%7B%22ok%22%3Atrue%7D' : { ok: true }
 		)
 		first.data = 'changed'
 		expect(second.data).not.toBe('changed')

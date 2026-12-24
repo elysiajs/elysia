@@ -12,7 +12,10 @@ import {
 	EncodeUnsafe,
 	Errors,
 	HasCodec,
-	SchemaCompile
+	NextStack,
+	ResolveRef,
+	SchemaCompile,
+	Stack
 } from './typebox-value-ops'
 import { Settings } from 'typebox/system'
 
@@ -42,7 +45,10 @@ export {
 	EncodeUnsafe,
 	Errors,
 	HasCodec,
+	NextStack,
+	ResolveRef,
 	SchemaCompile,
+	Stack,
 	Build,
 	Compile
 }

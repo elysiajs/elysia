@@ -55,6 +55,23 @@ describe('declared inference', () => {
 		expect(declared(Object.create({ url: false }))).toBe(true)
 	})
 
+	// what keeps a route off Bun's router, see `~light`
+	it('states a read of `request` apart from the url', () => {
+		const light = (inference) => {
+			const app = new Elysia({ precompile: true })
+				.onBeforeHandle(declare((ctx) => void ctx, inference))
+				.onAfterResponse(() => {})
+				.get('/', () => 'ok')
+			void app.fetch
+
+			return !!app['compiled'][0]['~light']
+		}
+
+		expect(light({})).toBe(false)
+		expect(light({ url: false })).toBe(true)
+		expect(light({ url: false, request: true })).toBe(false)
+	})
+
 	it('takes only own boolean data fields', () => {
 		expect(declaredInference(declare(() => {}, { body: 'yes', query: 1 }))).toEqual({
 			query: false,

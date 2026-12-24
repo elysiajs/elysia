@@ -8,9 +8,17 @@ import { getReconstruct } from './compile/aot'
 import type { MaybePromise } from './types'
 import { isProduction } from './universal/is-production'
 import { StatusMap, StatusMapBack, PROBLEM_JSON, skipClone } from './constants'
-import { isObject, textEncoder } from './utils'
+import {
+	defineProperty,
+	dropBody,
+	isArray,
+	isFn,
+	isObject,
+	isStr,
+	keys,
+	textEncoder
+} from './utils'
 
-const { isArray } = Array
 const problemHeaders = { 'content-type': PROBLEM_JSON }
 
 export { isProduction } from './universal/is-production'
@@ -101,7 +109,7 @@ export function defineData(
 	value: unknown,
 	enumerable = true
 ) {
-	Object.defineProperty(target, key, {
+	defineProperty(target, key, {
 		value,
 		writable: true,
 		enumerable,
@@ -110,7 +118,7 @@ export function defineData(
 }
 
 function defineProblemType(prototype: object) {
-	Object.defineProperty(prototype, 'type', {
+	defineProperty(prototype, 'type', {
 		get(this: { code?: string }) {
 			return problemTypeOf(this.code)
 		},
@@ -221,17 +229,12 @@ export class ParseError extends ElysiaError {
 	}
 }
 
-const segmentString = (part: unknown) =>
-	typeof part === 'object' && part !== null
-		? (part as { key: unknown }).key + ''
-		: part + ''
-
-const propertyAccessor = (path: unknown) =>
-	isArray(path)
-		? path.length
-			? '/' + path.map(segmentString).join('/')
-			: 'root'
-		: (typeof path === 'string' && path) || 'root'
+const seg = (part: unknown) =>
+	String(
+		typeof part === 'object' && part !== null
+			? (part as { key: unknown }).key
+			: part
+	)
 
 // RFC 6901: TypeBox >= 1.3.35 escapes keys in `instancePath` ('~' as '~0',
 // '/' as '~1'). Older versions pass keys raw, so there a key holding '/' or
@@ -239,23 +242,36 @@ const propertyAccessor = (path: unknown) =>
 const decodePointer = (pointer: string) =>
 	pointer.replace(/~1/g, '/').replace(/~0/g, '~')
 
+const formatPath = (path: unknown, dot?: 1) =>
+	isArray(path) && path.length
+		? (dot ? '' : '/') + path.map(seg).join(dot ? '.' : '/')
+		: typeof path === 'string' && path
+			? dot
+				? decodePointer(path.replace(/^\//, '').replace(/\//g, '.'))
+				: path
+			: 'root'
+
 const FOUND_ECHO_LIMIT = 8192
 const FOUND_ECHO_OMITTED = `[value exceeds ${FOUND_ECHO_LIMIT} byte echo limit]`
 export const MAX_ERRORS = 64
 
-const ASCII_SAFE = /^[\x20\x21\x23-\x5b\x5d-\x7e]*$/
-const jsonStringLengthWithin = (value: string, budget: number) =>
-	value.length + 2 > budget
-		? -1
-		: ASCII_SAFE.test(value)
-			? budget - value.length - 2
-			: budget - textEncoder.encode(JSON.stringify(value)).length
+// Printable ASCII without `"` or `\` needs no JSON escaping and is 1 byte/char.
+const ASCII_SAFE = /^[\x20-\x21\x23-\x5b\x5d-\x7e]*$/
 
 const jsonLengthWithin = (value: unknown, budget: number): number => {
 	if (budget < 0) return -1
 
 	const t = typeof value
-	if (t === 'string') return jsonStringLengthWithin(value as string, budget)
+	if (t === 'string') {
+		const s = value as string
+		if (s.length + 2 > budget) return -1
+		return (
+			budget -
+			(ASCII_SAFE.test(s)
+				? s.length + 2
+				: textEncoder.encode(JSON.stringify(s)).length)
+		)
+	}
 	if (t === 'number')
 		return budget - (Number.isFinite(value) ? String(value).length : 4)
 	if (t === 'boolean') return budget - (value ? 4 : 5)
@@ -274,7 +290,7 @@ const jsonLengthWithin = (value: unknown, budget: number): number => {
 	budget -= 2
 	let first = true
 	for (const key in value) {
-		budget = jsonStringLengthWithin(key, budget - (first ? 0 : 1)) - 1
+		budget = jsonLengthWithin(key, budget - (first ? 0 : 1)) - 1
 		if (budget < 0) return -1
 
 		budget = jsonLengthWithin(
@@ -303,8 +319,7 @@ export function subValueAt(value: unknown, path: unknown) {
 	for (const part of parts) {
 		if (current === null || typeof current !== 'object') return
 
-		current =
-			current[typeof part === 'object' && part !== null ? part.key : part]
+		current = current[seg(part) as any]
 	}
 
 	return current
@@ -356,20 +371,20 @@ export const validationProblemBase = {
 	status: 422
 } as const
 
-// one accessor pair for every instance: fresh closures per error drop V8
-// objects to dictionary mode
-const lazyErrors = {
-	get(this: ValidationError) {
-		return this['~resolve']().errors
-	},
-	set(this: ValidationError, v: unknown) {
-		defineData(this, 'errors', v)
-	},
-	enumerable: true,
-	configurable: true
-}
-
 export class ValidationError extends ElysiaError {
+	// one accessor pair for every instance: fresh closures per error drop V8
+	// objects to dictionary mode
+	static readonly #lazyErrors = {
+		get(this: ValidationError) {
+			return this.#resolve().errors
+		},
+		set(this: ValidationError, v: unknown) {
+			defineData(this, 'errors', v)
+		},
+		enumerable: true,
+		configurable: true
+	}
+
 	/** Response validation is a server error; other validation is a client error. */
 	status: 422 | 500 = 422
 	readonly code = 'validation'
@@ -378,7 +393,7 @@ export class ValidationError extends ElysiaError {
 
 	allowUnsafeValidationDetails = false
 
-	#thunk: () => any[]
+	#thunk: any[] | (() => any[])
 	#findCustomError?: (
 		value: unknown
 	) => { instancePath: string; error: unknown } | undefined
@@ -399,18 +414,13 @@ export class ValidationError extends ElysiaError {
 		if (type === 'response') this.status = 500
 
 		this.schema = schema
-		this.#thunk =
-			typeof errors === 'function'
-				? (errors as () => any[])
-				: () => errors as any[]
-
+		this.#thunk = errors
 		this.#findCustomError = findCustomError
 
-		Object.defineProperty(this, 'errors', lazyErrors)
+		defineProperty(this, 'errors', ValidationError.#lazyErrors)
 	}
 
-	/** @internal lazily resolve and memoize errors/customError/message */
-	'~resolve'() {
+	#resolve() {
 		if (this.#state) return this.#state
 
 		const { type, value } = this
@@ -425,7 +435,8 @@ export class ValidationError extends ElysiaError {
 			resolved = hit ? [{ instancePath: hit.instancePath }] : []
 			err = hit?.error
 		} else {
-			resolved = this.#thunk() ?? []
+			resolved =
+				(isFn(this.#thunk) ? this.#thunk() : this.#thunk) ?? []
 			if (resolved.length > MAX_ERRORS)
 				resolved = resolved.slice(0, MAX_ERRORS)
 			resolved = scopeIssues(resolved)
@@ -435,23 +446,22 @@ export class ValidationError extends ElysiaError {
 			)
 		}
 
-		const custom =
-			typeof err === 'function'
-				? err(
-						prod
-							? { type: 'validation', on: type, found: undefined }
-							: {
-									type: 'validation',
-									on: type,
-									value,
-									errors: resolved
-								}
-					)
-				: err
+		const custom = isFn(err)
+			? err(
+					prod
+						? { type: 'validation', on: type, found: undefined }
+						: {
+								type: 'validation',
+								on: type,
+								value,
+								errors: resolved
+							}
+				)
+			: err
 
 		const message =
 			custom !== undefined
-				? typeof custom === 'string'
+				? isStr(custom)
 					? custom
 					: JSON.stringify(custom)
 				: resolved[0]?.message || `Validation error on ${type ?? 'unknown'}`
@@ -464,7 +474,7 @@ export class ValidationError extends ElysiaError {
 	// in the class body, not a top-level `defineProperty`: a bundler then
 	// drops the unused class from an app that never validates
 	get message(): string {
-		return this['~resolve']().message
+		return this.#resolve().message
 	}
 
 	set message(v: string) {
@@ -477,7 +487,7 @@ export class ValidationError extends ElysiaError {
 	}
 
 	get customError(): unknown {
-		return this['~resolve']().custom
+		return this.#resolve().custom
 	}
 
 	set customError(v: unknown) {
@@ -485,36 +495,22 @@ export class ValidationError extends ElysiaError {
 	}
 
 	get all() {
-		if (!this.errors) return []
-
-		// need arrow function to preserve `this`
-		return this.#collapseCoercionErrors(this.errors.filter(Boolean)).map(
-			(e) => {
-				const raw = e.path ?? e.instancePath
-				const path =
-					isArray(raw) && raw.length
-						? raw.map(segmentString).join('.')
-						: typeof raw === 'string' && raw
-							? decodePointer(
-									raw.replace(/^\//, '').replace(/\//g, '.')
-								)
-							: 'root'
-
-				const issue = {
-					path,
-					message: e.message ?? '',
-					schemaPath: e.schemaPath,
-					params: e.params
-				}
-
-				defineData(issue, 'value', this.value, false)
-
-				return issue
+		return this.#issues().map((e) => {
+			const issue = {
+				path: formatPath(e.path ?? e.instancePath, 1),
+				message: e.message ?? '',
+				schemaPath: e.schemaPath,
+				params: e.params
 			}
-		)
+
+			defineData(issue, 'value', this.value, false)
+
+			return issue
+		})
 	}
 
-	#collapseCoercionErrors(errors: any[]) {
+	#issues() {
+		const errors = (isArray(this.errors) ? this.errors : []).filter(Boolean)
 		const collapse =
 			collapseCoercionErrors ?? getReconstruct()?.collapseCoercionErrors
 
@@ -551,16 +547,14 @@ export class ValidationError extends ElysiaError {
 			return {
 				...validationProblemBase,
 				on: this.type,
-				property: propertyAccessor(
+				property: formatPath(
 					first?.instancePath ??
 						(isArray(first?.path) ? first.path : undefined)
 				)
 			}
 		}
 
-		const errors = this.#collapseCoercionErrors(
-			(this.errors ?? []).filter(Boolean)
-		)
+		const errors = this.#issues()
 		const first = errors[0] as any
 		const path = first?.instancePath ?? first?.path
 		const schema = first?.schema ?? this.schema
@@ -577,7 +571,7 @@ export class ValidationError extends ElysiaError {
 			...(server ? internalServerErrorProblem() : validationProblemBase),
 			detail: first?.message ?? this.message,
 			on: this.type,
-			property: propertyAccessor(path),
+			property: formatPath(path),
 			found,
 			expected: schema ? expectedForSchema(schema) : undefined,
 			errors
@@ -589,7 +583,7 @@ export class ValidationError extends ElysiaError {
 			const custom = this.customError
 			// validateDetail
 			if (custom !== undefined) {
-				const isString = typeof custom === 'string'
+				const isString = isStr(custom)
 				return ownResponse(
 					isString ? custom : JSON.stringify(custom),
 					this.type === 'response' ? 500 : (this.status ?? 422),
@@ -633,33 +627,33 @@ export class ElysiaStatus<
 	headers?: Record<string, string>
 
 	constructor(code: Code, res: T, headers?: Record<string, string>) {
-		const response =
-			res ??
-			(code in StatusMapBack
-				? StatusMapBack[code as keyof StatusMapBack]
-				: code)
+		const response = res ?? (StatusMapBack as any)[code] ?? code
 
 		this.status = (StatusMap[code as keyof StatusMap] as Status) ?? code
 
 		if (!emptyHttpStatus.has(this.status as number))
 			this.response = response as T
-		// No body left for a `content-type` to describe, in any casing.
-		// Copied, the caller's object may be shared or frozen
-		else if (headers) {
-			const kept: Record<string, string> = {}
+		else {
+			dropBody(res)
 
-			for (const key of Object.keys(headers))
-				if (key.toLowerCase() !== 'content-type')
-					kept[key] = headers[key]
+			// No body left for a `content-type` to describe, in any casing.
+			// Copied, the caller's object may be shared or frozen
+			if (headers) {
+				const kept: Record<string, string> = {}
 
-			headers = kept
+				for (const key of keys(headers))
+					if (key.toLowerCase() !== 'content-type')
+						kept[key] = headers[key]
+
+				headers = kept
+			}
 		}
 
 		this.headers = headers
 	}
 }
 
-Object.defineProperty(ElysiaStatus, 'name', { value: 'ElysiaStatus' })
+defineProperty(ElysiaStatus, 'name', { value: 'ElysiaStatus' })
 
 export const status = <
 	const Code extends number | keyof StatusMap,
@@ -822,23 +816,18 @@ export function internalServerErrorBody(error: any) {
 }
 
 export function internalServerErrorBodyString(error: any): string {
-	let body: Record<string, unknown> | undefined
 	try {
-		return JSON.stringify((body = internalServerErrorBody(error)))
+		return JSON.stringify(internalServerErrorBody(error))
 	} catch {
-		// A circular `error.cause` (DB client, Request, stream, looping chain)
-		try {
-			if (body) {
-				delete body.cause
-				return JSON.stringify(body)
-			}
-		} catch {}
 		return JSON.stringify(internalServerErrorProblem())
 	}
 }
 
-export function internalServerErrorResponse(error: any) {
-	return ownResponse(internalServerErrorBodyString(error), 500, problemHeaders)
+export function internalServerErrorResponse(
+	error: any,
+	headers: Record<string, any> = problemHeaders
+) {
+	return ownResponse(internalServerErrorBodyString(error), 500, headers)
 }
 
 /**
@@ -1172,15 +1161,14 @@ export abstract class HTTPError<
 
 		Tagged.prototype.name = code
 
-		Object.defineProperty(Tagged, 'name', {
+		defineProperty(Tagged, 'name', {
 			value: code,
 			configurable: true
 		})
 
-		const resolved =
-			typeof status === 'string'
-				? StatusMap[status as keyof StatusMap]
-				: status
+		const resolved = isStr(status)
+			? StatusMap[status as keyof StatusMap]
+			: status
 
 		if (typeof resolved === 'number') Tagged.prototype.status = resolved
 

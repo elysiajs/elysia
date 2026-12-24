@@ -2,14 +2,21 @@ import type { TProperties, TSchema, TSchemaOptions } from 'typebox'
 
 import type { BaseSchema } from '.'
 import { ELYSIA_TYPES, primitiveElysiaTypes } from './constants'
-import { cloneNode } from './shared'
+import { cloneNode, isFrozen, isObj } from './shared'
 
 import { ArrayString } from './elysia/array-string'
 import { ObjectString } from './elysia/object-string'
 import { Numeric } from './elysia/numeric'
 import { BooleanString } from './elysia/boolean-string'
 import { IntegerString } from './elysia/integer-string'
-import { nullObject } from '../utils'
+import {
+	create,
+	defineProperty,
+	isArray,
+	isFn,
+	keys,
+	nullObject
+} from '../utils'
 
 import {
 	acceptsEmpty,
@@ -81,8 +88,7 @@ export function coerce(
 		isRootProperty = false
 	): BaseSchema {
 		if (
-			!node ||
-			typeof node !== 'object' ||
+			!isObj(node) ||
 			(node['~elyTyp'] &&
 				primitiveElysiaTypes.has(node['~elyTyp'] as any))
 		)
@@ -121,9 +127,8 @@ export function coerce(
 						result = carryCodec(node, carryRefine(node, result))
 
 					if ('~optional' in node) {
-						if (Object.isFrozen(result))
-							result = Object.create(result)
-						Object.defineProperty(result, '~optional', {
+						if (isFrozen(result)) result = create(result)
+						defineProperty(result, '~optional', {
 							value: node['~optional'],
 							enumerable: false
 						})
@@ -142,7 +147,7 @@ export function coerce(
 		}
 		const walkArr = (key: string, childRoot: boolean) => {
 			const arr = (node as any)[key]
-			if (!Array.isArray(arr)) return
+			if (!isArray(arr)) return
 			let next: BaseSchema[] | undefined
 			for (let i = 0; i < arr.length; i++) {
 				const r = walk(arr[i]!, childRoot, isRootProperty)
@@ -179,7 +184,7 @@ export function coerce(
 
 		// Items (array or tuple)
 		if (node.items)
-			if (Array.isArray(node.items)) walkArr('items', false)
+			if (isArray(node.items)) walkArr('items', false)
 			else {
 				const r = walk(node.items, false, isRootProperty)
 				if (r !== node.items) set('items', r)
@@ -261,7 +266,7 @@ export const coerceRoot = (): CoerceOption[] =>
 
 function keepHidden(node: any, result: any) {
 	if (node['~refine'])
-		Object.defineProperty(result.anyOf[0], '~refine', {
+		defineProperty(result.anyOf[0], '~refine', {
 			value: node['~refine']
 		})
 
@@ -339,7 +344,7 @@ export function captureCoercePlan(
 	let any = false
 
 	const walk = (o: any, c: any): CoerceNode | null => {
-		if (o === c || !c || typeof c !== 'object') return null
+		if (o === c || !isObj(c)) return null
 
 		const ely = c['~elyTyp']
 
@@ -371,9 +376,9 @@ export function captureCoercePlan(
 				}
 
 				// read from the live node too, a function can't be emitted
-				if (typeof rest.error === 'function') delete rest.error
+				if (isFn(rest.error)) delete rest.error
 
-				if (Object.keys(rest).length) leaf.c = rest
+				if (keys(rest).length) leaf.c = rest
 
 				if ('~optional' in o) leaf.o = o['~optional']
 			}
@@ -384,13 +389,13 @@ export function captureCoercePlan(
 		// Union with coerced branches (`t.Nullable(t.Number())`, `t.Union([t.Number(), ...])`)
 		// bake per-branch, aligned by index
 		if (
-			Array.isArray(c.anyOf) &&
+			isArray(c.anyOf) &&
 			c.anyOf.some((b: any, i: number) => b !== o?.anyOf?.[i])
 		) {
 			// t.MaybeEmpty in a string slot appends the empty branch
 			const empty = c.anyOf.at(-1) === emptyAsUndefined()
 			if (
-				!Array.isArray(o?.anyOf) ||
+				!isArray(o?.anyOf) ||
 				o.anyOf.length !== c.anyOf.length - +empty ||
 				c.properties ||
 				c.items
@@ -430,15 +435,14 @@ export function captureCoercePlan(
 		}
 
 		if (
-			(Array.isArray(c.allOf) &&
+			(isArray(c.allOf) &&
 				c.allOf.some((b: any, i: number) => b !== o?.allOf?.[i])) ||
-			(Array.isArray(c.oneOf) &&
+			(isArray(c.oneOf) &&
 				c.oneOf.some((b: any, i: number) => b !== o?.oneOf?.[i])) ||
-			(Array.isArray(c.items) &&
+			(isArray(c.items) &&
 				c.items.some((b: any, i: number) => b !== o?.items?.[i])) ||
 			(c.not && c.not !== o?.not) ||
-			(c.additionalProperties &&
-				typeof c.additionalProperties === 'object' &&
+			(isObj(c.additionalProperties) &&
 				c.additionalProperties !== o?.additionalProperties)
 		) {
 			bakeable = false
@@ -455,9 +459,9 @@ export function captureCoercePlan(
 
 		if (
 			c.items &&
-			!Array.isArray(c.items) &&
+			!isArray(c.items) &&
 			o?.items &&
-			!Array.isArray(o.items)
+			!isArray(o.items)
 		) {
 			const sub = walk(o.items, c.items)
 			if (sub) plan.i = sub
@@ -485,7 +489,7 @@ function jsonSafe(value: unknown) {
 	if (t === 'string' || t === 'boolean') return true
 	if (t !== 'object') return false
 
-	if (Array.isArray(value)) return value.every(jsonSafe)
+	if (isArray(value)) return value.every(jsonSafe)
 	for (const k in value as object)
 		if (!jsonSafe((value as any)[k])) return false
 
@@ -500,7 +504,7 @@ function rebuildObjStr(original: any, site: CoerceObjStr) {
 			: toArrayString(rest as any, original)
 
 	if ('o' in site)
-		return Object.defineProperty(node, '~optional', {
+		return defineProperty(node, '~optional', {
 			value: site.o,
 			enumerable: false
 		})

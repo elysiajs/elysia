@@ -1,66 +1,21 @@
 import { Elysia } from '../../../src'
-import { expectTypeOf } from 'expect-type'
 
-// 1.x `{ as }` hook options type through a deprecated overload that maps
-// `'scoped'` to `'plugin'`; typed as local, a 1.x plugin's derived value
-// would vanish from the routes of the app that uses it
-
-// `{ as: 'scoped' }` derived values reach exactly one consumer.
+// 1.x `{ as }` hook options were removed in 2.0 in favor of literal scopes
 {
-	const plugin = new Elysia().derive({ as: 'scoped' }, () => ({
-		name: 'hare' as const
-	}))
+	const app = new Elysia()
 
-	const app = new Elysia().use(plugin).get('/', ({ name }) => {
-		expectTypeOf<typeof name>().toEqualTypeOf<'hare'>()
-	})
-
-	new Elysia().use(app).get('/', (context) => {
-		expectTypeOf<typeof context>().not.toHaveProperty('name')
-	})
-}
-
-// `{ as: 'global' }` derived values reach every nested consumer.
-{
-	const plugin = new Elysia().mapDerive({ as: 'global' }, () => ({
-		name: 'hare' as const
-	}))
-
-	const app = new Elysia().use(plugin)
-
-	new Elysia().use(app).get('/', ({ name }) => {
-		expectTypeOf<typeof name>().toEqualTypeOf<'hare'>()
-	})
-}
-
-// `{ as: 'local' }` derived values stay on the declaring instance.
-{
-	const plugin = new Elysia().derive({ as: 'local' }, () => ({
-		name: 'hare' as const
-	}))
-
-	plugin.get('/', ({ name }) => {
-		expectTypeOf<typeof name>().toEqualTypeOf<'hare'>()
-	})
-
-	new Elysia().use(plugin).get('/', (context) => {
-		expectTypeOf<typeof context>().not.toHaveProperty('name')
-	})
-}
-
-// A non-local hook runs on routes whose path it cannot know, so its params
-// widen exactly as with the 2.0 scope argument.
-{
-	const app = new Elysia({ prefix: '/:id' })
-
-	app.onBeforeHandle({ as: 'scoped' }, ({ params }) => {
-		expectTypeOf(params).toEqualTypeOf<{
-			[name: string]: string | undefined
-		}>()
-	})
-	app.onTransform({ as: 'local' }, ({ params }) => {
-		expectTypeOf(params).toEqualTypeOf<{ id: string }>()
-	})
+	// @ts-expect-error 1.x `{ as }` object scope removed in 2.0
+	app.derive({ as: 'scoped' }, () => ({ name: 'hare' as const }))
+	// @ts-expect-error 1.x `{ as }` object scope removed in 2.0
+	app.mapDerive({ as: 'global' }, () => ({ name: 'hare' as const }))
+	// @ts-expect-error 1.x `{ as }` object scope removed in 2.0
+	app.onBeforeHandle({ as: 'scoped' }, () => {})
+	// @ts-expect-error 1.x `{ as }` object scope removed in 2.0
+	app.onTransform({ as: 'local' }, () => {})
+	// @ts-expect-error 1.x `{ as }` object scope removed in 2.0
+	app.onError({ as: 'global' }, () => {})
+	// @ts-expect-error 1.x `{ as }` object scope removed in 2.0
+	app.trace({ as: 'scoped' }, () => {})
 }
 
 // The unprefixed 2.0-beta names are gone.

@@ -7,6 +7,14 @@ import type { TypeBoxValidator as TypeBoxValidatorClass } from './validator'
 
 import { isBridgeLive, registerTypeboxLoader } from './bridge'
 import {
+	getOwnPropertyDescriptor,
+	getPrototypeOf,
+	hasOwn,
+	isStr,
+	keys as keysOf
+} from '../utils'
+import { ownNames } from './shared'
+import {
 	isTypeboxTypeLoaded,
 	isValidatorLoaded,
 	loadCompat,
@@ -51,8 +59,7 @@ const hydrate = (
 	target: Record<PropertyKey, unknown>,
 	overrides: Record<string, unknown>
 ) => {
-	for (const k in overrides)
-		if (!Object.hasOwn(target, k)) target[k] = overrides[k]
+	for (const k in overrides) if (!hasOwn(target, k)) target[k] = overrides[k]
 }
 
 const ensurePrim = (target: Record<PropertyKey, unknown>) => {
@@ -72,12 +79,7 @@ const ensureOverride = (
 	key: PropertyKey
 ) => {
 	ensurePrim(target)
-	if (
-		!extLoaded &&
-		!Object.hasOwn(target, key) &&
-		typeof key === 'string' &&
-		EXT_KEYS.has(key)
-	)
+	if (!extLoaded && !hasOwn(target, key) && isStr(key) && EXT_KEYS.has(key))
 		ensureExt(target)
 }
 
@@ -86,14 +88,13 @@ const nsDescriptor = (
 	target: Record<PropertyKey, unknown>,
 	key: PropertyKey
 ) => {
-	if (Object.hasOwn(target, key))
-		return Reflect.getOwnPropertyDescriptor(target, key)
+	if (hasOwn(target, key)) return getOwnPropertyDescriptor(target, key)
 
 	const ns = resolve()
-	if (!Object.hasOwn(ns, key)) return
+	if (!hasOwn(ns, key)) return
 
 	// an accessor stays lazy: `TypeSystem.Locale` loads when read, not listed
-	const get = Reflect.getOwnPropertyDescriptor(ns, key)!.get
+	const get = getOwnPropertyDescriptor(ns, key)!.get
 	if (get) return { get, enumerable: true, configurable: true }
 
 	return {
@@ -121,7 +122,7 @@ export const t: TypeBuilder = /*#__PURE__*/ new Proxy(
 			ensurePrim(target)
 			return (
 				key in target ||
-				(typeof key === 'string' && EXT_KEYS.has(key)) ||
+				(isStr(key) && EXT_KEYS.has(key)) ||
 				key in resolveTypeNs()
 			)
 		},
@@ -130,14 +131,13 @@ export const t: TypeBuilder = /*#__PURE__*/ new Proxy(
 			ensureExt(target)
 
 			const prim = loadPrimitives().primitiveOverrides
-			const keys = Object.keys(resolveTypeNs())
+			const keys = keysOf(resolveTypeNs())
 			const extra: string[] = []
 			const user: string[] = []
 
-			for (const key of Object.getOwnPropertyNames(target)) {
+			for (const key of ownNames(target)) {
 				if (keys.includes(key)) continue
-				if (Object.hasOwn(prim, key) || EXT_KEYS.has(key))
-					extra.push(key)
+				if (hasOwn(prim, key) || EXT_KEYS.has(key)) extra.push(key)
 				else user.push(key)
 			}
 
@@ -181,9 +181,9 @@ export const TypeSystem: typeof TypeBoxSystem = /*#__PURE__*/ new Proxy(
 				: (resolveSystemNs() as Record<PropertyKey, unknown>)[key],
 		has: (target, key) => key in target || key in resolveSystemNs(),
 		ownKeys(target) {
-			const keys = Object.keys(resolveSystemNs())
+			const keys = keysOf(resolveSystemNs())
 
-			for (const key of Object.getOwnPropertyNames(target))
+			for (const key of ownNames(target))
 				if (!keys.includes(key)) keys.push(key)
 
 			return keys
@@ -229,10 +229,7 @@ export const TypeBoxValidator: typeof TypeBoxValidatorClass =
 			has: (_, key) => key in realValidator(),
 			ownKeys: () => Reflect.ownKeys(realValidator()),
 			getOwnPropertyDescriptor(_, key) {
-				const desc = Reflect.getOwnPropertyDescriptor(
-					realValidator(),
-					key
-				)
+				const desc = getOwnPropertyDescriptor(realValidator(), key)
 				return desc && key === 'prototype'
 					? { ...desc, writable: true }
 					: desc
@@ -241,7 +238,7 @@ export const TypeBoxValidator: typeof TypeBoxValidatorClass =
 				Reflect.defineProperty(realValidator(), key, descriptor),
 			deleteProperty: (_, key) =>
 				Reflect.deleteProperty(realValidator(), key),
-			getPrototypeOf: () => Object.getPrototypeOf(realValidator())
+			getPrototypeOf: () => getPrototypeOf(realValidator())
 		}
 	)
 

@@ -1,15 +1,17 @@
 import { Create } from './typebox-value'
+import { freeze, getPrototypeOf, isArray, isFn } from '../utils'
+import { isObj } from './shared'
 
 const expectedCache = new WeakMap<object, unknown>()
 
 function freezeExpected(value: unknown) {
-	if (!value || typeof value !== 'object') return typeof value !== 'function'
-	if (!Array.isArray(value) && (value as any).constructor !== Object) return
+	if (!isObj(value)) return !isFn(value)
+	if (!isArray(value) && (value as any).constructor !== Object) return
 
 	for (const key in value as any)
 		if (!freezeExpected((value as any)[key])) return
 
-	return Object.freeze(value)
+	return freeze(value)
 }
 
 function isCacheableExpected(value: unknown, visited = new Set<object>()) {
@@ -24,8 +26,8 @@ function isCacheableExpected(value: unknown, visited = new Set<object>()) {
 
 	if (visited.has(obj)) return true
 
-	const proto = Object.getPrototypeOf(obj)
-	if (proto !== Object.prototype && proto !== null && !Array.isArray(obj))
+	const proto = getPrototypeOf(obj)
+	if (proto !== Object.prototype && proto !== null && !isArray(obj))
 		return false
 
 	visited.add(obj)

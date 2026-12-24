@@ -9,7 +9,12 @@ const openFds = () => readdirSync('/dev/fd').length
 const tick = () => new Promise((resolve) => setImmediate(resolve))
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
-module.exports = async (Elysia, file, form, autoHead, directory, format) => {
+module.exports = async (
+	{ Elysia, file, form, status },
+	autoHead,
+	directory,
+	format
+) => {
 	const path = join(directory, 'cancel.txt')
 	writeFileSync(path, 'x'.repeat(1000))
 
@@ -31,6 +36,8 @@ module.exports = async (Elysia, file, form, autoHead, directory, format) => {
 		}
 	}
 
+	let cancelled = 0
+
 	const app = new Elysia()
 		.use(autoHead())
 		.get('/file', () => file(path))
@@ -38,6 +45,35 @@ module.exports = async (Elysia, file, form, autoHead, directory, format) => {
 		.get('/readable', () => createReadStream(path))
 		.get('/text', () => createReadStream(path, 'utf8'))
 		.get('/missing', () => createReadStream(join(directory, 'missing.txt')))
+		.get('/not-modified', ({ set }) => {
+			set.status = 304
+
+			return createReadStream(path)
+		})
+		.get('/not-modified-missing', ({ set }) => {
+			set.status = 304
+
+			return createReadStream(join(directory, 'missing.txt'))
+		})
+		.get('/no-content', () => status(204, createReadStream(path)))
+		.get('/odd-pipe', ({ set }) => {
+			set.status = 204
+
+			return Object.defineProperty({}, 'pipe', {
+				get() {
+					throw new Error('not a stream')
+				}
+			})
+		})
+		.get('/not-modified-web', ({ set }) => {
+			set.status = 304
+
+			return new ReadableStream({
+				cancel() {
+					cancelled++
+				}
+			})
+		})
 		.get('/spent', () => {
 			const stream = createReadStream(path)
 			stream.destroy()
@@ -125,6 +161,13 @@ module.exports = async (Elysia, file, form, autoHead, directory, format) => {
 			() => unread('/missing')
 		],
 		['Readable of a missing file HEAD', () => head('/missing')],
+		// a 304 has no body, so nobody else can close what the handler opened
+		['Readable dropped for a 304', () => get('/not-modified')],
+		[
+			'Readable of a missing file dropped for a 304',
+			() => get('/not-modified-missing')
+		],
+		['Readable dropped by status(204)', () => get('/no-content')],
 		...forms.flatMap((path) => [
 			[`${path} cancelled unread`, () => unread(path)],
 			[`${path} HEAD`, () => head(path)]
@@ -158,6 +201,19 @@ module.exports = async (Elysia, file, form, autoHead, directory, format) => {
 		process.off('uncaughtException', onError)
 		process.off('unhandledRejection', onError)
 	}
+
+	await get('/not-modified-web')
+	if (cancelled !== 1)
+		throw new Error(
+			`❌ ${format} Node.js a stream dropped for a 304 was not cancelled`
+		)
+
+	// looking for a stream to drop must not turn an empty answer into an error
+	const odd = await get('/odd-pipe')
+	if (odd.status !== 204)
+		throw new Error(
+			`❌ ${format} Node.js a value that is not sent answered ${odd.status}`
+		)
 
 	// a Node stream may hand out strings, a body takes bytes
 	for (const [path, expected] of [

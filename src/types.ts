@@ -169,9 +169,19 @@ export interface ElysiaConfig<
 	nativeStaticResponse?: boolean
 
 	/**
+	 * Let Bun's own router match function routes.
+	 *
+	 * With `false` Elysia's router matches them, static responses stay native.
+	 *
+	 * @default true
+	 * @since 1.3.0
+	 */
+	systemRouter?: boolean
+
+	/**
 	 * Callback(s) to transform a string value defined in a schema
 	 *
-	 * Requires `exact-mirror`; ignored when `normalize` is `false` or `'typebox'`
+	 * Requires `exact-mirror`; ignored when `normalize` is `false`
 	 *
 	 * This only works when set on the main instance
 	 *
@@ -613,9 +623,11 @@ export interface RouteSchema {
 	params?: unknown
 	cookie?: unknown
 	response?: unknown
+
 	// What a client sends (schema input), read by `~Routes`; the fields
 	// above are what the handler receives (schema output)
 	'~input'?: { body?: unknown; headers?: unknown; query?: unknown }
+
 	// `true` when an input validator applies that the fields above can't
 	// show, so it can answer 422: a refined params schema
 	// (`t.String({ minLength: 5 })` types the same as the path-derived
@@ -923,19 +935,11 @@ export type InlineHandlerNonMacro<
 			  >)
 
 export type Handler = (context: Context) => unknown
-export type LightRoute = 1 | 2 | 3 | 4
 export type CompiledHandler = ((
 	context: Partial<Context>
 ) => MaybePromise<Response>) & {
-	/**
-	 * nothing but an error hook can read `path` or `request`
-	 *
-	 * 2: and the route only maps what its handler returns, 3: after reading
-	 * `query`, 4: after reading `body`
-	 */
-	'~light'?: LightRoute
-	/** the function a route above level 1 calls, a macro may have replaced the user's */
-	'~handler'?: Function
+	/** nothing but an error hook can read `path` or `request` */
+	'~light'?: boolean
 }
 
 export type InternalRoute = readonly [
@@ -4463,10 +4467,6 @@ export type GlobalHookReturn<
 	Ephemeral,
 	Volatile
 >
-
-// 1.x `{ as }` hook scope, `'scoped'` is `'plugin'`
-export type LegacyScope<As extends 'local' | 'scoped' | 'global'> =
-	As extends 'scoped' ? 'plugin' : As
 
 /**
  * A scope-less hook registers at the instance's default scope

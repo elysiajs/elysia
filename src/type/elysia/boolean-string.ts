@@ -3,7 +3,7 @@ import type { Type } from 'typebox'
 import type { TSchemaOptions } from 'typebox'
 
 import { elyType, getMeta, isAllowed } from './utils'
-import { isEmpty } from '../../utils'
+import { freeze, isArray, isEmpty } from '../../utils'
 import { ELYSIA_TYPES } from '../constants'
 import { pureRefine } from '../shared'
 
@@ -33,7 +33,7 @@ export function BooleanString(
 	)
 
 	if (!property || isEmpty(property))
-		return (emptyBooleanString ??= Object.freeze(
+		return (emptyBooleanString ??= freeze(
 			elyType(
 				ELYSIA_TYPES.BooleanString,
 				Union([BooleanType(), StringifiedBoolean])
@@ -43,7 +43,7 @@ export function BooleanString(
 	const [, meta] = getMeta(property)
 	const boolean = BooleanType(property)
 
-	if (property.const === undefined && !Array.isArray(property.enum))
+	if (property.const === undefined && !isArray(property.enum))
 		return elyType(
 			ELYSIA_TYPES.BooleanString,
 			Union([boolean, StringifiedBoolean], meta)

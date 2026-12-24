@@ -1,12 +1,20 @@
 import { Refine } from '../typebox-type'
 import type { Static, TSchema } from 'typebox'
 
-import { fnv1a, evictOldestHalf } from '../../utils'
+import {
+	assign,
+	entries,
+	evictOldestHalf,
+	fnv1a,
+	freeze,
+	isArray
+} from '../../utils'
 import type { BaseSchema } from '../types'
 import {
 	copyNonEnumerable,
 	referenceCache,
-	SHARED_REFERENCE_CACHE_LIMIT
+	SHARED_REFERENCE_CACHE_LIMIT,
+	touchCache
 } from '../shared'
 
 export { elyType } from './primitives'
@@ -21,7 +29,7 @@ export function cloneSchema<T extends TSchema>(schema: T): T {
 export function withMeta<T extends TSchema>(schema: T, property: object): T {
 	const [, meta] = getMeta(property as any)
 
-	return meta ? Object.assign(cloneSchema(schema), meta) : schema
+	return meta ? assign(cloneSchema(schema), meta) : schema
 }
 
 export function createSharedReference<
@@ -41,15 +49,11 @@ export function createSharedReference<
 		if (cached) {
 			// LRU-touch only at cap: per-hit delete+set permanently grows the
 			// JSC heap (bucket churn survives gc/clear)
-			if (shared.size >= SHARED_REFERENCE_CACHE_LIMIT) {
-				shared.delete(key)
-				shared.set(key, cached)
-			}
-
+			touchCache(shared, key, cached)
 			return cached
 		}
 
-		const schema = Object.freeze(createType(property))
+		const schema = freeze(createType(property))
 
 		if (shared.size >= SHARED_REFERENCE_CACHE_LIMIT) evictOldestHalf(shared)
 		shared.set(key, schema)
@@ -64,7 +68,7 @@ export const isAllowed = (
 	c: { const?: unknown; enum?: unknown } & object
 ) =>
 	(c.const === undefined || value === c.const) &&
-	(!Array.isArray(c.enum) || c.enum.includes(value))
+	(!isArray(c.enum) || c.enum.includes(value))
 
 const META_KEYS = [
 	'title',
@@ -98,7 +102,7 @@ export function getMeta(
 }
 
 export const propertyChecksum = (property: object) =>
-	fnv1a(JSON.stringify(Object.entries(property)))
+	fnv1a(JSON.stringify(entries(property)))
 
 export type Refines<T> = [refine: (value: T) => boolean, message: string][]
 export function Refines<T extends TSchema>(

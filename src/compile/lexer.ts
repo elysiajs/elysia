@@ -102,6 +102,8 @@ function opensControlHeader(tokens: ScanToken[]) {
 	return !isMemberOp(tokens[keyword - 1])
 }
 
+const UNICODE_ESCAPE = /\\u(?:\{([\da-fA-F]+)\}|([\da-fA-F]{4}))/y
+
 export function scanTokens(source: string): ScanToken[] | undefined {
 	const tokens: ScanToken[] = []
 	let index = 0
@@ -115,22 +117,12 @@ export function scanTokens(source: string): ScanToken[] | undefined {
 
 	// decodes `\u{…}` / `\uXXXX` at `index`, advancing `index` past it
 	const readUnicodeEscape = (): string | undefined => {
-		index += 2
-		let hex: string
-		if (cc(index) === 123) {
-			const end = source.indexOf('}', index + 1)
-			if (end === -1) return
-			hex = source.slice(index + 1, end)
-			index = end + 1
-		} else {
-			hex = source.slice(index, index + 4)
-			if (hex.length !== 4) return
-			index += 4
-		}
-
-		if (!/^[\da-fA-F]+$/.test(hex)) return
-		const codePoint = Number.parseInt(hex, 16)
+		UNICODE_ESCAPE.lastIndex = index
+		const m = UNICODE_ESCAPE.exec(source)
+		if (!m) return
+		const codePoint = Number.parseInt(m[1] ?? m[2], 16)
 		if (codePoint > 0x10ffff) return
+		index = UNICODE_ESCAPE.lastIndex
 
 		return String.fromCodePoint(codePoint)
 	}
@@ -298,28 +290,25 @@ export function scanTokens(source: string): ScanToken[] | undefined {
 			) {
 				const start = index
 				let decoded: string | undefined
-				if (char === 92) {
-					const ch = readUnicodeEscape()
-					if (ch === undefined) return false
-					decoded = ch
-				} else index++
 
 				while (index < source.length) {
 					const identifierChar = cc(index)
-					if (isIdentifierPart(identifierChar)) {
+					if (
+						index === start
+							? isIdentifierStart(identifierChar)
+							: isIdentifierPart(identifierChar)
+					) {
 						if (decoded !== undefined) decoded += source[index]
 						index++
-						continue
-					}
-
-					if (identifierChar === 92 && cc(index + 1) === 117) {
+					} else if (
+						identifierChar === 92 &&
+						cc(index + 1) === 117
+					) {
 						decoded ??= source.slice(start, index)
 						const ch = readUnicodeEscape()
 						if (ch === undefined) return false
 						decoded += ch
-						continue
-					}
-					break
+					} else break
 				}
 
 				const value = decoded ?? source.slice(start, index)

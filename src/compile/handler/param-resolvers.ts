@@ -2,10 +2,8 @@ import { ElysiaStatus, ParseError } from '../../error'
 import { parseQueryFromURL } from '../../parse-query'
 import {
 	parseCookieRaw,
-	parseCookieRawSync,
 	parseCookieRawSigned,
 	parseCookieRawLazy,
-	parseCookieRawDeferred,
 	buildCookieJar,
 	signCookieValues
 } from '../../cookie/utils'
@@ -99,10 +97,8 @@ export const msh: Resolver = () => materializeSetHeaders
 export const cr: Resolver = () => cloneResponse
 export { staticCloneResolver as scl } from './static-clone-resolver'
 export const pcr: Resolver = () => parseCookieRaw
-export const pcrs: Resolver = () => parseCookieRawSync
 export const pcrsg: Resolver = () => parseCookieRawSigned
 export const pcrl: Resolver = () => parseCookieRawLazy
-export const pcrd: Resolver = () => parseCookieRawDeferred
 export const bcj: Resolver = () => buildCookieJar
 // `scv` cookie sign (async WebCrypto path; sync `node:crypto` path when
 // `hasSyncHmac`, resolved internally by `signCookieValues`).

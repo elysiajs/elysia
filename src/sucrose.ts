@@ -1,4 +1,4 @@
-import { fnv1a, evictOldestHalf } from './utils'
+import { fnv1a, evictOldestHalf, freeze, isFn } from './utils'
 import { routeEvents } from './constants'
 import { getCompilerSession } from './compile/aot'
 import { scanTokens, type ScanToken } from './compile/lexer'
@@ -21,14 +21,15 @@ export namespace Sucrose {
 		set: boolean
 		route: boolean
 		afterResponse?: boolean
-		/** may read `path` or `request`, or hold the whole context */
+		/** may read `path`, or hold the whole context */
 		url?: boolean
+		request?: boolean
 	}
 
 	export type LifeCycle = Partial<AppHook>
 }
 
-const allAccessed = Object.freeze(defaultInference(true))
+const allAccessed = freeze(defaultInference(true))
 
 const isAllAccessed = (i: Sucrose.Inference) => inferenceKeys.every((k) => i[k])
 
@@ -54,40 +55,39 @@ export function clearSucroseCache() {
 export const mergeInference = (
 	a: Sucrose.Inference,
 	b: Sucrose.Inference
-): Sucrose.Inference => ({
-	body: a.body || b.body,
-	cookie: a.cookie || b.cookie,
-	headers: a.headers || b.headers,
-	query: a.query || b.query,
-	set: a.set || b.set,
-	route: a.route || b.route,
-	...(a.afterResponse || b.afterResponse ? { afterResponse: true } : {}),
-	...(a.url || b.url ? { url: true } : {})
-})
+): Sucrose.Inference => {
+	const out: any = {}
+	for (let i = 0; i < inferenceKeys.length; i++) {
+		const k = inferenceKeys[i]
+		if (i < 6 || a[k] || b[k]) out[k] = !!(a[k] || b[k])
+	}
+	return out
+}
 
-const emptyInference = Object.freeze(defaultInference())
+const emptyInference = freeze(defaultInference())
 
 // every line terminator automatic semicolon insertion ends a statement on
 const lineBreak = /[\n\r\u2028\u2029]/
 
-const directChannels = new Set<string>(inferenceKeys.slice(0, 6))
+const directChannels = new Set<string>([
+	...inferenceKeys.slice(0, 6),
+	'request'
+])
 
 const channel = (value: string): keyof Sucrose.Inference | undefined =>
 	value === 'defer'
 		? 'afterResponse'
-		: value === 'path' ||
-			  value === 'request' ||
-			  value === 'qi' ||
-			  value === '...'
+		: value === 'path' || value === 'qi' || value === '...'
 			? 'url'
 			: directChannels.has(value)
 				? (value as keyof Sucrose.Inference)
 				: undefined
 
-function computedDestructuringChannel<K extends string>(
+function bracketKey<K extends string>(
 	tokens: ScanToken[],
 	index: number,
-	channelOf: (value: string) => K | undefined
+	channelOf: (value: string, call?: boolean) => K | undefined,
+	call?: () => boolean
 ): false | K {
 	const property = tokens[index + 1]
 
@@ -95,9 +95,19 @@ function computedDestructuringChannel<K extends string>(
 		(property?.k === 's' &&
 			!property.value.includes('\\') &&
 			tokens[index + 2]?.value === ']' &&
-			channelOf(property.value.slice(1))) ||
+			channelOf(property.value.slice(1), call?.())) ||
 		false
 	)
+}
+
+function findCloseParen(toks: ScanToken[], open: number) {
+	for (let i = open + 1, d = 1; i < toks.length; i++) {
+		const { k, value } = toks[i]
+		if (k === 's') continue
+		if (value === '(') d++
+		else if (value === ')' && --d === 0) return i
+	}
+	return -1
 }
 
 // the context's own methods: none reads the context via `this`
@@ -172,61 +182,27 @@ export function inferParameterReads<K extends string>(
 	const isOpaqueKey = (at: number) =>
 		tv(at) === ':' && toks[at - 1]?.k !== 'i' && tv(at - 1) !== ']'
 
-	const findMatchingParen = (start: number, step: 1 | -1) => {
-		const open = step === 1 ? '(' : ')'
-		const close = step === 1 ? ')' : '('
-		for (let i = start, d = 1; i >= 0 && i < toks.length; i += step) {
-			const v = toks[i].value
-			if (v === open) d++
-			else if (v === close && --d === 0) return i
-		}
-		return -1
-	}
-
-	let arrow = -1
-	const callableStart = tv(0) === 'async' ? 1 : 0
-	if (tv(callableStart) !== 'function') {
-		for (let i = callableStart, depth = 0; i < toks.length; i++) {
-			const value = toks[i].value
-			if (value === '(' || value === '[') depth++
-			else if (isClose(value)) depth--
-			else if (value === '{') {
-				if (depth === 0) break
-				depth++
-			} else if (value === '=>' && depth === 0) {
-				arrow = i
-				break
-			}
-		}
-	}
-
+	const start = tv(0) === 'async' && tv(1) !== '=>' ? 1 : 0
 	let parameterStart = -1
 	let parameterEnd = -1
 	let bodyStart = -1
-	if (arrow !== -1) {
-		bodyStart = arrow + 1
-		if (tv(arrow - 1) === ')') {
-			const p = findMatchingParen(arrow - 2, -1)
-			if (p !== -1) {
-				parameterStart = p + 1
-				parameterEnd = arrow - 1
-			}
-		} else {
-			parameterStart = arrow - 1
-			parameterEnd = arrow
-		}
+
+	if (toks[start]?.k === 'i' && tv(start + 1) === '=>') {
+		parameterStart = start
+		parameterEnd = start + 1
+		bodyStart = start + 2
 	} else {
 		// a computed method name `[f(a)](c)` holds a `(` before the parameters
-		for (let i = 0, brackets = 0; i < toks.length; i++) {
+		for (let i = start, brackets = 0; i < toks.length; i++) {
 			const value = toks[i].value
 			if (value === '[') brackets++
 			else if (value === ']') brackets--
 			else if (value === '(' && brackets === 0) {
-				parameterStart = i + 1
-				const p = findMatchingParen(i + 1, 1)
-				if (p !== -1) {
-					parameterEnd = p
-					bodyStart = p + 1
+				const close = findCloseParen(toks, i)
+				if (close !== -1) {
+					parameterStart = i + 1
+					parameterEnd = close
+					bodyStart = close + (tv(close + 1) === '=>' ? 2 : 1)
 				}
 				break
 			}
@@ -238,17 +214,16 @@ export function inferParameterReads<K extends string>(
 
 	const scanPatternToken = (
 		i: number,
-		onKey: (key: false | K) => void,
-		onRest: (name: string) => void
-	) => {
+		onKey: (key: false | K) => void
+	): string | undefined => {
 		const token = toks[i]
 		const prev = tv(i - 1)
 		if (token.value === '[' && (prev === '{' || prev === ','))
-			onKey(computedDestructuringChannel(toks, i, channelOf))
+			onKey(bracketKey(toks, i, channelOf))
 		else if (token.value === '...' && toks[i + 1]?.k === 'i') {
 			const rest = channelOf('...')
 			if (rest) onKey(rest)
-			onRest(toks[i + 1].value)
+			return toks[i + 1].value
 		} else if (isOpaqueKey(i)) onKey(false)
 		else if (token.k === 'i' && prev !== ':') {
 			const key = channelOf(token.value)
@@ -287,14 +262,11 @@ export function inferParameterReads<K extends string>(
 					continue
 				}
 
-				scanPatternToken(
-					i,
-					(key) => {
-						if (key === false) opaque = true
-						else keys.add(key)
-					},
-					(name) => aliases.add(name)
-				)
+				const rest = scanPatternToken(i, (key) => {
+					if (key === false) opaque = true
+					else keys.add(key)
+				})
+				if (rest) aliases.add(rest)
 				if (opaque) return null
 			}
 		}
@@ -305,7 +277,6 @@ export function inferParameterReads<K extends string>(
 	let later = false
 	for (let i = parameterStart; i < parameterEnd; i++) {
 		const { k, value } = toks[i]
-		if (k === 's') continue
 
 		if (isOpen(value)) nesting++
 		else if (isClose(value)) nesting--
@@ -378,11 +349,8 @@ export function inferParameterReads<K extends string>(
 
 		if (patterns.length) {
 			const current = patterns[patterns.length - 1]
-			scanPatternToken(
-				i,
-				(key) => current[0].add(key),
-				(name) => (current[1] = name)
-			)
+			const rest = scanPatternToken(i, (key) => current[0].add(key))
+			if (rest) current[1] = rest
 		}
 
 		if (token.value === '=') {
@@ -458,15 +426,10 @@ export function inferParameterReads<K extends string>(
 		}
 
 		if (tv(next) === '[') {
-			const property = toks[next + 1]
-			const key =
-				property?.k === 's' &&
-				!property.value.includes('\\') &&
-				channelOf(
-					property.value.slice(1),
-					isCall(next + 3, tv(i - 1) === '(')
-				)
-			if (!key || tv(next + 2) !== ']') return null
+			const key = bracketKey(toks, next, channelOf, () =>
+				isCall(next + 3, tv(i - 1) === '(')
+			)
+			if (!key) return null
 
 			keys.add(key)
 			continue
@@ -480,6 +443,12 @@ export function inferParameterReads<K extends string>(
 
 	return keys
 }
+
+// parsing a body or a signed cookie can refuse the request, which a callback
+// that runs after the response must not cause
+const deferredChannels = inferenceKeys.filter(
+	(key) => key !== 'body' && key !== 'cookie'
+)
 
 const arrowFunction = /^(async\s*)?(\([^()]*\)|[\w$]+)\s*=>/
 
@@ -506,27 +475,17 @@ function withDeferred(
 			continue
 		}
 
-		if (tokens[i].k !== 'i' || after !== '(') return null
-
-		let end = i + 2
-		for (let depth = 1; end < tokens.length; end++) {
-			const { k, value } = tokens[end]
-			if (k === 's') continue
-			if (value === '(') depth++
-			else if (value === ')' && --depth === 0) break
+		let callback = ''
+		if (tokens[i].k === 'i' && after === '(') {
+			const end = findCloseParen(tokens, i + 1)
+			callback = source.slice(tokens[i + 2]?.at, tokens[end]?.at).trim()
 		}
-
-		const callback = source
-			.slice(tokens[i + 1].at + 1, tokens[end]?.at)
-			.trim()
 
 		const reads =
 			arrowFunction.test(callback) &&
 			inferParameterReads(callback, channel)
 
-		if (!reads) return null
-
-		for (const read of reads) channels.add(read)
+		for (const read of reads || deferredChannels) channels.add(read)
 	}
 
 	return channels
@@ -543,35 +502,20 @@ export function sucrose(
 	let inference: Sucrose.Inference | undefined
 	let merged = false
 
-	const events: Handler[] = []
-	if (typeof handler === 'function') events.push(handler)
-	if (lifeCycle)
-		for (const name of lifeCycleEvents) {
-			const array = lifeCycle[name] as Handler[] | undefined
-			if (array)
-				for (let i = 0; i < array.length; i++)
-					if (name !== 'parse' || typeof array[i] === 'function')
-						events.push(array[i])
-		}
-
 	const session = getCompilerSession()
 	const sourceCache = session?.external
 		? (session.sucroseCache as SourceCache)
 		: globalSourceCache
 	const caches = isSocket ? socketCaches : functionCaches
 
-	for (let i = 0; i < events.length; i++) {
-		const event = events[i]
-		if (!event) continue
+	const visit = (event: Handler | undefined): boolean => {
+		if (!event) return false
 
 		let inferred = caches.get(event as Function)
 		if (!inferred) {
 			const declared = declaredInference(event)
 			if (declared) inferred = declared
-			else if (
-				typeof event === 'function' &&
-				Object.hasOwn(event, 'toString')
-			)
+			else if (isFn(event) && Object.hasOwn(event, 'toString'))
 				// An own `toString` is a forged source
 				inferred = allAccessed
 			else {
@@ -579,13 +523,9 @@ export function sucrose(
 				const key = fnv1a(content) ^ +isSocket
 				const cached = sourceCache.get(key)
 
-				if (cached && cached.content === content) {
+				if (cached && cached.content === content)
 					inferred = cached.inference
-					if (sourceCache.size >= DEFAULT_CACHE_LIMIT) {
-						sourceCache.delete(key)
-						sourceCache.set(key, cached)
-					}
-				} else {
+				else {
 					const channels = withDeferred(
 						content,
 						inferParameterReads(content, channel, false, isSocket)
@@ -593,7 +533,7 @@ export function sucrose(
 					if (channels) {
 						const fresh = defaultInference()
 						for (const c of channels) fresh[c] = true
-						inferred = Object.freeze(fresh)
+						inferred = freeze(fresh)
 					} else inferred = allAccessed
 
 					if (sourceCache.size >= DEFAULT_CACHE_LIMIT)
@@ -603,7 +543,7 @@ export function sucrose(
 				}
 			}
 
-			if (typeof event === 'function') caches.set(event, inferred)
+			if (isFn(event)) caches.set(event, inferred)
 		}
 
 		if (inference) {
@@ -611,11 +551,23 @@ export function sucrose(
 			merged = true
 		} else inference = inferred
 
-		if (isAllAccessed(inference)) break
+		return isAllAccessed(inference)
 	}
+
+	if (!(isFn(handler) && visit(handler)) && lifeCycle)
+		outer: for (const name of lifeCycleEvents) {
+			const array = lifeCycle[name] as Handler[] | undefined
+			if (array)
+				for (let i = 0; i < array.length; i++)
+					if (
+						(name !== 'parse' || isFn(array[i])) &&
+						visit(array[i])
+					)
+						break outer
+		}
 
 	if (!inference) return emptyInference
 
 	// Only a merge creates a new object
-	return merged ? Object.freeze(inference) : inference
+	return merged ? freeze(inference) : inference
 }

@@ -15,6 +15,7 @@ const assertTrace = require('../assert-trace.cjs')
 const assertNullBodyStatus = require('../assert-null-body-status.cjs')
 const assertReturnedFunction = require('../assert-returned-function.cjs')
 const assertDefaultHeaders = require('../assert-default-headers.cjs')
+const assertCleanResponse = require('../assert-clean-response.cjs')
 const assertFormFile = require('../assert-form-file.cjs')
 const assertBodyCancel = require('../assert-body-cancel.cjs')
 const { mkdtemp, readFile, rm, writeFile } = require('node:fs/promises')
@@ -45,6 +46,7 @@ const main = async () => {
 	await assertNullBodyStatus(Elysia, status, 'CommonJS')
 	await assertReturnedFunction(Elysia, 'CommonJS')
 	await assertDefaultHeaders(Elysia, 'CommonJS')
+	await assertCleanResponse(Elysia, t, 'CommonJS')
 	const response = await app.handle(new Request('http://localhost'))
 
 	if ((await response.text()) !== 'Node.js') {
@@ -227,7 +229,12 @@ const main = async () => {
 
 	const temp = await mkdtemp(join(tmpdir(), 'elysia-file-'))
 	await assertFormFile(Elysia, file, form, status, t, temp, 'CommonJS')
-	await assertBodyCancel(Elysia, file, form, autoHead, temp, 'CommonJS')
+	await assertBodyCancel(
+		{ Elysia, file, form, status },
+		autoHead,
+		temp,
+		'CommonJS'
+	)
 	let unhandled
 	const onUnhandled = (error) => (unhandled = error)
 	try {

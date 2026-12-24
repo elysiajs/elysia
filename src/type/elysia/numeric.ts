@@ -2,7 +2,7 @@ import { Decode, Refine } from '../typebox-type'
 import type { Type } from 'typebox'
 import type { TNumberOptions, TSchema } from 'typebox'
 
-import { isEmpty } from '../../utils'
+import { freeze, isEmpty, isStr } from '../../utils'
 import { Errors } from '../bridge'
 import { ELYSIA_TYPES } from '../constants'
 import { pureRefine } from '../shared'
@@ -98,7 +98,7 @@ export function numericString(
 
 	return (property?: TNumberOptions) => {
 		if (!property || isEmpty(property))
-			return (empty ??= Object.freeze(
+			return (empty ??= freeze(
 				elyType(tag, Union([emptyBase(), pureRefine(stringBranch())]))
 			))
 
@@ -132,7 +132,7 @@ export function coerced<Value>(
 ) {
 	const node: any = Refine(
 		Union([base, stringBranch] as any, meta as any),
-		(value) => typeof value !== 'string' || allows(decode(value)),
+		(value) => !isStr(value) || allows(decode(value)),
 		// failure only: TypeBox words the constraint, in its active locale
 		(value) => {
 			try {

@@ -3,7 +3,7 @@ import * as v from 'valibot'
 import { type } from 'arktype'
 import { z } from 'zod'
 
-import { t } from '../../src'
+import { Elysia, t } from '../../src'
 import {
 	aotReconstructHandle,
 	jitHandle,
@@ -409,7 +409,24 @@ const reply = (value: unknown, status = 200) =>
 		? () => value
 		: ({ status: respond }: any) => respond(status, value)
 
+const mask = z.object({
+	card: z.string().transform((card) => '****' + card.slice(-4))
+})
+const card = t.Object({ card: t.String() })
+const number = '4242424242424242'
+
 const responseCases: [string, Define, Expected][] = [
+	// the side that sends a field as it is must not undo what the other hides
+	[
+		'a field the guard masks, sent as it is by the route',
+		merged('response', mask, card, reply({ card: number })),
+		[200, { card: '****4242' }]
+	],
+	[
+		'a field the route masks, sent as it is by the guard',
+		merged('response', card, mask, reply({ card: number })),
+		[200, { card: '****4242' }]
+	],
 	[
 		'a status only the guard declares, unknown key',
 		merged(
@@ -586,6 +603,150 @@ for (const factory of [jitHandle, precompileHandle, aotReconstructHandle])
 				}
 			})
 	})
+
+describe('a merge of two results', () => {
+	// `__proto__` can be a declared key, assigning it would drop the value
+	it('keeps a record key named __proto__', async () => {
+		const key = t.String({ pattern: '__proto__' })
+		const app = new Elysia()
+			.guard({
+				schema: 'merge',
+				body: t.Record(key, t.String({ minLength: 2 }))
+			})
+			.post(
+				'/',
+				{ body: t.Record(key, t.String({ maxLength: 3 })) },
+				({ body }) => body
+			)
+
+		const send = (body: string) =>
+			app.handle(
+				new Request('http://localhost/', {
+					method: 'POST',
+					headers: { 'content-type': 'application/json' },
+					body
+				})
+			)
+
+		expect((await send('{"__proto__":"a"}')).status).toBe(422)
+		expect((await send('{"__proto__":"abcd"}')).status).toBe(422)
+
+		const kept = await send('{"__proto__":"ab"}')
+		expect(kept.status).toBe(200)
+		expect(await kept.text()).toBe('{"__proto__":"ab"}')
+	})
+
+	it('compares two results that repeat in another rhythm', async () => {
+		const loop = (length: number) => {
+			const first: any = {}
+			let last = first
+			for (let i = 1; i < length; i++) last = last.next = {}
+			last.next = first
+
+			return first
+		}
+
+		const answer = (value: () => unknown) =>
+			z.any().transform(() => ({ data: value() })) as any
+		const app = new Elysia()
+			.guard({ schema: 'merge', response: answer(() => loop(1)) })
+			.get('/', { response: answer(() => 'masked') }, () => ({
+				data: loop(2)
+			}))
+
+		const response = await app.handle(new Request('http://localhost/'))
+		expect(await response.json()).toEqual({ data: 'masked' })
+	})
+
+	// a graph has fewer objects than paths through it
+	it('compares shared and cyclic results once per object', async () => {
+		let reads = 0
+		const graph = (depth: number) => {
+			const root: any = {}
+			let node: any = { root }
+			for (let i = 0; i < depth; i++) {
+				const child = node
+				node = Object.defineProperties(
+					{},
+					{
+						left: {
+							enumerable: true,
+							get: () => (reads++, child)
+						},
+						right: {
+							enumerable: true,
+							get: () => (reads++, child)
+						}
+					}
+				)
+			}
+			root.tree = node
+
+			return root
+		}
+
+		const depth = 16
+		const app = new Elysia()
+			.guard({
+				schema: 'merge',
+				response: z.any().transform(() => ({ data: graph(depth) }))
+			})
+			.get(
+				'/',
+				{
+					response: z
+						.any()
+						.transform(() => ({ data: 'masked' })) as any
+				},
+				() => ({ data: graph(depth) })
+			)
+
+		const response = await app.handle(new Request('http://localhost/'))
+		expect(response.status).toBe(200)
+		expect(await response.json()).toEqual({ data: 'masked' })
+		expect(reads).toBeLessThan(depth * 20)
+	})
+})
+
+// each side closed its own objects, so no value could pass both
+describe('a strict merge', () => {
+	const a = t.Object({ a: t.String() })
+	const b = t.Object({ b: t.String() })
+	const both = { a: '1', b: '2' }
+
+	const shapes: [
+		string,
+		(schema: any) => any,
+		(value: unknown) => unknown
+	][] = [
+		['record', (v) => t.Record(t.String(), v), (v) => ({ k: v })],
+		['tuple', (v) => t.Tuple([v]), (v) => [v]]
+	]
+
+	for (const factory of [jitHandle, precompileHandle, aotReconstructHandle])
+		it.each(shapes)(
+			`takes a %s of objects both sides describe (${factory.id})`,
+			async (_, schema, value) => {
+				const lane = await factory.make(() =>
+					body(
+						t.Object({ o: schema(a) }),
+						t.Object({ o: schema(b) })
+					)(new Elysia({ normalize: false }))
+				)
+
+				try {
+					const status = async (v: unknown) =>
+						(await lane.handle(post({ o: value(v) }))).status
+
+					expect(await status(both)).toBe(200)
+					expect(await status({ a: '1' })).toBe(422)
+					expect(await status({ ...both, admin: true })).toBe(422)
+				} finally {
+					await lane.dispose()
+				}
+			}
+		)
+})
 
 it("keeps the custom error of the guard's own object", async () => {
 	const lane = await jitHandle.make(

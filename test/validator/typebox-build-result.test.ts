@@ -26,7 +26,7 @@ const withoutBuildResult = () =>
 		value,
 		compile,
 		schema: {
-			Build: schema.Build,
+			...schema,
 			Compile: ((s: any) => {
 				const v: any = schema.Compile(s)
 				delete v.buildResult
@@ -39,7 +39,11 @@ const withoutBuildResult = () =>
 afterEach(() =>
 	injectTypebox({
 		value: defaultOps,
-		schema: { Compile: defaultOps.SchemaCompile, Build: defaultOps.Build },
+		schema: {
+			...schema,
+			Compile: defaultOps.SchemaCompile,
+			Build: defaultOps.Build
+		},
 		compile: { Compile: defaultOps.Compile }
 	})
 )

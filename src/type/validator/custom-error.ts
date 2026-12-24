@@ -4,8 +4,8 @@ import {
 	EMPTY_EXTERNALS,
 	type FrozenValidator
 } from '../../compile/aot'
-import { nullObject } from '../../utils'
-import { escapePointerSegment } from '../shared'
+import { isArray, isStr, nullObject } from '../../utils'
+import { escapePointerSegment, isObj } from '../shared'
 
 type Segment = string | number | { items: any }
 
@@ -51,8 +51,7 @@ export function collectCustomErrorNodes(
 	union?: UnionInfo,
 	required?: boolean
 ) {
-	if (!schema || typeof schema !== 'object') return out
-	if (seen.has(schema)) return out
+	if (!isObj(schema) || seen.has(schema)) return out
 
 	seen.add(schema)
 
@@ -68,7 +67,7 @@ export function collectCustomErrorNodes(
 	if (schema.properties) {
 		// development reports a union branch's own missing key at the union
 		const keys =
-			union?.segments !== segments && Array.isArray(schema.required)
+			union?.segments !== segments && isArray(schema.required)
 				? schema.required
 				: undefined
 
@@ -84,7 +83,7 @@ export function collectCustomErrorNodes(
 	}
 
 	const items = schema.items
-	if (Array.isArray(items)) {
+	if (isArray(items)) {
 		for (let i = 0; i < items.length; i++)
 			collectCustomErrorNodes(
 				items[i],
@@ -93,7 +92,7 @@ export function collectCustomErrorNodes(
 				seen,
 				union
 			)
-	} else if (items && typeof items === 'object')
+	} else if (isObj(items))
 		collectCustomErrorNodes(
 			items,
 			[...segments, { items }],
@@ -103,7 +102,7 @@ export function collectCustomErrorNodes(
 		)
 
 	const branches = schema.anyOf ?? schema.oneOf
-	if (Array.isArray(branches))
+	if (isArray(branches))
 		for (let i = 0; i < branches.length; i++)
 			collectCustomErrorNodes(branches[i], segments, out, seen, {
 				node: schema,
@@ -137,11 +136,11 @@ export function customErrorSchemas(nodes: CustomErrorNode[]): any[] {
 const NO_LIT = Symbol()
 
 const literalOf = (p: any) =>
-	!p || typeof p !== 'object'
+	!isObj(p)
 		? NO_LIT
 		: 'const' in p
 			? p.const
-			: Array.isArray(p.enum) && p.enum.length === 1
+			: isArray(p.enum) && p.enum.length === 1
 				? p.enum[0]
 				: NO_LIT
 
@@ -228,10 +227,9 @@ export function buildFindCustomError(
 		for (let i = 0; i < segments.length; i++) {
 			const s = segments[i]
 			if (
-				current === null ||
-				typeof current !== 'object' ||
+				!isObj(current) ||
 				// a property key needs a non-array object, the rest an array
-				Array.isArray(current) === (typeof s === 'string')
+				isArray(current) === isStr(s)
 			)
 				return -1
 
@@ -287,11 +285,7 @@ export function buildFindCustomError(
 
 					const unionValue = found
 					// union succeeds → no error to report
-					if (
-						unionCheck(unionValue) ||
-						unionValue === null ||
-						typeof unionValue !== 'object'
-					)
+					if (unionCheck(unionValue) || !isObj(unionValue))
 						return true
 
 					// value must match this branch's discriminators and

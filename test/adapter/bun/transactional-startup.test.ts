@@ -513,14 +513,14 @@ describe('Bun transactional startup', () => {
 			const app = new Elysia().get('/', 'ready').listen(0)
 
 			expect(() => app.listen(0)).toThrow(
-				'while a server or teardown is active'
+				'while a server is running or stopping'
 			)
 			expect(server.serves).toBe(1)
 
 			const stopping = app.stop(true)
 			expect(app.server).toBeUndefined()
 			expect(() => app.listen(0)).toThrow(
-				'while a server or teardown is active'
+				'while a server is running or stopping'
 			)
 			expect(server.serves).toBe(1)
 
@@ -846,7 +846,7 @@ describe('Bun transactional startup', () => {
 			await expect(firstFinal).rejects.toBe(idleError)
 			expect(cleanups).toBe(0)
 			expect(() => app.listen(0)).toThrow(
-				'while a server or teardown is active'
+				'while a server is running or stopping'
 			)
 
 			server.idleError = undefined
@@ -934,7 +934,7 @@ describe('Bun transactional startup', () => {
 			await expect(app.stop()).rejects.toBe(gateError)
 			expect(cleanups).toBe(0)
 			expect(() => app.listen(0)).toThrow(
-				'while a server or teardown is active'
+				'while a server is running or stopping'
 			)
 
 			server.reloadFailure = undefined
@@ -1421,7 +1421,7 @@ describe('Bun transactional startup', () => {
 			await expect(first).rejects.toBe(forceError)
 			expect(cleanups).toBe(0)
 			expect(() => app.listen(0)).toThrow(
-				'while a server or teardown is active'
+				'while a server is running or stopping'
 			)
 
 			server.forceStopError = undefined
@@ -1564,7 +1564,7 @@ describe('Bun transactional startup', () => {
 					).then((response: Response) => response.text())
 				).resolves.toBe('open')
 				expect(() => app.listen(0)).toThrow(
-					'while a server or teardown is active'
+					'while a server is running or stopping'
 				)
 
 				server.reloadError = undefined
@@ -1590,7 +1590,7 @@ describe('Bun transactional startup', () => {
 			await expect(first).rejects.toBe(stopError)
 			expect(cleanups).toBe(1)
 			expect(() => app.listen(0)).toThrow(
-				'while a server or teardown is active'
+				'while a server is running or stopping'
 			)
 
 			server.forceStopError = undefined
@@ -2076,7 +2076,7 @@ describe('Bun transactional startup', () => {
 				expect(await settlesWithin(app.stop(true))).toBe('settled')
 
 				expect(() => app.listen(0)).toThrow(
-					'while a server or teardown is active'
+					'while a server is running or stopping'
 				)
 
 				gates[0].resolve()

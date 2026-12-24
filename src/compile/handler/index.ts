@@ -24,10 +24,11 @@ export { setCaptureHeaderShorthand } from './jit'
 import { describeRoute } from './descriptor'
 export { releaseAnalysisCaches } from './descriptor'
 import { returnedErrorClasses } from '../../handler/utils'
-import { cloneResponse } from './utils'
+import { copyShared } from './utils'
 import { Reconstruct } from './reconstruct'
 import type { Context } from '../../context'
 import {
+	assign,
 	cloneHook,
 	flattenChain,
 	deriveEntryFn,
@@ -41,8 +42,11 @@ import {
 	flattenChainMemo,
 	flattenChainMemoReadonly,
 	frozenRootOf,
+	isArray,
+	isFn,
 	isNotEmpty,
 	isRecordNumber,
+	isStr,
 	joinDeriveEntries,
 	list,
 	macroEpoch,
@@ -59,6 +63,8 @@ import type {
 	AnyLocalHook,
 	AppHook
 } from '../../types'
+
+const hookArrayEvents = [...routeEvents, 'handler'] as const
 
 function applyHook(
 	localHook: Partial<AnyLocalHook> | undefined,
@@ -107,59 +113,6 @@ type ResolutionMemo = WeakMap<
 	{ e: number; per: WeakMap<object, WeakMap<object, any>> }
 >
 
-function memoScope(
-	memos: ResolutionMemo,
-	root: object,
-	scope: object
-): WeakMap<object, any> {
-	let bucket = memos.get(root)
-	if (!bucket || bucket.e !== macroEpoch()) {
-		bucket = { e: macroEpoch(), per: new WeakMap() }
-
-		memos.set(root, bucket)
-	}
-
-	let perScope = bucket.per.get(scope)
-	if (!perScope) {
-		perScope = new WeakMap()
-		bucket.per.set(scope, perScope)
-	}
-
-	return perScope
-}
-
-function hasMacroKey(
-	hook: object,
-	scopeMacro: object | undefined,
-	rootMacro: object | undefined
-) {
-	if (scopeMacro || rootMacro)
-		for (const key in hook)
-			if (
-				(scopeMacro && key in scopeMacro) ||
-				(rootMacro && key in rootMacro)
-			)
-				return true
-
-	return false
-}
-
-function applyMacros(
-	hook: any,
-	scope: AnyElysia,
-	frozenRoot: ReturnType<typeof frozenRootOf>,
-	scopeMacro: object | undefined,
-	rootMacro: object | undefined
-) {
-	if (scopeMacro) {
-		frozenRootOf(scope)['~applyMacro'](hook)
-
-		if (rootMacro) for (const k in hook) if (k in scopeMacro) delete hook[k]
-	}
-
-	if (rootMacro) frozenRoot['~applyMacro'](hook)
-}
-
 function resolveHookMemo<T extends object>(
 	memos: ResolutionMemo,
 	root: AnyElysia,
@@ -172,7 +125,17 @@ function resolveHookMemo<T extends object>(
 	const frozenRoot = frozenRootOf(root)
 	const scopeMacro = frozenRootOf(scope)['~ext']?.macro
 	const rootMacro = root === scope ? undefined : frozenRoot['~ext']?.macro
-	const needsMacro = hasMacroKey(hook, scopeMacro, rootMacro)
+
+	let needsMacro = false
+	if (scopeMacro || rootMacro)
+		for (const key in hook)
+			if (
+				(scopeMacro && key in scopeMacro) ||
+				(rootMacro && key in rootMacro)
+			) {
+				needsMacro = true
+				break
+			}
 
 	if (
 		!needsMacro &&
@@ -180,13 +143,25 @@ function resolveHookMemo<T extends object>(
 	)
 		return hook
 
-	const perScope = memoScope(memos, root, scope)
+	let bucket = memos.get(root)
+	if (!bucket || bucket.e !== macroEpoch())
+		memos.set(root, (bucket = { e: macroEpoch(), per: new WeakMap() }))
+
+	let perScope = bucket.per.get(scope)
+	if (!perScope) bucket.per.set(scope, (perScope = new WeakMap()))
 
 	let resolved = perScope.get(hook)
 	if (resolved === undefined) {
 		resolved = cloneHook(hook as any)
-		if (needsMacro)
-			applyMacros(resolved, scope, frozenRoot, scopeMacro, rootMacro)
+		if (needsMacro) {
+			if (scopeMacro) {
+				frozenRootOf(scope)['~applyMacro'](resolved)
+				if (rootMacro)
+					for (const k in resolved)
+						if (k in scopeMacro) delete resolved[k]
+			}
+			if (rootMacro) frozenRoot['~applyMacro'](resolved)
+		}
 		if (promote) promoteDerive(resolved)
 		perScope.set(hook, resolved)
 	}
@@ -231,29 +206,26 @@ export function resolveWSLocalHook(
 // is shared by reference across every app that reuses the plugin it lives in
 const chainNodeMemos: ResolutionMemo = new WeakMap()
 
-function resolveChainNode(
-	root: AnyElysia,
-	node: ChainNode
-): Partial<AppHook> | undefined {
-	const added = (node as { added?: Partial<AppHook> }).added
-	if (!added) return added
-
-	return resolveHookMemo(
-		chainNodeMemos,
-		root,
-		localMacroRoot(
-			((node as { owner?: object }).owner as AnyElysia) ?? root,
-			root
-		),
-		added,
-		true
-	)
-}
-
 export function chainResolver(root: AnyElysia) {
 	const frozenRoot = frozenRootOf(root)
 	return frozenRoot['~ext']?.macro || frozenRoot['~scopeChildren']
-		? (node: ChainNode) => resolveChainNode(root, node)
+		? (node: ChainNode) => {
+				const added = (node as { added?: Partial<AppHook> }).added
+				return (
+					added &&
+					resolveHookMemo(
+						chainNodeMemos,
+						root,
+						localMacroRoot(
+							((node as { owner?: object }).owner as AnyElysia) ??
+								root,
+							root
+						),
+						added,
+						true
+					)
+				)
+			}
 		: undefined
 }
 
@@ -266,13 +238,6 @@ export const localMacroRoot = (
 	frozenRootOf(instance)['~ext']?.macro
 		? instance
 		: root
-
-const macroKeyOf = (instance: AnyElysia, root: AnyElysia) => {
-	const scope = frozenRootOf(localMacroRoot(instance, root))['~ext']?.macro
-	const top = frozenRootOf(root)['~ext']?.macro
-
-	return (key: string) => (!!scope && key in scope) || (!!top && key in top)
-}
 
 export interface HookSource {
 	readonly from: 'route' | 'guard' | 'call'
@@ -321,16 +286,21 @@ export function attachSource(
 						)
 	}
 
+	const topMacro = frozenRootOf(root)['~ext']?.macro
 	const wrote = (
 		hook: object,
 		from: HookSource['from'],
 		owner: AnyElysia
 	) => {
-		const isMacro = macroKeyOf(owner, root)
+		const scopeMacro =
+			frozenRootOf(localMacroRoot(owner, root))['~ext']?.macro
 		addFunctions(
 			hook,
 			from,
-			(key) => !isMacro(key) || (from === 'guard' && key === 'derive')
+			(key) =>
+				(!(scopeMacro && key in scopeMacro) &&
+					!(topMacro && key in topMacro)) ||
+				(from === 'guard' && key === 'derive')
 		)
 	}
 
@@ -374,10 +344,6 @@ export function attachSource(
 	if (instance !== root) flattenChain(inheritedChain as ChainNode, collect)
 
 	hooks['~source'] = source
-}
-
-function toArray(name: string, hook: any) {
-	if (typeof hook[name] === 'function') hook[name] = [hook[name]]
 }
 
 export function composeRouteHook(
@@ -486,7 +452,9 @@ export function composeRouteHook(
 
 	if (callback) {
 		hook ??= nullObject() as any
-		;(hook as any).error = withCallbackErrors((hook as any).error, callback)
+		;(hook as any).error = (hook as any).error
+			? list((hook as any).error).concat(callback)
+			: callback
 	}
 
 	return hook
@@ -563,11 +531,6 @@ const registrationOf = (n: ChainNode) =>
 	(n as { registration?: ChainNode }).registration ??
 	n
 
-const withCallbackErrors = (
-	own: Function | Function[] | undefined,
-	callback: Function[]
-) => (own ? list(own).concat(callback) : callback)
-
 // module level: an arrow built inside `compileHandler` would keep its whole
 // captured scope alive per route
 const throwsOnCall = (error: unknown) => () => {
@@ -575,27 +538,8 @@ const throwsOnCall = (error: unknown) => () => {
 }
 
 const htmlBundleHandler = (method: string, path: string) => () => {
-	throw new Error(
-		`[Elysia] ${method} ${path} is an HTML bundle, only Bun's native router serves it`
-	)
+	throw new Error(`[Elysia] ${method} ${path}: HTML bundles require Bun`)
 }
-
-const createMountHandler =
-	(handle: (request: Request) => unknown, rawRoot: string, encRoot: string) =>
-	(c: Context) =>
-		handle(
-			new Request(
-				replaceUrlPath(
-					c.request.url,
-					c.path.slice(
-						c.path.startsWith(encRoot)
-							? encRoot.length
-							: rawRoot.length
-					) || '/'
-				),
-				c.request
-			)
-		)
 
 const escapeRegExp = (text: string) =>
 	text.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&')
@@ -618,16 +562,26 @@ function mountRoot(root: string) {
 	)
 }
 
-const createParamMountHandler = (
+const createMountHandler = (
 	handle: (request: Request) => unknown,
 	rawRoot: string
 ) => {
-	const root = mountRoot(rawRoot)
+	const re = rawRoot.includes(':') ? mountRoot(rawRoot) : undefined
+	const encRoot = re ? '' : encodeURI(rawRoot)
 
 	return (c: Context) =>
 		handle(
 			new Request(
-				replaceUrlPath(c.request.url, c.path.replace(root, '') || '/'),
+				replaceUrlPath(
+					c.request.url,
+					(re
+						? c.path.replace(re, '')
+						: c.path.slice(
+								c.path.startsWith(encRoot)
+									? encRoot.length
+									: rawRoot.length
+							)) || '/'
+				),
 				c.request
 			)
 		)
@@ -644,7 +598,7 @@ function isEmptyPipelineHook(hook: AnyLocalHook | undefined) {
 		if (
 			value !== undefined &&
 			value !== false &&
-			(!Array.isArray(value) || value.length)
+			(!isArray(value) || value.length)
 		)
 			return false
 	}
@@ -661,9 +615,7 @@ function mapStaticValue(
 	const response = adapter.response
 	const map = native ? response.map : undefined
 	const set = {
-		headers: rootHeaders
-			? Object.assign(nullObject(), rootHeaders)
-			: nullObject()
+		headers: rootHeaders ? assign(nullObject(), rootHeaders) : nullObject()
 	}
 	const fn = native ? map! : response.map
 	const mapped =
@@ -678,7 +630,7 @@ function mapStaticValue(
 	// a `status()` wrapper
 	const body = value instanceof ElysiaStatus ? value.response : value
 	if (
-		(typeof body === 'string' ||
+		(isStr(body) ||
 			typeof body === 'number' ||
 			typeof body === 'boolean') &&
 		!mapped.headers.has('content-type')
@@ -695,7 +647,7 @@ export function buildNativeStaticResponse(
 	const handler = route[2]
 
 	if (
-		typeof handler === 'function' ||
+		isFn(handler) ||
 		handler instanceof Error ||
 		handler instanceof Promise
 	)
@@ -703,19 +655,14 @@ export function buildNativeStaticResponse(
 
 	const frozenRoot = frozenRootOf(root)
 	const adapter = frozenRoot['~config']?.adapter ?? defaultAdapter
-	const hook =
-		route[4] !== undefined ||
-		route[5] !== undefined ||
-		route[6] !== undefined
-			? composeRouteHook(
-					route[3],
-					route[4],
-					route[5] as any,
-					route[6] as any,
-					root,
-					route[7]
-				)
-			: undefined
+	const hook = composeRouteHook(
+		route[3],
+		route[4],
+		route[5] as any,
+		route[6] as any,
+		root,
+		route[7]
+	)
 
 	if (!isEmptyPipelineHook(hook)) return
 	// `isEmptyPipelineHook` skips `error`: a registered class instance must
@@ -752,16 +699,12 @@ export function compileHandler(
 	const frozenRoot = frozenRootOf(root)
 	const adapter = frozenRoot['~config']?.adapter ?? defaultAdapter
 
-	const mountMeta =
-		typeof handler === 'function' ? (handler as any)['~mount'] : undefined
-	if (mountMeta) {
-		const { handle, suffixLen } = mountMeta
-		const rawRoot = suffixLen ? path.slice(0, -suffixLen) : path
-
-		handler = rawRoot.includes(':')
-			? createParamMountHandler(handle, rawRoot)
-			: createMountHandler(handle, rawRoot, encodeURI(rawRoot))
-	}
+	const mountMeta = isFn(handler) ? (handler as any)['~mount'] : undefined
+	if (mountMeta)
+		handler = createMountHandler(
+			mountMeta.handle,
+			mountMeta.suffixLen ? path.slice(0, -mountMeta.suffixLen) : path
+		)
 
 	const reconstructed = liveOnly
 		? undefined
@@ -769,36 +712,34 @@ export function compileHandler(
 	// not captured: use none of the build's artifacts
 	if (!reconstructed) liveOnly ||= hasProgram(frozenRoot['~programId'])
 
-	const hook =
-		localHook || appHook || inheritedChain
-			? composeRouteHook(
-					instance,
-					localHook,
-					appHook as any,
-					inheritedChain as any,
-					root,
-					macroScope,
-					!reconstructed
-				)
-			: undefined
+	const hook = composeRouteHook(
+		instance,
+		localHook,
+		appHook as any,
+		inheritedChain as any,
+		root,
+		macroScope,
+		!reconstructed
+	)
 
 	if (hook) {
 		promoteDerive(hook)
 		runIntrospect(hook)
 
-		// before toArray: a bare `.parser()` name must end up as [fn]
+		// before wrapping to arrays: a bare `.parser()` name must end up as [fn]
 		const namedParsers = frozenRoot['~ext']?.parser
 		if (namedParsers && hook.parse) {
 			const resolve = (p: any) =>
-				typeof p === 'string' && p in namedParsers ? namedParsers[p] : p
+				isStr(p) && p in namedParsers ? namedParsers[p] : p
 
-			hook.parse = Array.isArray(hook.parse)
+			hook.parse = isArray(hook.parse)
 				? (hook.parse as any[]).map(resolve)
 				: (resolve(hook.parse) as any)
 		}
 
-		for (const name of routeEvents) toArray(name, hook)
-		toArray('handler', hook)
+		for (const name of hookArrayEvents)
+			if (isFn((hook as any)[name]))
+				(hook as any)[name] = [(hook as any)[name]]
 	}
 
 	const buildValidator = () =>
@@ -812,18 +753,22 @@ export function compileHandler(
 	// handler function never counts, even for a class like `Function`
 	if (
 		handler instanceof Error ||
-		(typeof handler !== 'function' &&
+		(!isFn(handler) &&
 			errorClasses?.some((C) => handler instanceof (C as any)))
 	)
 		handler = throwsOnCall(handler)
 	else if (handler instanceof Promise) {
 		const promised = handler
-		handler = async () => cloneResponse(await promised)
+		const hasHooks =
+			!!hook &&
+			(!!hook.handler || routeEvents.some((name) => (hook as any)[name]))
+
+		handler = async () => copyShared(await promised, hasHooks)
 	} else if (isHTMLBundle(handler)) handler = htmlBundleHandler(method, path)
 
 	// macro `handler` wrappers, latest macro first: fold so it ends outermost
 	const wrappers = hook?.handler as Function[] | undefined
-	if (wrappers && typeof handler === 'function')
+	if (wrappers && isFn(handler))
 		for (let i = wrappers.length - 1; i >= 0; i--)
 			handler = wrappers[i](handler)
 
@@ -834,7 +779,7 @@ export function compileHandler(
 				(schema) => schema?.response
 			))
 
-	const isHandleFunction = typeof handler === 'function'
+	const isHandleFunction = isFn(handler)
 	if (
 		!isHandleFunction &&
 		!(!targetsBun() && isElysiaFile(handler)) &&
@@ -891,13 +836,12 @@ export function compileHandler(
 	) {
 		const inline = inlineBareRoute(handler as Function, adapter)
 		if (inline) {
-			inline['~light'] = 2
-			inline['~handler'] = handler as Function
+			inline['~light'] = true
 			return inline
 		}
 	}
 
-	const state = describeRoute({
+	const state = describeRoute(
 		method,
 		handler,
 		root,
@@ -907,14 +851,14 @@ export function compileHandler(
 		buildValidator,
 		isHandleFunction,
 		isStaticResponse
-	})
+	)
 
-	return compileHandlerJit({
+	return compileHandlerJit(
 		method,
 		path,
 		handler,
-		root: frozenRoot as AnyElysia,
-		errorRoot: root,
+		frozenRoot as AnyElysia,
+		root,
 		hook,
 		adapter,
 		isHandleFunction,
@@ -922,5 +866,5 @@ export function compileHandler(
 		errorClasses,
 		state,
 		shape
-	})
+	)
 }

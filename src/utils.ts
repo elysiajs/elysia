@@ -26,16 +26,105 @@ export type DeriveEntry =
 	| Function
 	| readonly [Function, 'mapDerive' | 'beforeHandle']
 
-export const nullObject = () => Object.create(null)
+export const {
+	assign,
+	create,
+	defineProperty,
+	entries,
+	freeze,
+	getOwnPropertyDescriptor,
+	getPrototypeOf,
+	hasOwn,
+	keys
+} = Object
+
+export const { isArray } = Array
+export const isFn = (v: unknown): v is Function => typeof v === 'function'
+export const isStr = (v: unknown): v is string => typeof v === 'string'
+
+const OBJ_TAG = '[object Object]'
+
+export const assignOwn = <T extends object>(target: T, source: any): T =>
+	source != null && hasOwn(source, '__proto__')
+		? Object.defineProperties(target, Object.getOwnPropertyDescriptors(source))
+		: assign(target, source)
+
+export const isRecordLike = (v: unknown): v is Record<string, unknown> =>
+	Object.prototype.toString.call(v) === OBJ_TAG
+
+export function isClassInstance(v: unknown) {
+	if (!isRecordLike(v)) return false
+
+	const proto = getPrototypeOf(v)
+	return (
+		proto !== null &&
+		getPrototypeOf(proto) !== null &&
+		hasOwn(proto, 'constructor') &&
+		isFn(proto.constructor)
+	)
+}
+
+const isData = (v: unknown) => isRecordLike(v) && !isClassInstance(v)
+
+export const isMergeable = (a: any, b: any) =>
+	isArray(a) ? isArray(b) && a.length === b.length : isData(a) && isData(b)
+
+function isSameData(
+	a: any,
+	b: any,
+	compared = new Map<object, Set<object>>()
+): boolean {
+	if (Object.is(a, b)) return true
+	if (!isMergeable(a, b)) return false
+
+	// a pair met before is the same, or the first difference ended the walk
+	const met = compared.get(a)
+	if (met?.has(b)) return true
+	if (met) met.add(b)
+	else compared.set(a, new Set([b]))
+
+	const aKeys = keys(a)
+	return (
+		aKeys.length === keys(b).length &&
+		aKeys.every(
+			(key) => hasOwn(b, key) && isSameData(a[key], b[key], compared)
+		)
+	)
+}
+
+// join objects by key, lists by item, use b if different
+export function mergeResults(a: any, b: any, input?: any): any {
+	if (!isMergeable(a, b)) return isSameData(b, input) ? a : b
+	if (isArray(a))
+		return a.map((item: any, i: number) =>
+			mergeResults(item, b[i], input?.[i])
+		)
+
+	const proto = getPrototypeOf(a)
+	const merged = assignOwn(
+		// a prototype of null, or `EmptyObject`'s, stays
+		create(proto && getPrototypeOf(proto) ? Object.prototype : proto),
+		a
+	)
+	// defines an own `__proto__` as inert data
+	for (const key of keys(b))
+		assignOwn(merged, {
+			[key]: hasOwn(a, key)
+				? mergeResults(a[key], b[key], input?.[key])
+				: b[key]
+		})
+
+	return merged
+}
+
+export const nullObject = () => create(null)
 
 export const EmptyObject = /* @__PURE__ */ (() => {
 	function EmptyObject() {}
-	EmptyObject.prototype = Object.freeze(Object.create(null))
+	EmptyObject.prototype = freeze(create(null))
 
-	return Object.freeze(EmptyObject)
+	return freeze(EmptyObject)
 })() as unknown as { new (): any }
-
-const { isArray } = Array
 
 export const isThenable = (v: unknown): v is PromiseLike<unknown> =>
 	v instanceof Promise || typeof (v as any)?.then === 'function'
@@ -82,36 +171,6 @@ export function occurrenceDeriveEntries(
 export const deriveQueues = (entries: readonly DeriveEntry[] | undefined) =>
 	entries && Map.groupBy(entries, deriveEntryFn)
 
-const deriveEntriesOf = (part: Partial<AppHook> | undefined) =>
-	(part as { '~deriveEntries'?: DeriveEntry[] } | undefined)?.[
-		'~deriveEntries'
-	]
-
-function sharesDerive(
-	part: Partial<AppHook> | undefined,
-	index: number,
-	parts: readonly (Partial<AppHook> | undefined)[]
-) {
-	const entries = deriveEntriesOf(part)
-	if (entries)
-		for (let i = 0; i < parts.length; i++) {
-			const other = parts[i]?.beforeHandle
-			if (i === index || !other) continue
-
-			for (let j = 0; j < entries.length; j++) {
-				const fn = deriveEntryFn(entries[j]!)
-				if (
-					isArray(other)
-						? (other as Function[]).includes(fn)
-						: other === fn
-				)
-					return true
-			}
-		}
-
-	return false
-}
-
 /**
  * `~deriveEntries` of the `beforeHandle` lists of `parts` joined in order,
  * each occurrence keeping the role its own part gave it; undefined when
@@ -120,7 +179,25 @@ function sharesDerive(
 export function joinDeriveEntries(
 	parts: readonly (Partial<AppHook> | undefined)[]
 ): DeriveEntry[] | undefined {
-	if (!parts.some(sharesDerive)) return
+	let shared = false
+	outer: for (let i = 0; i < parts.length; i++) {
+		const entries = (
+			parts[i] as { '~deriveEntries'?: DeriveEntry[] } | undefined
+		)?.['~deriveEntries']
+		if (!entries) continue
+		for (let j = 0; j < parts.length; j++) {
+			const other = parts[j]?.beforeHandle
+			if (j === i || !other) continue
+			for (const entry of entries) {
+				const fn = deriveEntryFn(entry)
+				if (isArray(other) ? other.includes(fn) : other === fn) {
+					shared = true
+					break outer
+				}
+			}
+		}
+	}
+	if (!shared) return
 
 	const hooks: Function[] = []
 	let at: (DeriveEntry | undefined)[] | undefined
@@ -129,7 +206,9 @@ export function joinDeriveEntries(
 		const value = part?.beforeHandle
 		if (!value) continue
 
-		const queues = deriveQueues(deriveEntriesOf(part))
+		const queues = deriveQueues(
+			(part as { '~deriveEntries'?: DeriveEntry[] })['~deriveEntries']
+		)
 		for (const fn of list(value) as Function[]) {
 			const entry = queues?.get(fn)?.shift()
 			// a plain occurrence ahead of this function's derive has no role
@@ -198,9 +277,12 @@ export function pluginHash(str: string) {
 }
 
 // keys whose members all apply; frozen so a plugin can't unsign cookies
-export const compositionKeys: readonly string[] = /* @__PURE__ */ Object.freeze(
-	['allOf', 'anyOf', 'oneOf', '~cookieFrom']
-)
+export const compositionKeys: readonly string[] = /* @__PURE__ */ freeze([
+	'allOf',
+	'anyOf',
+	'oneOf',
+	'~cookieFrom'
+])
 
 // every schema a `$ref` name may resolve to: TypeBox picks the last `$id`
 // match, so a cookie reader takes them all
@@ -382,9 +464,7 @@ const compactBeforeHandleValues = (
 	if (value === undefined) return []
 
 	const items = list(value)
-	return items.every((fn) => typeof fn === 'function')
-		? items.slice()
-		: false
+	return items.every(isFn) ? items.slice() : false
 }
 
 export const isCompactBeforeHandleOnly = (hook: Partial<AppHook> | undefined) =>
@@ -405,11 +485,7 @@ export function compactBeforeHandlePrefix(start: ChainNode | undefined) {
 	// `dup` reaches the tail, and `.as()` may set it after a memo was made
 	if (!start || (start as { dup?: true }).dup) return
 
-	const pending: Array<{
-		node: Extract<ChainNode, { added: Partial<AppHook> }>
-		values: readonly Function[]
-	}> = []
-
+	const pending: unknown[] = []
 	let node: ChainNode | undefined = start
 	let prefix = emptyCompactBeforeHandlePrefix
 
@@ -424,36 +500,31 @@ export function compactBeforeHandlePrefix(start: ChainNode | undefined) {
 		if (cached === undefined && !('combine' in node) && !node.dup) {
 			const values = compactBeforeHandleValues(node.added)
 			if (values !== false) {
-				pending.push({ node, values })
+				pending.push(node, values)
 				node = node.parent
 				continue
 			}
 		}
 
 		compactBeforeHandleMemos.set(node, false)
-		for (let i = 0; i < pending.length; i++)
-			compactBeforeHandleMemos.set(pending[i]!.node, false)
+		for (let i = 0; i < pending.length; i += 2)
+			compactBeforeHandleMemos.set(pending[i] as ChainNode, false)
 		return
 	}
 
-	for (let i = pending.length - 1; i >= 0; i--) {
-		const item = pending[i]!
-		const added = item.values
+	for (let i = pending.length - 2; i >= 0; i -= 2) {
+		const added = pending[i + 1] as readonly Function[]
 
 		if (added.length) {
 			let tail = prefix.tail
 			let length = prefix.length
 
-			for (let j = 0; j < added.length; j++) {
-				const fn = added[j]!
+			for (const fn of added) {
 				compactBeforeHandleFunctions.add(fn)
-
-				if (tail && tail.values.length < COMPACT_CHUNK_SIZE)
-					tail = {
-						parent: tail.parent,
-						values: [...tail.values, fn]
-					}
-				else tail = { parent: tail, values: [fn] }
+				tail =
+					tail && tail.values.length < COMPACT_CHUNK_SIZE
+						? { parent: tail.parent, values: [...tail.values, fn] }
+						: { parent: tail, values: [fn] }
 				length++
 			}
 
@@ -465,7 +536,7 @@ export function compactBeforeHandlePrefix(start: ChainNode | undefined) {
 			}
 		}
 
-		compactBeforeHandleMemos.set(item.node, prefix)
+		compactBeforeHandleMemos.set(pending[i] as ChainNode, prefix)
 	}
 
 	return prefix.length ? prefix : undefined
@@ -474,9 +545,7 @@ export function compactBeforeHandlePrefix(start: ChainNode | undefined) {
 // A registration (`ChainNode.key`) installs one bit per lifecycle event it
 // holds; the bit is the event's index in `installEvents`. `derive` lowers
 // into `beforeHandle` but is its own lifecycle; schemas never deduplicate.
-// `detail` is merged, so a registration walked twice would join its lists twice
 const deriveBit = 1 << 15
-const detailBit = 1 << 14
 
 export type Installs = ReadonlyMap<string, number>
 
@@ -499,31 +568,6 @@ export function installsOverlap(a: Installs, b: Installs) {
 
 export const list = (v: any): any[] => (isArray(v) ? v : [v])
 
-// event bits a registration installs, see `flattenChain`
-function installBits(added: Partial<AppHook> | undefined) {
-	let bits = 0
-	if (!added) return bits
-
-	const derives = deriveQueues(
-		(added as { '~deriveEntries'?: DeriveEntry[] })['~deriveEntries']
-	)
-
-	for (const key in added) {
-		const v = (added as any)[key]
-		const bit = key === 'detail' ? detailBit : installEventBit[key]
-
-		if (v == null || !bit) continue
-
-		if (key === 'beforeHandle')
-			for (const fn of list(v))
-				bits |=
-					derives?.get(fn)?.shift() === undefined ? bit : deriveBit
-		else if (!isArray(v) || v.length) bits |= bit
-	}
-
-	return bits
-}
-
 /**
  * Events of each node a later node of its chain installs again: a
  * registration copied again (`ChainNode.dup`) runs at its last position
@@ -534,27 +578,46 @@ function shadowed(
 		| ((node: ChainNode) => Partial<AppHook> | undefined)
 		| undefined
 ) {
-	let node: ChainNode | undefined
-
 	const shadow = new Map<ChainNode, number>()
 	const later = new Map<string, number>()
 
-	for (node = head; node; node = (node as { parent?: ChainNode }).parent) {
+	for (
+		let node: ChainNode | undefined = head;
+		node;
+		node = (node as { parent?: ChainNode }).parent
+	) {
 		const id = (node as { key?: string }).key
 		if (id === undefined) continue
 
 		const held = later.get(id) ?? 0
 		if (held) shadow.set(node, held)
 
-		later.set(
-			id,
-			held |
-				installBits(
-					resolveAdded
-						? resolveAdded(node)
-						: (node as { added: Partial<AppHook> }).added
-				)
-		)
+		const added = resolveAdded
+			? resolveAdded(node)
+			: (node as { added: Partial<AppHook> }).added
+		let bits = 0
+		if (added) {
+			const derives = deriveQueues(
+				(added as { '~deriveEntries'?: DeriveEntry[] })[
+					'~deriveEntries'
+				]
+			)
+			for (const key in added) {
+				const v = (added as any)[key]
+				const bit = installEventBit[key]
+				if (v == null || !bit) continue
+
+				if (key === 'beforeHandle')
+					for (const fn of list(v))
+						bits |=
+							derives?.get(fn)?.shift() === undefined
+								? bit
+								: deriveBit
+				else if (!isArray(v) || v.length) bits |= bit
+			}
+		}
+
+		later.set(id, held | bits)
 	}
 
 	return shadow
@@ -591,13 +654,8 @@ export function flattenChain(
 	if (!start) return
 	const result = nullObject() as Partial<AppHook>
 
-	// local: a shared stack keeps the capacity of the longest chain walked
-	const nodes: ChainNode[] = [start]
-	const phases: number[] = [0]
-	const push = (n: ChainNode, p: number) => {
-		nodes.push(n)
-		phases.push(p)
-	}
+	// local interleaved [node, phase] stack: a shared stack keeps peak capacity
+	const stack: (ChainNode | number)[] = [start, 0]
 
 	// installed by the outer layers, by the current one
 	let outer = skip
@@ -609,13 +667,13 @@ export function flattenChain(
 	// events a later node of the chain being walked installs again
 	let shadow: Map<ChainNode, number> | undefined
 
-	while (nodes.length) {
-		const node = nodes.pop()!
-		const phase = phases.pop()!
+	while (stack.length) {
+		const phase = stack.pop() as number
+		const node = stack.pop() as ChainNode
 
 		// end of a layer: it is outer to the rest
 		if (phase === 2) {
-			if (layer?.size) {
+			if (layer) {
 				outer = withLayer(outer, layer)
 				layer = undefined
 			}
@@ -687,7 +745,12 @@ export function flattenChain(
 						if (!isArray(v) || v.length) bits |= eventBit
 					}
 
-					if (eventBit || key === 'schemas') {
+					if (key === 'detail')
+						(result as any).detail = mergeDetail(
+							(result as any).detail,
+							v
+						)
+					else if (eventBit || key === 'schemas') {
 						const existing = (result as any)[key]
 						if (existing)
 							for (const item of list(v)) existing.push(item)
@@ -708,16 +771,6 @@ export function flattenChain(
 
 						held[key] = rank
 						;(result as any)[key] = v
-					} else if (key === 'detail') {
-						if (counted) {
-							if (done & detailBit) continue
-							bits |= detailBit
-						}
-
-						;(result as any).detail = mergeDetail(
-							(result as any).detail,
-							v
-						)
 					} else (result as any)[key] = v
 				}
 
@@ -728,12 +781,9 @@ export function flattenChain(
 		}
 
 		if ('combine' in node) {
-			if (node.combine) push(node.combine, 0)
+			if (node.combine) stack.push(node.combine, 0)
 
-			if (node.over) {
-				push(node, 2)
-				push(node.over, 0)
-			}
+			if (node.over) stack.push(node, 2, node.over, 0)
 		} else {
 			// a chain's tail: its nodes are walked next, nothing in between
 			shadow = (node as { dup?: true }).dup
@@ -742,15 +792,15 @@ export function flattenChain(
 
 			for (let cur: ChainNode | undefined = node; cur; cur = cur.parent) {
 				if ('combine' in cur) {
-					push(cur, 0)
+					stack.push(cur, 0)
 					break
 				}
-				push(cur, 1)
+				stack.push(cur, 1)
 			}
 		}
 	}
 
-	if (info) info.installs = layer?.size ? withLayer(outer, layer) : outer
+	if (info) info.installs = layer ? withLayer(outer, layer) : outer
 
 	if (roles)
 		(result as any)['~deriveEntries'] = occurrenceDeriveEntries(
@@ -777,11 +827,9 @@ export const invalidateMacroEpoch = () => {
 
 interface FlattenMemo {
 	e: number
-	per: WeakMap<ChainNode, Partial<AppHook>>
-	info: WeakMap<ChainNode, ChainInfo>
-	skipped?: WeakMap<ChainNode, WeakMap<object, Partial<AppHook>>>
-	// chains whose info was asked for and has no named registration
-	plain?: WeakSet<ChainNode>
+	per: WeakMap<ChainNode, Partial<AppHook> | null>
+	info: WeakMap<ChainNode, ChainInfo | null>
+	skipped?: WeakMap<ChainNode, WeakMap<object, Partial<AppHook> | null>>
 }
 
 const flattenChainMemos = new WeakMap<object, FlattenMemo>()
@@ -790,8 +838,6 @@ const flattenChainMemos = new WeakMap<object, FlattenMemo>()
 export function clearFlattenChainMemo(root: object) {
 	flattenChainMemos.delete(root)
 }
-
-const emptyFlatten = Object.freeze(nullObject()) as Partial<AppHook>
 
 function flattenMemoOf(root: object) {
 	let bucket = flattenChainMemos.get(root)
@@ -814,12 +860,12 @@ export function flattenChainInfo(
 	// the bucket from before resolving: a macro may move the epoch on
 	const bucket = flattenMemoOf(root)
 	const known = bucket.info.get(start)
-	if (known || bucket.plain?.has(start)) return known
+	if (known !== undefined) return known ?? undefined
 
 	flattenChainMemoReadonly(root, start, resolveAdded, undefined, true)
 
 	// none kept for a chain without a named plugin
-	return bucket.info.get(start)
+	return bucket.info.get(start) ?? undefined
 }
 
 export function flattenChainMemoReadonly(
@@ -836,7 +882,7 @@ export function flattenChainMemoReadonly(
 	const bucket = flattenMemoOf(root)
 
 	// a flatten that skips is memoized per skip set
-	let memo: WeakMap<object, Partial<AppHook>> = bucket.per
+	let memo: WeakMap<object, Partial<AppHook> | null> = bucket.per
 	if (skip) {
 		const skipped = (bucket.skipped ??= new WeakMap())
 		memo = skipped.get(start)!
@@ -848,16 +894,12 @@ export function flattenChainMemoReadonly(
 	// asked by `flattenChainInfo` only when it has none for the chain yet
 	if (cached === undefined || withInfo) {
 		const info: ChainInfo | undefined = withInfo ? {} : undefined
-		const flat =
-			flattenChain(start, resolveAdded, skip, info) ?? emptyFlatten
+		const flat = flattenChain(start, resolveAdded, skip, info) ?? null
 		if (cached === undefined) memo.set(skip ?? start, (cached = flat))
-
-		if (info)
-			if (info.named) bucket.info.set(start, info)
-			else (bucket.plain ??= new WeakSet()).add(start)
+		if (info) bucket.info.set(start, info.named ? info : null)
 	}
 
-	if (cached !== emptyFlatten) return cached
+	if (cached) return cached
 }
 
 export function flattenChainMemo(
@@ -907,7 +949,7 @@ export const ELYSIA_FORM_PROTOTYPE: object = /* @__PURE__ */ (() => {
 export const isElysiaForm = (value: unknown): boolean =>
 	value != null &&
 	(Object.prototype.isPrototypeOf.call(ELYSIA_FORM_PROTOTYPE, value) ||
-		Object.getPrototypeOf(value)?.constructor?.name === 'ElysiaForm')
+		getPrototypeOf(value)?.constructor?.name === 'ElysiaForm')
 
 function appendFormField(formData: FormData, key: string, value: unknown) {
 	if (value === undefined || value === null) return
@@ -991,13 +1033,7 @@ export const form = <const T extends Record<keyof any, unknown>>(
 export const macroType = <L extends MacroTypeLambda>() =>
 	undefined as L | undefined
 
-export const assignOwn = <T extends object>(target: T, source: any): T =>
-	source != null && Object.hasOwn(source, '__proto__')
-		? Object.defineProperties(
-				target,
-				Object.getOwnPropertyDescriptors(source)
-			)
-		: Object.assign(target, source)
+
 
 export const getLoosePath = (path: string) =>
 	path.charCodeAt(path.length - 1) === 47 ? path.slice(0, -1) : path + '/'
@@ -1033,15 +1069,10 @@ const sseLineBreak = /\r\n|\r|\n/g
 const sseField = (name: 'id' | 'event', value: string | number) =>
 	`${name}: ${(value + '').replace(sseLineBreak, '')}\n`
 
-export const sseData = (value: string) => {
-	if (value.indexOf('\n') === -1 && value.indexOf('\r') === -1)
-		return 'data: ' + value + '\n'
-
-	return value
-		.split(sseLineBreak)
-		.map((line) => `data: ${line}\n`)
-		.join('')
-}
+export const sseData = (value: string) =>
+	value.includes('\n') || value.includes('\r')
+		? 'data: ' + value.replace(sseLineBreak, '\ndata: ') + '\n'
+		: 'data: ' + value + '\n'
 
 // reads `this`: a cleaned copy of the payload serializes itself
 function toSSE(this: SSEPayload) {
@@ -1120,61 +1151,55 @@ export function getNodeCrypto() {
 	return _nodeCrypto
 }
 
-let _constantTimeEqual: ((a: string, b: string) => boolean) | undefined
+let _timingHost:
+	| { timingSafeEqual(a: Uint8Array, b: Uint8Array): boolean }
+	| null
+	| undefined
 
-const _resolveConstantTimeEqual = (): ((a: string, b: string) => boolean) => {
-	// Bun's global `crypto.timingSafeEqual` is the same native function as
-	// `node:crypto`'s (BoringSSL `CRYPTO_memcmp`), without loading the module
-	const host =
-		isBun && typeof (crypto as any)?.timingSafeEqual === 'function'
-			? (crypto as any)
-			: getNodeCrypto()
+export function constantTimeEqual(a: string, b: string) {
+	if (_timingHost === undefined) {
+		// Bun's global `crypto.timingSafeEqual` is the same native function as
+		// `node:crypto`'s (BoringSSL `CRYPTO_memcmp`), without loading the module
+		const host =
+			isBun && isFn((crypto as any)?.timingSafeEqual)
+				? (crypto as any)
+				: getNodeCrypto()
+		_timingHost = isFn(host?.timingSafeEqual) ? host : null
+	}
 
-	if (typeof host?.timingSafeEqual !== 'function')
-		return (a: string, b: string) => {
-			if (a.length !== b.length) return false
-
-			let mismatch = 0
-			for (let i = 0; i < a.length; i++)
-				mismatch |= a.charCodeAt(i) ^ b.charCodeAt(i)
-
-			return mismatch === 0
-		}
-
-	return (a: string, b: string) => {
+	if (_timingHost) {
 		const ab = textEncoder.encode(a)
 		const bb = textEncoder.encode(b)
-
-		return ab.length === bb.length && host.timingSafeEqual(ab, bb)
+		return ab.length === bb.length && _timingHost.timingSafeEqual(ab, bb)
 	}
-}
 
-export const constantTimeEqual = (a: string, b: string) =>
-	(_constantTimeEqual ??= _resolveConstantTimeEqual())(a, b)
+	if (a.length !== b.length) return false
+	let mismatch = 0
+	for (let i = 0; i < a.length; i++)
+		mismatch |= a.charCodeAt(i) ^ b.charCodeAt(i)
+	return mismatch === 0
+}
 
 export const isRecordNumber = (
 	x: Record<keyof object, unknown> | undefined
 ): x is Record<number, unknown> => {
 	if (typeof x !== 'object') return false
 
-	const keys = Object.keys(x)
-	return keys.length > 0 && keys.every((k) => !isNaN(+k))
+	const list = keys(x)
+	return list.length > 0 && list.every((k) => !isNaN(+k))
 }
 
 export function mergeResponse(
 	a: InputSchema['response'],
 	b: InputSchema['response']
 ) {
+	if (!a || !b) return b ?? a
 	const aRecord = isRecordNumber(a)
 	const bRecord = isRecordNumber(b)
 
-	if (aRecord && bRecord) return Object.assign({}, a, b)
-	if (aRecord && b)
-		// `a` is `{ 400: ..., 500: ... }`, `b` is a single schema → 200.
-		return Object.assign({}, a, { 200: b })
-	if (a && bRecord) return Object.assign({ 200: a }, b)
-
-	return b ?? a
+	return aRecord || bRecord
+		? assign({}, aRecord ? a : { 200: a }, bRecord ? b : { 200: b })
+		: b
 }
 
 const hookSchemaKeys = [
@@ -1203,8 +1228,8 @@ const lifecycleEvents = ['start', 'stop', 'trace', 'request', ...routeEvents]
 export const eventProperties = new Set(lifecycleEvents)
 
 // an event's index is its slot in `flattenChain`. A macro's `handler` and
-// `~introspect` lists install like events, though no hook option names them
-const installEvents = [...lifecycleEvents, 'handler', '~introspect']
+// `~introspect` lists install like events, and `detail` merges once per registration
+const installEvents = [...lifecycleEvents, 'handler', '~introspect', 'detail']
 const installEventBit: Record<string, number> = nullObject()
 for (let i = 0; i < installEvents.length; i++)
 	installEventBit[installEvents[i]!] = 1 << i
@@ -1241,27 +1266,16 @@ export function coalesceSchemas(existing: any[], incoming: any[]) {
 	for (const entry of incoming) {
 		if (!entry || typeof entry !== 'object') continue
 
-		let merged = false
-		for (let i = 0; i < existing.length; i++) {
-			const e = existing[i]
-			let canMerge = true
-			for (const k in entry) {
-				if (k in e && e[k] !== entry[k]) {
-					canMerge = false
-					break
-				}
-			}
+		const idx = existing.findIndex((e) => {
+			for (const k in entry) if (k in e && e[k] !== entry[k]) return false
+			return true
+		})
 
-			if (canMerge) {
-				// Replace the slot with a fresh merged object instead of
-				// mutating `e` in place
-				existing[i] = Object.assign(nullObject(), e, entry)
-				merged = true
-				break
-			}
-		}
-
-		if (!merged) existing.push(entry)
+		if (idx !== -1)
+			// Replace the slot with a fresh merged object instead of
+			// mutating `e` in place
+			existing[idx] = assign(nullObject(), existing[idx], entry)
+		else existing.push(entry)
 	}
 }
 
@@ -1271,7 +1285,7 @@ export const macroSource = new WeakMap<object, unknown[]>()
 // stored chain hook: a copy of what a `.guard()` wrote, `true` for a call
 export const hookOrigin = new WeakMap<object, object | true>()
 
-export const topPath: readonly string[] = Object.freeze([])
+export const topPath: readonly string[] = freeze([])
 const paths = new WeakMap<readonly string[], Map<string, readonly string[]>>()
 // One array per option key path, shared by every route that expands it
 export function pathOf(parent: readonly string[], key: string) {
@@ -1281,7 +1295,7 @@ export function pathOf(parent: readonly string[], key: string) {
 	if (!children) paths.set(parent, (children = new Map()))
 
 	let path = children.get(key)
-	if (!path) children.set(key, (path = Object.freeze([...parent, key])))
+	if (!path) children.set(key, (path = freeze([...parent, key])))
 
 	return path
 }
@@ -1297,14 +1311,20 @@ export function mergeDetail(outer: any, inner: any, mergeArray = false) {
 	const merged = clonePlainDeep(outer) ?? nullObject()
 	if (!inner) return merged
 
-	guardNonPlainLeaves(merged, inner)
-	if (mergeArray) return mergeDeep(merged, inner, undefined, undefined, true)
+	if (mergeArray)
+		return mergeDeep(
+			merged,
+			clonePlainDeep(inner),
+			undefined,
+			undefined,
+			true
+		)
 
 	const rest = nullObject()
-	for (const key of Object.keys(inner)) {
+	for (const key of keys(inner)) {
 		const value = inner[key]
 
-		if (!isArray(value)) rest[key] = value
+		if (!isArray(value)) rest[key] = clonePlainDeep(value)
 		else
 			merged[key] =
 				key === 'tags' && isArray(merged.tags)
@@ -1323,9 +1343,12 @@ export function mergeHook(
 	if (!a) return b
 
 	for (const key of hookSchemaKeys)
-		if (!a[key] && b[key]) a[key] = b[key] as any
-		else if (key === 'response' && a.response && b.response)
-			a.response = mergeResponse(b.response, a.response) as any
+		if (b[key])
+			a[key] = (
+				key === 'response' && a.response
+					? mergeResponse(b.response, a.response)
+					: a[key] || b[key]
+			) as any
 
 	for (const key of hookEventKeys)
 		if ((a as any)[key] || (b as any)[key])
@@ -1338,37 +1361,30 @@ export function mergeHook(
 }
 
 export const createErrorEventHandler = (fn: EventFn<'error'>, error: Error) => {
-	const handler = (context: Context) => {
-		if (
-			// @ts-expect-error
-			context.error instanceof
-			// @ts-expect-error
-			(error as unknown as Error)
-		)
+	const handler: any = (context: Context) => {
+		if ((context as any).error instanceof (error as any))
 			return fn!(context as any)
 	}
 
 	const prototype = (error as any)?.prototype
 	if (
+		prototype &&
 		typeof prototype === 'object' &&
-		prototype !== null &&
 		prototype !== Error.prototype &&
 		!(prototype instanceof Error)
 	)
-		(handler as any)['~errorClass'] = error
+		handler['~errorClass'] = error
 
 	// the wrapper reads `error`, which every context has
-	const declared = Object.getOwnPropertyDescriptor(fn, '~inference')
+	const declared = getOwnPropertyDescriptor(fn, '~inference')
 	if (declared && 'value' in declared)
-		(handler as any)['~inference'] = declared.value
+		handler['~inference'] = declared.value
 
 	return handler
 }
 
 export const isObject = (item: any): item is Object =>
 	item && typeof item === 'object' && !isArray(item)
-
-const OBJ_TAG = '[object Object]'
 
 function isClass(v: Object) {
 	// built-in tag, not `v.toString()`: Date, Map, URL, typed arrays,
@@ -1380,7 +1396,7 @@ function isClass(v: Object) {
 	return (
 		(!!s && s.startsWith('[object ') && s !== OBJ_TAG) ||
 		// If object prototype is not pure, then probably a class-like object
-		isNotEmpty(Object.getPrototypeOf(v))
+		isNotEmpty(getPrototypeOf(v))
 	)
 }
 
@@ -1401,7 +1417,7 @@ export function mergeDeep<
 
 	const targetFrozen = Object.isFrozen(target)
 
-	for (const key of Object.keys(source)) {
+	for (const key of keys(source)) {
 		if (skipKeys?.includes(key) || dangerousKeys.has(key as any)) continue
 
 		const value = source[key]
@@ -1413,24 +1429,21 @@ export function mergeDeep<
 			continue
 		}
 
-		const valueIsObject = isObject(value)
+		const valueIsPlain = isPlainObject(value)
 		const hasKey = key in target
 
 		if (
-			!valueIsObject ||
+			!valueIsPlain ||
 			!hasKey ||
 			isClass(value) ||
 			// a class instance is never merged into, or from: a plain object may
 			// only add keys to it
-			!isPlainObject(value) ||
 			!(override ? isPlainObject : isObject)(target[key])
 		) {
 			if ((override || !hasKey) && !targetFrozen)
 				try {
 					target[key as keyof typeof target] = (
-						valueIsObject &&
-						cloneAdopt !== undefined &&
-						isPlainObject(value)
+						valueIsPlain && cloneAdopt !== undefined
 							? clonePlainDecorators(
 									value,
 									(cloneAdopt.map ??= new WeakMap())
@@ -1503,23 +1516,6 @@ function clonePlainDeep<T>(value: T, seen?: WeakMap<object, any>): T {
 	return out
 }
 
-function guardNonPlainLeaves(
-	target: Record<string, unknown>,
-	source: Record<string, unknown>
-) {
-	for (const key in source) {
-		if (!Object.hasOwn(source, key)) continue
-
-		const sv = source[key]
-		const tv = target[key]
-		if (!isObject(sv) || isClass(sv) || !isObject(tv)) continue
-
-		if (isPlainObject(tv))
-			guardNonPlainLeaves(tv, sv as Record<string, unknown>)
-		else target[key] = clonePlainDeep(sv)
-	}
-}
-
 export function joinPath(base: string, path: string) {
 	if (!path) return base
 
@@ -1559,6 +1555,12 @@ export function extractPath(url: string, context: any) {
 	return (context.path = q === -1 ? url.slice(s) : url.substring(s, q))
 }
 
+// for a cleanup that may run after the response: Bun drops a url nobody read
+// by then, and its router leaves it unread (see `~light`)
+export function keepURL(request: Request | undefined) {
+	if (request) void request.url
+}
+
 export function replaceUrlPath(url: string, path: string) {
 	const i = url.indexOf('/', authorityEnd(url))
 	const qs = url.indexOf('?', i)
@@ -1569,73 +1571,8 @@ export function replaceUrlPath(url: string, path: string) {
 export function isPlainObject(v: unknown): v is Record<string, unknown> {
 	if (!isObject(v)) return false
 
-	const proto = Object.getPrototypeOf(v)
+	const proto = getPrototypeOf(v)
 	return proto === Object.prototype || proto === null
-}
-
-export const isRecordLike = (v: unknown): v is Record<string, unknown> =>
-	Object.prototype.toString.call(v) === '[object Object]'
-
-export function isClassInstance(v: unknown) {
-	if (!isRecordLike(v)) return false
-
-	const proto = Object.getPrototypeOf(v)
-	return (
-		proto !== null &&
-		Object.getPrototypeOf(proto) !== null &&
-		Object.hasOwn(proto, 'constructor') &&
-		typeof proto.constructor === 'function'
-	)
-}
-
-const isData = (v: unknown) => isRecordLike(v) && !isClassInstance(v)
-
-function isSameData(a: any, b: any): boolean {
-	if (Object.is(a, b)) return true
-	if (Array.isArray(a))
-		return (
-			Array.isArray(b) &&
-			a.length === b.length &&
-			a.every((item, i) => isSameData(item, b[i]))
-		)
-
-	if (!isData(a) || !isData(b)) return false
-
-	const keys = Object.keys(a)
-	return (
-		keys.length === Object.keys(b).length &&
-		keys.every((key) => Object.hasOwn(b, key) && isSameData(a[key], b[key]))
-	)
-}
-
-export const isMergeable = (a: any, b: any) =>
-	Array.isArray(a)
-		? Array.isArray(b) && a.length === b.length
-		: isData(a) && isData(b)
-
-// join objects by key, lists by item, use b if different
-export function mergeResults(a: any, b: any, input?: any): any {
-	if (!isMergeable(a, b)) return isSameData(b, input) ? a : b
-	if (Array.isArray(a))
-		return a.map((item, i) => mergeResults(item, b[i], input?.[i]))
-
-	const proto = Object.getPrototypeOf(a)
-	const merged = assignOwn(
-		// a prototype of null, or `EmptyObject`'s, stays
-		Object.create(
-			proto && Object.getPrototypeOf(proto) ? Object.prototype : proto
-		),
-		a
-	)
-	for (const key of Object.keys(b))
-		// defines an own `__proto__` as inert data
-		assignOwn(merged, {
-			[key]: Object.hasOwn(a, key)
-				? mergeResults(a[key], b[key], input?.[key])
-				: b[key]
-		})
-
-	return merged
 }
 
 export function clonePlainDecorators<T extends Record<string, unknown>>(
@@ -1650,7 +1587,7 @@ export function clonePlainDecorators<T extends Record<string, unknown>>(
 
 	const copy = (
 		key: PropertyKey,
-		descriptor = Object.getOwnPropertyDescriptor(source, key)
+		descriptor = getOwnPropertyDescriptor(source, key)
 	) => {
 		// a getter runs once, here: the copy keeps what it returned
 		let value = (source as any)[key]
@@ -1682,10 +1619,10 @@ export function clonePlainDecorators<T extends Record<string, unknown>>(
 	// then the own keys it skips (symbol or non-enumerable), best effort: a
 	// getter that throws on one skips the key, not the `.use()`
 	const own = Reflect.ownKeys(source)
-	if (own.length !== Object.keys(source).length)
+	if (own.length !== keys(source).length)
 		for (const key of own) {
-			const d = Object.getOwnPropertyDescriptor(source, key)
-			if (d && (!d.enumerable || typeof key !== 'string'))
+			const d = getOwnPropertyDescriptor(source, key)
+			if (d && (!d.enumerable || !isStr(key)))
 				try {
 					copy(key, d)
 				} catch {}
@@ -1696,7 +1633,7 @@ export function clonePlainDecorators<T extends Record<string, unknown>>(
 	return out as T
 }
 
-const prefix = /* @__PURE__ */ Object.assign(
+const prefix = /* @__PURE__ */ assign(
 	function prefix<T extends string, Models extends Record<string, AnySchema>>(
 		prefix: T,
 		models: Models
@@ -1733,28 +1670,16 @@ const prefix = /* @__PURE__ */ Object.assign(
 // A function or symbol is tagged `\0ref:`, which older copies never wrote:
 // their per-copy `\0fn:` ids count from 1 too
 export function serializeMacroSeed(_key: string, value: unknown) {
-	switch (typeof value) {
-		case 'function':
-			return '\0ref:' + realmId(value)
+	const t = typeof value
+	if (t === 'bigint') return '\0bigint:' + value
+	if (t === 'undefined') return '\0undefined'
+	if (t === 'symbol') {
+		// A registered symbol can't be a WeakMap key, but its key names it
+		const key = Symbol.keyFor(value as symbol)
+		if (key !== undefined) return '\0symfor:' + key
+	} else if (t !== 'function') return value
 
-		case 'bigint':
-			return '\0bigint:' + (value as bigint).toString()
-
-		case 'symbol': {
-			// A registered symbol can't be a WeakMap key, but its key names it
-			const key = Symbol.keyFor(value as symbol)
-
-			return key === undefined
-				? '\0ref:' + realmId(value as symbol)
-				: '\0symfor:' + key
-		}
-
-		case 'undefined':
-			return '\0undefined'
-
-		default:
-			return value
-	}
+	return '\0ref:' + realmId(value as WeakKey)
 }
 
 export const throwLifecycleErrors = (errors: unknown[]) => {
@@ -1764,16 +1689,13 @@ export const throwLifecycleErrors = (errors: unknown[]) => {
 }
 
 const isRef = (v: unknown): boolean =>
-	v != null && (typeof v === 'object' || typeof v === 'function')
+	v != null && (typeof v === 'object' || isFn(v))
 
 export const isDisposable = (value: any) => {
 	if (!isRef(value)) return false
 
 	try {
-		return (
-			typeof value[Symbol.asyncDispose] === 'function' ||
-			typeof value[Symbol.dispose] === 'function'
-		)
+		return isFn(value[Symbol.asyncDispose]) || isFn(value[Symbol.dispose])
 	} catch {
 		return false
 	}
@@ -1803,7 +1725,7 @@ export const markSingletons = (
 		let all = false
 		try {
 			all =
-				typeof object !== 'function' &&
+				!isFn(object) &&
 				object !== globalThis &&
 				!(object instanceof Error)
 		} catch {}
@@ -1811,11 +1733,8 @@ export const markSingletons = (
 		try {
 			for (const key of all
 				? Reflect.ownKeys(object)
-				: [
-						...Object.keys(object),
-						...Object.getOwnPropertySymbols(object)
-					]) {
-				const descriptor = Object.getOwnPropertyDescriptor(object, key)
+				: [...keys(object), ...Object.getOwnPropertySymbols(object)]) {
+				const descriptor = getOwnPropertyDescriptor(object, key)
 				if (descriptor && 'value' in descriptor)
 					enqueue(descriptor.value, into)
 			}
@@ -1844,10 +1763,9 @@ export const isSocketQuiet = (socket: {
 
 export const isHTMLBundle = (value: unknown): value is BunHTMLBundlelike =>
 	Object.prototype.toString.call(value) === '[object HTMLBundle]' ||
-	(typeof value === 'object' &&
-		value !== null &&
-		typeof (value as { index?: unknown }).index === 'string' &&
-		isArray((value as { files?: unknown }).files))
+	(isObject(value) &&
+		isStr((value as any).index) &&
+		isArray((value as any).files))
 
 interface FrozenRootView {
 	readonly '~config': AnyElysia['~config']
@@ -1898,6 +1816,8 @@ export function isAsyncFunction(fn: Function) {
 	return name === 'AsyncFunction' || name === 'AsyncGeneratorFunction'
 }
 
+const fnToString = Function.prototype.toString
+
 // Only simple headers are proof: defaults, comments and opaque functions
 // remain conservative. A block without a return token cannot return a Promise.
 const matchArrow = /^(?:[\w$]+|\([\w$\s,.[\]{}:]*\))\s*=>([\s\S]*)$/
@@ -1915,16 +1835,17 @@ export function mayReturnPromise(fn: Function): boolean {
 	let result = mayReturnPromiseCache.get(fn)
 	if (result !== undefined) return result
 
-	const literal = Function.prototype.toString.call(fn).trim()
+	const literal = fnToString.call(fn).trim()
 	const arrow = matchArrow.exec(literal)
 	const body = (arrow?.[1] ?? matchFunction.exec(literal)?.[1])?.trimStart()
-	const neverPromise =
-		(body?.startsWith('{') &&
-			body.endsWith('}') &&
-			!/\breturn\b/.test(body)) ||
-		(arrow && matchLiteral.test(body!))
-
-	result = literal.includes('[native code]') || !neverPromise
+	result =
+		literal.includes('[native code]') ||
+		!(
+			(body?.startsWith('{') &&
+				body.endsWith('}') &&
+				!/\breturn\b/.test(body)) ||
+			(arrow && matchLiteral.test(body!))
+		)
 	mayReturnPromiseCache.set(fn, result)
 
 	return result
@@ -1935,12 +1856,13 @@ export const isAsyncLifecycle = (handlers: MaybeArray<Function> | undefined) =>
 
 export { prefix }
 
-const isBareArrow = /^(?:async\s*)?\(\s*\)\s*=>/
-const isSucroseOpaque = /arguments|eval|\[native code\]/
-
-/** `() => value`: takes no argument, so it cannot tell if one was passed */
-export const isContextFree = (handler: Function) => {
-	const source = Function.prototype.toString.call(handler)
-
-	return isBareArrow.test(source) && !isSucroseOpaque.test(source)
+// releases what a stream that is never sent holds, such as an open file
+export function dropBody(body: any) {
+	try {
+		if (body instanceof ReadableStream) body.cancel().catch(() => {})
+		else if (typeof body?.pipe === 'function') {
+			body.on('error', () => {})
+			body.destroy()
+		}
+	} catch {}
 }

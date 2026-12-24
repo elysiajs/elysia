@@ -18,5 +18,8 @@ export {
 	EncodeUnsafe,
 	Errors,
 	HasCodec,
-	SchemaCompile
+	NextStack,
+	ResolveRef,
+	SchemaCompile,
+	Stack
 } from './value-ops'

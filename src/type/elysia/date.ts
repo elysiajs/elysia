@@ -3,9 +3,9 @@ import { Codec, Refine, Unsafe } from '../typebox-type'
 import { NumberType } from './number'
 import type { Type } from 'typebox'
 
-import { isEmpty } from '../../utils'
+import { assign, freeze, isArray, isEmpty, isStr } from '../../utils'
 import { ELYSIA_TYPES } from '../constants'
-import { pureRefine } from '../shared'
+import { isObj, pureRefine } from '../shared'
 import type { DateOptions } from '../types'
 import { StringType } from './string'
 import { Union } from './union'
@@ -17,9 +17,7 @@ const removeTime = / (\d{2}:\d{2})$/
 function toDate(value: string | number) {
 	const date = new Date(value)
 
-	return isNaN(date.getTime()) &&
-		typeof value === 'string' &&
-		ISO8601.test(value)
+	return isNaN(date.getTime()) && isStr(value) && ISO8601.test(value)
 		? new Date(value.replace(removeTime, '+$1'))
 		: date
 }
@@ -68,11 +66,13 @@ export function DateType(property?: DateOptions): DateSchema {
 		})
 		.Encode((value) => {
 			if (value instanceof Date) return value.toISOString()
-			return value + ''
+
+			// left as it is, an object of another union member fails the check
+			return isObj(value) ? value : value + ''
 		})
 
 	if (!property || isEmpty(property))
-		return (emptyDate ??= Object.freeze(
+		return (emptyDate ??= freeze(
 			elyType(ELYSIA_TYPES.Date, StringifiedDate)
 		)) as any
 
@@ -120,8 +120,8 @@ function DateWithProperty(options: DateOptions) {
 	const [, meta] = getMeta(options as any)
 	if (meta) {
 		schema = cloneSchema(schema)
-		Object.assign(schema, meta)
-		if (Array.isArray(schema.anyOf))
+		assign(schema, meta)
+		if (isArray(schema.anyOf))
 			schema.anyOf = schema.anyOf.map((member: any) => {
 				const cloned = cloneSchema(member)
 				if (meta.default !== undefined) cloned.default = meta.default

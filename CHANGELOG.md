@@ -13,7 +13,7 @@ Feature:
 - programmatic `defer` API
 - export `isPlainObject` from `elysia/utils`
 - on Bun, signed-cookie verification uses the native constant-time `crypto.timingSafeEqual` instead of loading `node:crypto`
-- a hook function's own `~inference` property (`{ route: true }`, missing fields false; `url: false` also states it reads neither `path` nor `request`) replaces reading its source, so a plugin's global hook that keeps the context whole no longer makes every route parse headers, query, cookies and body
+- a hook function's own `~inference` property (`{ route: true }`, missing fields false; `url: false` also states it doesn't read `path`, `request: true` that it reads `request`) replaces reading its source, so a plugin's global hook that keeps the context whole no longer makes every route parse headers, query, cookies and body
 - `.wrap()` passes the app that serves as a second argument, so a wrap a plugin registered knows which app it runs on
 
 Breaking Change:
@@ -40,7 +40,7 @@ Breaking Change:
 - `t.Transform` renamed to `t.Codec` (TypeBox 1.0 alignment)
 - removed `t.Recursive`, `t.Not`, `t.RegExp` (TypeBox 1.0 alignment), use `t.Ref`/self-reference for recursion and `t.String({ pattern })` for regex constraints
 - `t.NoValidate` semantics now skips `Check` only, `Default`/`Convert`/`Decode`/`Encode` still run.
-- Cookie `sign` without matching `secrets` now throws when the route compiles: on its first request, at `.compile()` or at `listen()` with `precompile`
+- Cookie `sign` without matching `secrets` now fails when the route compiles: `.compile()` throws, `listen()` with `precompile` logs it and does not start, otherwise the first request is a `500`
 - deprecated passing Elysia instance to `.mount`, use `.use` instead
 - remove v1 instance methods `.env()`, `.affix()`/`.prefix()`/`.suffix()` and the `.store`/`.decorator`/`.config` instance getters.
 - `.guard()` and `.group()` form now defaults to the 'override' channel instead of 'standalone'
@@ -105,7 +105,7 @@ Behavior Change:
 - `.as()` now throws on a scope other than `'plugin'` / `'global'`: a 1.x `.as('scoped')`, an `.as('local')` or a typo silently lifted every hook into the parent
 - a `.guard()` / `.group()` `schema` other than `'merge'` / `'override'` now throws at registration: a 1.x `schema: 'standalone'` silently fell back to `override`, dropping the guard's own validation on routes with a schema
 - the error thrown when registering on a sealed app names the method that was called (`.get()`, `.onBeforeHandle()`) and what sealed it (first request, `listen` or `compile`)
-- `context.path` is now readonly in types; a request hook that assigns it still reroutes, with no runtime notice
+- `context.path` is now readonly in types, and what a request hook assigns to it is dropped before routing: handlers and `.mount()` get the path of the URL, 1.x gave them the assigned one. To serve another route, pass a new `Request` in `.wrap()`
 - Validation error `payload.expected` values are shared and deeply frozen
 - Schemas are cloned on first registration and reused by identity
 - Signed-cookie verification now defaults to `verify: 'lazy'`
@@ -187,8 +187,10 @@ Behavior Change:
 - `normalize: 'typebox'` and a codec under `t.NoValidate` work on a copy: they used to write into the object the handler returned
 - a codec whose decode function throws answers `422` for the field it belongs to
 - `context.store` is an object on an app without `.state()`, as typed and as in 1.x. It was `undefined`
-- a promised value as a handler (`.get('/', Promise.resolve(x))`) is treated like an async handler: its response schema and hooks get the value. A response schema answered `500` before
+- a promised value as a handler (`.get('/', Promise.resolve(x))`) is treated like an async handler: its response schema and hooks get the value, and a route with a hook gets a copy for each request. A response schema answered `500` before
 - a model named `constructor`, `prototype` or `__proto__` throws when it is registered. A route that named one accepted every value
+- a schema with a `$dynamicRef` or `$recursiveRef` fails when the route compiles, as what they describe can't be cleaned. Use `$ref`
+- `setupTypebox({ typebox })` needs `NextStack`, `Stack` and `Resolve` in `typebox.schema`, next to `Compile` and `Build`. Pass the whole `typebox/schema` module
 - `decorate(name, null)` and `state(name, null)` keep the `null`, it was dropped
 - `decorate` and `state` never write into a class instance another plugin registered under the same name. A plain object still adds the keys it lacks
 - inside an imported plugin, `app.modules` covers what was registered before that plugin, not after it
@@ -196,7 +198,6 @@ Behavior Change:
 - a returned async or generator function is called like a plain one, instead of being sent as its source code
 - a streamed response with a `content-length` of its own has no `transfer-encoding: chunked`
 - `file()`: a `content-type` the handler or `.headers()` set wins over the one of the file extension, as in 1.x on Bun
-- `defer(fn)` with a function that is not written in the call parses the body first, like an `afterResponse` hook that uses the whole context
 - a `Range` request is answered with a slice only when the response would be a `200`. An error page or a `206` the handler built is sent as it is
 - a `Response` with a body and a `204`, `205` or `304` in `set.status` is sent without the body off Bun, where it threw
 - `stop()` closes WebSocket clients with code `1001`, after a client has read what is queued for it or 5 seconds have passed. They got `1006` and lost those frames
@@ -239,9 +240,8 @@ Improvement:
 - AOT: string formats, unions, closed objects, `t.Refine`, `t.Record`, `t.File` / `t.Files` (with a `type` too) and a custom `error` no longer keep TypeBox in the bundle: about 340 KB (475 KB with a format) down to 135-180 KB minified. In such an app `error.all` and the 422 `errors` list only the first failure, with a shorter message, and `TypeSystem.Locale.Set` does not translate it. `t.Form`, `t.ArrayString` in a query, a query or params `t.Record` of numbers or booleans, a schema merged from a guard, and `normalize: false` / `'typebox'` still ship TypeBox
 - AOT: a string format is looked up when the validator is built: an app that never registers it answers `500` instead of accepting any string
 - importing `setFileTypeDetector` or `fileType` no longer brings TypeBox into an AOT bundle (about 80 KB less minified)
-- Bun: `listen()` registers function routes in `Bun.serve` `routes`, as 1.x did, so Bun's router matches them and the JavaScript router is skipped. Some keep the JavaScript router and answer the same: a route whose handler or hooks, error hooks aside, read `path` or `request`, use `defer` or pass the whole context on; `*` and optional params; a partial param (`/v-:id`), and with it every `:param` route of the app if its method has others; `.all()`, custom methods and paths beyond plain ASCII; an app whose adapter has its own `parse`; a param value that decodes to more than plain URL characters; a WebSocket upgrade; an app with `onRequest`, `trace` or `wrap`, with its own `routes` in `listen()`, or with more than 64 children under one path. `app.server.reload({ fetch })` no longer replaces these routes, pass `routes: {}` with it. `nativeStaticResponse: false` turns it off
+- Bun: `listen()` registers function routes in `Bun.serve` `routes`, as 1.x did, so Bun's router matches them and the JavaScript router is skipped. Some keep the JavaScript router and answer the same: a route whose handler or hooks, error hooks aside, read `path`, use `defer`, pass the whole context on, or read `request` when the route has an `afterResponse` hook; `*` and optional params; a partial param (`/v-:id`), and with it every `:param` route of the app if its method has others; `.all()`, custom methods and paths beyond plain ASCII; an app whose adapter has its own `parse`; a param value that decodes to more than plain URL characters; a WebSocket upgrade; an app with `onRequest`, `trace` or `wrap`, with its own `routes` in `listen()`, or with more than 64 children under one path. `app.server.reload({ fetch })` no longer replaces these routes, pass `routes: {}` with it. `systemRouter: false` turns it off, `nativeStaticResponse: false` does so for static responses too. On these routes `request.url` is empty when first read after the response, eg. in a timer or a promise nobody awaits
 - a route without a hook, schema or cookie that reads `query`, `headers` or a default-parsed `body` runs prewritten code instead of `new Function`
-- Bun: a route without a hook, schema or cookie that only returns a value, or reads one of `query` and `body` first, is answered in the native route itself. If its handler is an arrow function that takes nothing, or only names `params` and one of `query` and `body` (`({ params, query }) => …`), no context is created for it
 
 Bug fix:
 
@@ -374,33 +374,64 @@ Bug fix:
 - a response header a handler set in another casing (`Content-Type`) is no longer sent twice, joined by a comma with the one Elysia adds
 - changing the default `expires` of an absent cookie (`cookie.x.expires.setTime()`) changed it for every later request
 - an optional property named `constructor` next to a default was a `422` when the body left it out
-- unknown fields stay out of a response or body whose schema has an array of `t.Intersect`, a `t.Intersect` of arrays, a union of intersects or more than 8 nested levels, and declared ones stay in
+- unknown fields stay out of a response or body whose schema has an array of `t.Intersect`, a `t.Intersect` of arrays, a union of intersects or more than 8 nested levels, also in a recursive model, and declared ones stay in
 - a `t.Intersect` with a `t.Record` or with a schema for unknown keys keeps the keys those declare, and one of strings or lists no longer comes out as `{}` with `sanitize`
-- `sanitize` no longer skips a declared string with `normalize: 'typebox'`, in an array of `t.Intersect`, below 8 nested levels, under `additionalProperties: t.String()` or when its key matches several `patternProperties`
+- `sanitize` no longer skips a declared string with `normalize: 'typebox'`, in an array of `t.Intersect`, from the 8th nested level on, under `additionalProperties: t.String()` or when its key matches several `patternProperties`
 - a `t.Record` keyed by a pattern strips keys that don't match when its values are plain strings or numbers too
+- a response union with a custom `t.Codec` in two members, or in one next to a `t.Tuple`, `t.String` or `t.Literal`, was a `500` for a valid value, also with the codec inside a `t.Nullable`
+- a `t.Codec` over a list of unions, tuples or lists handed over an empty list: a `Set` of roles came out as `[]`
+- an `allOf`, `oneOf`, record or map written as plain JSON Schema (`t.Unsafe`) no longer lets undeclared fields through, neither does a `t.Intersect` or `t.Record` of the same shape after it
+- an object without a `type` no longer lets undeclared fields through inside a closed one
+- the values of `additionalProperties: t.Object({ ... })` are cleaned before they are checked: an unknown field in a closed one refused the request
+- with `normalize: 'typebox'`, a value that doesn't fit `additionalProperties: t.Object({ ... })` is a `422` or a `500` like in the default mode, it was dropped
+- with `normalize: 'typebox'`, a response union dropped declared fields, or sent unknown ones under a `t.Any`, when the text a codec writes also fits an earlier member
+- with `normalize: 'typebox'`, `null` in a `t.Nullable` over a custom `t.Codec` was encoded to text, and a field only `unevaluatedProperties` declares was dropped when an `allOf` member names the same key
+- `normalize: false` refuses an undeclared field in a `t.Cyclic` inside `t.Omit`, `t.Pick`, `t.Partial` or `t.Composite`, and in an object without a `type`
+- a `toJSON` that an object inherits or hides no longer adds undeclared fields to a response in a list, or with `normalize: 'typebox'`
+- `normalize: false` refused a valid object whose schema has an `anyOf` or `oneOf` with fields of its own next to its `properties`
+- a valid response for a `t.Intersect` with a codec that renames a field was a `500`, also inside a `t.Nullable`
+- what a codec made of a key was replaced by the raw value when a later member of the `t.Intersect` declares that key too
+- `patternProperties` next to the `properties` of a `t.Object` were stripped, now they are kept, checked and decoded
 - leaving out an optional `t.Tuple` whose object has an optional field was a `500`
 - a getter of a class instance was missing from a response declared as a list of `t.Intersect`
 - a codec whose decode throws has that error as `error.cause` in an error hook. It is never sent to the client
 - a plain JSON schema `allOf` (`t.Unsafe({ allOf: [...] })`) next to a default that is a function blocked the process on the first request
 - `t.Ref` given as `additionalProperties`, `contains` or `not` is resolved, to its own model too. `contains` refused every list, the other two accepted anything
+- a field declared next to an `allOf` is no longer dropped, and it is decoded even when no `allOf` member has a codec
+- a field declared next to an `anyOf` is decoded and sanitized with `normalize: 'typebox'` too
+- an `allOf` member that only lists `required` fields no longer lets undeclared fields through
+- a codec (`t.Date`) in the second of two `t.Cyclic` that use the same name inside was not decoded when the first has none
+- a schema that refers to its own definitions (`$defs`, `definitions`, `$id`, `$anchor`, in a `t.Unsafe` or next to a `t.Object`) was checked, but not cleaned, sanitized or given its defaults: a response sent every undeclared field and a body kept them
 - `t.Partial`, `t.Pick`, … of a `t.Ref` keep the codecs and refinements of the model (`t.Date` was not decoded)
+- `t.Refine`, `t.Codec`, `default` and `error` written on a `t.Ref` were ignored: `t.Refine(t.Ref('user'), check)` accepted every user. A bound (`t.Ref('name', { maxLength: 5 })`) applies too, and never loosens the one of the model
+- a `t.Codec` over an object, a list of objects, a tuple, a record or an intersection hands over what it decodes to, a `Map` came out as an object of `undefined` fields
+- next to a codec, a response value of another type was converted and sent with `normalize: 'typebox'`, `normalize: false` or a shape TypeBox cleans (`5` for a `t.String()`) and a missing key got its default, both are a `500` like any other
+- a `t.Codec` over a `t.Numeric`, `t.Integer` or `t.BooleanString` decodes the number or boolean, not the string that was sent
+- `sanitize` escapes the strings a `t.Codec` makes, except one its schema has as a literal or `trusted`. A class instance is copied when a string in it changes, without its `#private` fields
+- a value nested in a recursive union (a model with a `t.Union` whose members hold a `t.Ref` to it) took twice the work for each level: a body of 300 bytes could block the process for a second. Members that share every key and have nothing but optional ones still do when the value is refused, give them a literal to tell them apart
 - a query or params `t.Record` of `t.Number`, `t.Integer` or `t.Boolean` refused every value
 - a refused WebSocket upgrade runs `afterResponse`, `defer` and the disposal of `derive` values. A socket whose `close` hook is async or throws is released
 - a WebSocket feed (generator) stops when its socket closes, and one returned from `open` lets messages in from its first `yield`
 - error hooks get `headers` on a `404` and when `onRequest` throws
 - a hook that calls a tagged template in parentheses is read as using the whole context
 - a WebSocket route has `context.route`, as on HTTP and in 1.x. A guard that refuses by `route?.startsWith('/admin')` let every upgrade through
-- `defer(callback)`: the callback gets every context field an `afterResponse` hook gets. `query`, `headers`, `cookie`, `body` and `route` were missing unless the handler read them too
+- `defer(callback)`: an arrow function written in the call gets every field it names, any other callback gets every field but `body` and `cookie`, which are there when the route reads them. `query`, `headers`, `cookie`, `body` and `route` were missing unless the handler read them too
+- `defer()` returned a number, so a hook like `.onBeforeHandle(({ defer }) => defer(log))` answered every request with `1`
 - `ws.close()` with a code that is not a number throws before the `close` hook runs
 - a decorator or derived method named `send`, `publish`, `subscribe`, `unsubscribe` or `close` sees every context field through `this`. A guard that relied on one could miss `path`, `headers` or `query`
 - an async plugin (`.use(import('./auth'))`) that itself uses an async plugin keeps its place: the inner one landed after every plugin registered later, whose routes then ran without its guard
 - a named plugin that a child used first and the parent used after it registers its routes on the parent too, instead of only below the child
 - the error hook of a named plugin used in two nested groups runs once
 - `mount()` below a param (`/:tenant/auth`) forwards the right sub-path. It was cut by the length of the pattern, right only for a value as long as the param's name
-- on Node, a client that leaves during a `file()` or Node stream response, a `HEAD` on it, or a cancelled range no longer leaves the file open or ends the process
-- on Node, a client that leaves during a `form()` or `FormData` response, or a `HEAD` on it, no longer ends the process
+- on Node with the web-standard adapter, a client that leaves during a `file()` or Node stream response, a `HEAD` on it, or a cancelled range no longer leaves the file open or ends the process. `@elysiajs/node` needs a release of its own for this
+- on Node with the web-standard adapter, a client that leaves during a `form()` or `FormData` response, or a `HEAD` on it, no longer ends the process. `@elysiajs/node` needs a release of its own for this
+- off Bun, a stream returned with status `204`, `205` or `304` is closed. It left a file open for each request
+- a guard and a route from two schema libraries: a side that returns a field as it was no longer undoes what the other made of it, such as a masked card number in a response
+- `normalize: false` with `schema: 'merge'` refused every value for a `t.Record` or `t.Tuple` of objects both sides describe
 - on Node, a generator that sets status `204`, `205` or `304` answers it without a body instead of a `500`
+- on Node with ESM, values were cleaned, encoded and decoded by TypeBox's own functions instead of Elysia's: undeclared fields were sent, declared ones dropped and valid responses refused in shapes that were right on Bun, in a bundle too
 - off Bun without an adapter of its own, `.headers()` made every JSON, number and empty answer a `500`
+- AOT: a route whose recursive model has a `t.Refine` in it refused every value
 - AOT: a route with a RegExp `pattern` was reported as changed since the build and answered `500` on Workers
 - AOT: a route that fails to compile on its first request is logged once, instead of a bare `500`
 - AOT: `Validator.create` in an app built with `aot(entry)` names the option it needs, `strip: false`
@@ -424,7 +455,8 @@ Known issue:
 - an error hook has no `cookie` on a `404` and when `onRequest` throws
 - an async plugin that awaits something first and then calls `app.use(import('./gate'))` lands the gate after plugins registered later. Load the module first (`const { gate } = await import('./gate')`), then `app.use(gate)`
 - `t.Ref` inside `t.ObjectString` / `t.ArrayString` is a `422` without the AOT plugin
-- a response schema with a codec sends `null` as `[]` or `{}` where an array or object is declared, instead of failing
+- TypeBox looks up the nodes of a `t.Cyclic` by name, so two in one schema need different names, also from those of `.model()`. A valid value is a `422` or a `500` otherwise
+- a response schema with a codec (`t.Date` too) sends `[]` or `{}` when a list, a `t.Record` or a union with an object is declared and the value is something else, instead of failing
 
 # 1.4.34 - 19 Dec 2026
 Advisory:

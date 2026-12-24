@@ -1,4 +1,11 @@
-import { compositionKeys, nullObject, refTargets } from '../utils'
+import {
+	compositionKeys,
+	isArray,
+	isStr,
+	keys,
+	nullObject,
+	refTargets
+} from '../utils'
 import type { AppCookieConfig } from '../cookie/config'
 
 export interface GatheredCookieConfig {
@@ -22,13 +29,13 @@ const emptyGathered = (): Gathered => ({
 
 // a string and a one-item list compare equal
 const listKey = (value: unknown) =>
-	JSON.stringify(typeof value === 'string' ? [value] : value)
+	JSON.stringify(isStr(value) ? [value] : value)
 
 // without `sign` and `~unset` (a field's other way to ask for signing),
 // sorted keys, `secrets` as a list
 const comparableConfig = (config: Record<string, any>) => {
 	const out: Record<string, unknown> = nullObject()
-	for (const key of Object.keys(config).sort())
+	for (const key of keys(config).sort())
 		if (key !== 'sign' && key !== '~unset')
 			out[key] = key === 'secrets' ? listKey(config[key]) : config[key]
 	return out
@@ -37,17 +44,15 @@ const comparableConfig = (config: Record<string, any>) => {
 // string key of a candidate's config ignoring `sign`, for equality
 const signlessKey = (from: Gathered) => {
 	const fields: Record<string, unknown> = nullObject()
-	for (const name of Object.keys(from.fields).sort()) {
+	for (const name of keys(from.fields).sort()) {
 		const field = comparableConfig(from.fields[name])
-		if (Object.keys(field).length) fields[name] = field
+		if (keys(field).length) fields[name] = field
 	}
 	return JSON.stringify([comparableConfig(from.config), fields])
 }
 
 const badRefError = () =>
-	new Error(
-		'[Elysia] Cookie schema `$ref` is unresolvable or ambiguous; use a model name or `$id` instead'
-	)
+	new Error('[Elysia] Cookie `$ref` is unresolvable or ambiguous')
 
 function foldConfig(into: Record<string, any>, config: any) {
 	for (const key in config) {
@@ -98,7 +103,7 @@ export function gatherCookieConfig(
 	const roots = [
 		routeSchema,
 		...(schemas ?? []).map((schema) => schema?.cookie).reverse()
-	].map((schema) => (typeof schema === 'string' ? models?.[schema] : schema))
+	].map((schema) => (isStr(schema) ? models?.[schema] : schema))
 
 	let findTargets: ReturnType<typeof refTargets> | undefined
 	const resolve = (name: string) =>
@@ -115,10 +120,10 @@ export function gatherCookieConfig(
 		path.add(schema)
 
 		const ref = schema.$ref
-		const targets = typeof ref === 'string' ? [...resolve(ref)] : [ref]
+		const targets = isStr(ref) ? [...resolve(ref)] : [ref]
 
 		if (
-			(typeof ref === 'string' && !targets.length) ||
+			(isStr(ref) && !targets.length) ||
 			schema.$dynamicRef !== undefined ||
 			schema.$recursiveRef !== undefined
 		)
@@ -129,7 +134,7 @@ export function gatherCookieConfig(
 			for (const name in schema.properties)
 				gather(schema.properties[name], into, name, new Set())
 		} else {
-			if (typeof ref !== 'string')
+			if (!isStr(ref))
 				(into.schemas ??= nullObject())[field] ??= schema
 			if (schema.config)
 				foldConfig((into.fields[field] ??= nullObject()), schema.config)
@@ -157,7 +162,7 @@ export function gatherCookieConfig(
 		} else gather(targets[0], into, field, path)
 
 		for (const key of compositionKeys)
-			if (Array.isArray(schema[key]))
+			if (isArray(schema[key]))
 				for (const member of schema[key])
 					gather(member, into, field, path)
 

@@ -316,14 +316,22 @@ describe('value-ops differential parity with typebox/value & typebox/compile', (
 					})
 				}
 			)
-			const val = {
-				a: '1',
-				good: { keep: 1, drop: 'no' },
-				bad: 'not-object'
-			}
+			const val = { a: '1', good: { keep: 1, drop: 'no' } }
 			expect(Ops.Clean(typedAp, structuredClone(val))).toEqual(
 				TBValue.Clean(typedAp, structuredClone(val))
 			)
+		})
+
+		// a request with a wrong entry is refused, not served without it
+		it('differs from TypeBox on a value that does not fit `additionalProperties`', () => {
+			const map = Type.Object(
+				{},
+				{ additionalProperties: Type.Object({ keep: Type.Number() }) }
+			)
+			const value = { bad: 'not-object' }
+
+			expect(TBValue.Clean(map, { ...value })).toEqual({})
+			expect(Ops.Clean(map, value)).toEqual(value)
 		})
 
 		it('handles patternProperties (Record), Tuple excess slicing, Union, Cyclic, and allOf with unevaluatedProperties', () => {
@@ -451,6 +459,27 @@ describe('value-ops differential parity with typebox/value & typebox/compile', (
 			expect(Ops.Default(closedMemberDefaults, {})).toEqual(
 				TBValue.Default(closedMemberDefaults, {})
 			)
+		})
+
+		it('cleans one value by the `$defs` around it', () => {
+			const box = Type.Union([Type.Ref('Item'), Type.Null()])
+			const scoped = (key: string) => ({
+				$defs: {
+					Box: box,
+					Item: Type.Object({ [key]: Type.String() })
+				},
+				$ref: 'Box'
+			})
+			const both = Type.Object({
+				left: Type.Unsafe(scoped('left')),
+				right: Type.Unsafe(scoped('right'))
+			})
+			const shared = { left: 'L', right: 'R' }
+
+			expect(Ops.Clean(both, { left: shared, right: shared })).toEqual({
+				left: { left: 'L' },
+				right: { right: 'R' }
+			})
 		})
 	})
 

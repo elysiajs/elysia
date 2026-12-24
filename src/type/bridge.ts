@@ -61,27 +61,13 @@ let live: TypeboxModule | undefined
 let loader: (() => void) | undefined
 let isUsedCheck: (() => boolean) | undefined
 
-function clearOptional() {
-	expectedForSchema = () => undefined
-	gatherCookieConfig =
-		findSchemaError =
-		collapseCoercionErrors =
-		snapshotSchema =
-		snapshotHookSchemas =
-		getQueryParseChannels =
-		schemaMediaKind =
-		isMaybeEmptySchema =
-			undefined
-	warmTypebox = () => {}
-	preloadTypebox = () => undefined
-}
+const noop = () => {}
 
 function tryLoad(): TypeboxModule | undefined {
 	if (!live && loader) {
 		const fn = loader
 		loader = undefined
 		fn()
-		if (!live) clearOptional()
 	}
 
 	return live
@@ -91,7 +77,7 @@ function ensure() {
 	const m = tryLoad()
 	if (!m)
 		throw new Error(
-			"Typebox module isn't initialized. Call `setupTypebox` from 'elysia' before the app handles requests: 'elysia/base' skips the automatic registration, and a bundler drops it when `t` is never read. `aot(entry)` removes TypeBox when no route needs it, build with `strip: false` to call `Validator.create` yourself."
+			"Typebox module isn't initialized. Call setupTypebox or build with strip: false."
 		)
 
 	return m
@@ -137,7 +123,7 @@ export let createTypeBoxValidator: typeof createTypeBoxValidatorType = stub(
 export let coercesForSlot: typeof coercesForSlotType = stub('coercesForSlot')
 export let compileMultiTypeBoxMember: typeof compileMultiTypeBoxMemberType =
 	stub('compileMultiTypeBoxMember')
-export let expectedForSchema: typeof expectedForSchemaType = () => undefined
+export let expectedForSchema: typeof expectedForSchemaType = noop as any
 export let gatherCookieConfig: typeof gatherCookieConfigType | undefined
 export let findSchemaError: typeof findSchemaErrorType | undefined
 export let collapseCoercionErrors: typeof collapseCoercionErrorsType | undefined
@@ -146,13 +132,13 @@ export let snapshotHookSchemas: typeof snapshotHookSchemasType | undefined
 export let getQueryParseChannels: typeof getQueryParseChannelsType | undefined
 export let schemaMediaKind: typeof schemaMediaKindType | undefined
 export let isMaybeEmptySchema: typeof isMaybeEmptySchemaType | undefined
-export let clearTypeboxCaches: () => void = () => {}
+export let clearTypeboxCaches: () => void = noop
 
 export let Ref: typeof RefType = stub('Ref')
 export let Check: typeof CheckType = stub('Check')
 export let Errors: typeof ErrorsType = stub('Errors')
 export let warmTypebox: () => void = stub('warmTypebox')
-export let preloadTypebox: () => Promise<void> | undefined = () => undefined
+export let preloadTypebox: () => Promise<void> | undefined = noop as () => undefined
 
 export const isBridgeLive = () => live !== undefined
 
@@ -166,7 +152,22 @@ export function registerTypeboxLoader(
 ) {
 	if (live) return
 
-	loader = fn
+	loader = () => {
+		fn()
+		if (!live) {
+			expectedForSchema = preloadTypebox = noop as any
+			warmTypebox = noop
+			gatherCookieConfig =
+				findSchemaError =
+				collapseCoercionErrors =
+				snapshotSchema =
+				snapshotHookSchemas =
+				getQueryParseChannels =
+				schemaMediaKind =
+				isMaybeEmptySchema =
+					undefined
+		}
+	}
 	isUsedCheck = isUsed
 
 	const resolveSnapshot = () => {
@@ -217,25 +218,26 @@ export function useTypebox(mod: TypeboxModule) {
 	live = mod
 	loader = undefined
 	isUsedCheck = undefined
-
-	Compile = mod.Compile
-	Decode = mod.Decode
-	createTypeBoxValidator = mod.createTypeBoxValidator
-	coercesForSlot = mod.coercesForSlot
-	compileMultiTypeBoxMember = mod.compileMultiTypeBoxMember
-	expectedForSchema = mod.expectedForSchema
-	gatherCookieConfig = mod.gatherCookieConfig
-	findSchemaError = mod.findSchemaError
-	collapseCoercionErrors = mod.collapseCoercionErrors
-	snapshotSchema = mod.snapshotSchema
-	snapshotHookSchemas = mod.snapshotHookSchemas
-	getQueryParseChannels = mod.getQueryParseChannels
-	schemaMediaKind = mod.schemaMediaKind
-	isMaybeEmptySchema = mod.isMaybeEmptySchema
-	clearTypeboxCaches = mod.clearTypeboxCaches
-	Ref = mod.Ref
-	Check = mod.Check
-	Errors = mod.Errors
-	warmTypebox = mod.warmTypebox
-	preloadTypebox = mod.preloadTypebox
+	;({
+		Compile,
+		Decode,
+		createTypeBoxValidator,
+		coercesForSlot,
+		compileMultiTypeBoxMember,
+		expectedForSchema,
+		gatherCookieConfig,
+		findSchemaError,
+		collapseCoercionErrors,
+		snapshotSchema,
+		snapshotHookSchemas,
+		getQueryParseChannels,
+		schemaMediaKind,
+		isMaybeEmptySchema,
+		clearTypeboxCaches,
+		Ref,
+		Check,
+		Errors,
+		warmTypebox,
+		preloadTypebox
+	} = mod)
 }

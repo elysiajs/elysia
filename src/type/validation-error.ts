@@ -1,4 +1,6 @@
+import { isArray, isStr } from '../utils'
 import { primitiveElysiaTypes } from './constants'
+import { isObj } from './shared'
 
 function walkComposition(
 	schema: any,
@@ -6,7 +8,7 @@ function walkComposition(
 	seen: WeakSet<object> = new WeakSet()
 ): unknown {
 	if (parts.length === 0) return schema
-	if (!schema || typeof schema !== 'object' || seen.has(schema)) return
+	if (!isObj(schema) || seen.has(schema)) return
 
 	seen.add(schema)
 
@@ -14,7 +16,7 @@ function walkComposition(
 		const branches: any[] | undefined =
 			schema.anyOf ?? schema.oneOf ?? schema.allOf
 
-		if (Array.isArray(branches)) {
+		if (isArray(branches)) {
 			for (let i = 0; i < branches.length; i++) {
 				const result = walkComposition(branches[i], parts, seen)
 				if (result !== undefined) return result
@@ -25,10 +27,7 @@ function walkComposition(
 		if (schema.properties?.[head])
 			return walkComposition(schema.properties[head], rest, seen)
 
-		if (
-			schema.additionalProperties &&
-			typeof schema.additionalProperties === 'object'
-		)
+		if (isObj(schema.additionalProperties))
 			return walkComposition(schema.additionalProperties, rest, seen)
 
 		if (schema.items) return walkComposition(schema.items, rest, seen)
@@ -65,7 +64,7 @@ export function findSchemaError(schema: unknown, firstIssue: any): unknown {
 			? firstIssue.params?.requiredProperties
 			: undefined
 
-	if (Array.isArray(missing))
+	if (isArray(missing))
 		for (const key of missing)
 			if (sub.properties[key]?.error !== undefined) {
 				sub = sub.properties[key]
@@ -87,8 +86,8 @@ export function collapseCoercionErrors(schema: unknown, errors: any[]) {
 		const path = e?.instancePath
 
 		if (
-			typeof path !== 'string' ||
-			typeof e?.schemaPath !== 'string' ||
+			!isStr(path) ||
+			!isStr(e?.schemaPath) ||
 			(e.keyword !== 'anyOf' && !e.schemaPath.includes('/anyOf'))
 		) {
 			out?.push(e)

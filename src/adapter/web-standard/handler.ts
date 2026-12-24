@@ -6,6 +6,7 @@ import {
 	hget,
 	hput,
 	isImmutableFileStatus,
+	isNullBodyStatus,
 	materializeSetHeaders,
 	toWebBody
 } from '../utils'
@@ -15,8 +16,12 @@ import type { ElysiaFile } from '../../universal/file'
 import { defaultHeaders, isBun, isElysiaFile } from '../../constants'
 import { Cookie } from '../../cookie/cookie'
 import {
+	dropBody,
 	ELYSIA_TO_FORM_DATA,
 	EmptyObject,
+	entries,
+	getPrototypeOf,
+	isArray,
 	isNotEmpty,
 	isThenable,
 	list
@@ -116,7 +121,7 @@ function mapByTag(
 	if (typeof response === 'number' || typeof response === 'boolean')
 		return new Response(response + '', activeSet as ResponseInit)
 
-	const proto = Object.getPrototypeOf(response)
+	const proto = getPrototypeOf(response)
 	if (isPlainJSON(response, proto))
 		return Response.json(response, activeSet as ResponseInit)
 
@@ -212,11 +217,14 @@ function mapResponseWithSet(
 	// instead of a 500, a returned `status()` carries its own status
 	if (
 		!isBun &&
-		(set.status === 204 || set.status === 304 || set.status === 205) &&
+		isNullBodyStatus(set.status) &&
 		!(response instanceof Response) &&
 		!(response instanceof ElysiaStatus)
-	)
+	) {
+		dropBody(response)
+
 		return new Response(null, set as ResponseInit)
+	}
 
 	return mapByTag(response, set, request, owned, true)
 }
@@ -230,44 +238,37 @@ function withStatus(
 	// each member read once and in this order, as the slow lane reads them
 	const status = response.status
 	const extra = response.headers
-	if (set) set.status = status
-	else {
+	const body = response.response
+
+	if (!set && isBun && !extra) {
 		// Bun: a bare string, plain object, or array needs no header record
-		if (isBun && !extra) {
-			const body = response.response
-			if (typeof body === 'string') return new Response(body, { status })
-			if (
-				body !== null &&
-				typeof body === 'object' &&
-				isPlainJSON(body, Object.getPrototypeOf(body))
-			)
-				return Response.json(body, { status })
-
-			return mapResponseWithSet(
-				body,
-				{ status, headers: new EmptyObject() } as Context['set'],
-				request,
-				owned
-			)
-		}
-
-		set = { status, headers: new EmptyObject() } as Context['set']
+		if (typeof body === 'string') return new Response(body, { status })
+		if (
+			body !== null &&
+			typeof body === 'object' &&
+			isPlainJSON(body, getPrototypeOf(body))
+		)
+			return Response.json(body, { status })
 	}
+
+	if (set) set.status = status
+	else set = { status, headers: new EmptyObject() } as Context['set']
 
 	if (extra) {
 		const headers = materializeSetHeaders(set)
-		for (const [key, value] of Object.entries(extra))
-			if (key.toLowerCase() !== 'set-cookie')
-				hput(headers, key.toLowerCase(), value)
+		for (const [key, value] of entries(extra)) {
+			const k = key.toLowerCase()
+			if (k !== 'set-cookie') hput(headers, k, value)
 			else if (headers instanceof Headers)
 				for (const cookie of list(value)) headers.append(key, cookie)
 			else
 				headers['set-cookie'] = headers['set-cookie']
 					? list(headers['set-cookie']).concat(value)
 					: value
+		}
 	}
 
-	return mapResponseWithSet(response.response, set, request, owned)
+	return mapResponseWithSet(body, set, request, owned)
 }
 
 export function mapResponse(
@@ -391,7 +392,7 @@ function mapFallback(
 
 	// custom class with an array-like value
 	// eg. Bun.sql`` result
-	if (Array.isArray(response))
+	if (isArray(response))
 		return Response.json(response, activeSet as ResponseInit) as any
 
 	// @ts-expect-error

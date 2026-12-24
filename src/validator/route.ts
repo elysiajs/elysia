@@ -26,11 +26,11 @@ function pickMerge<K extends keyof RouteSchema>(
 ): NonNullable<RouteSchema[K]>[] | undefined {
 	if (!schemas) return
 
-	const result: NonNullable<RouteSchema[K]>[] = []
+	let result: NonNullable<RouteSchema[K]>[] | undefined
 
 	for (let i = 0; i < schemas.length; i++) {
 		const v = schemas[i][key]
-		if (v) result.push(v)
+		if (v) (result ??= []).push(v)
 	}
 
 	return result

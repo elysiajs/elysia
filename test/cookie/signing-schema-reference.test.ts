@@ -246,7 +246,8 @@ async function expectSigning(app: App, declared = true) {
 	if (declared) await expect(genuine.text()).resolves.toBe('admin')
 }
 
-const ambiguous = /`\$ref` is unresolvable or ambiguous/
+const ambiguous =
+	/`\$ref` is unresolvable or ambiguous|\$(dynamic|recursive)Ref isn't supported/
 
 // exact-mirror warns about the references it can't mirror either
 const expectUnfollowable = (app: App) => {

@@ -10,7 +10,14 @@ import {
 	ReadonlyObject,
 	Required
 } from '../typebox-type'
-import { compositionKeys } from '../../utils'
+import {
+	compositionKeys,
+	create,
+	defineProperty,
+	getPrototypeOf,
+	isArray
+} from '../../utils'
+import { isObj, ownDescriptors } from '../shared'
 
 // holds what cookie signing reads: `config`, `$ref` or a deferred action
 const mayCarryCookieConfig = (
@@ -18,7 +25,7 @@ const mayCarryCookieConfig = (
 	isProperty = false,
 	seen = new Set<unknown>()
 ): boolean => {
-	if (!schema || typeof schema !== 'object' || seen.has(schema)) return false
+	if (!isObj(schema) || seen.has(schema)) return false
 	seen.add(schema)
 
 	if (
@@ -29,7 +36,7 @@ const mayCarryCookieConfig = (
 		return true
 
 	for (const key of compositionKeys)
-		if (Array.isArray(schema[key]))
+		if (isArray(schema[key]))
 			for (const member of schema[key])
 				if (mayCarryCookieConfig(member, isProperty, seen)) return true
 
@@ -42,19 +49,16 @@ const mayCarryCookieConfig = (
 }
 
 const withSources = (schema: any, sources: unknown[]): any =>
-	Object.defineProperty(
-		Object.create(
-			Object.getPrototypeOf(schema),
-			Object.getOwnPropertyDescriptors(schema)
-		),
+	defineProperty(
+		create(getPrototypeOf(schema), ownDescriptors(schema)),
 		'~cookieFrom',
 		{ value: sources, writable: true, configurable: true }
 	)
 
 // its members are known once the `t.Ref` in it resolves
 const isPending = (type: any): boolean => {
-	if (!type || typeof type !== 'object') return false
-	if (Array.isArray(type)) return type.some(isPending)
+	if (!isObj(type)) return false
+	if (isArray(type)) return type.some(isPending)
 
 	return (
 		type['~kind'] === 'Deferred' ||
@@ -72,7 +76,7 @@ function defer(action: string, parameters: any[], options: unknown) {
 
 	return Deferred(
 		action,
-		(action === 'Pick' || action === 'Omit') && Array.isArray(keys)
+		(action === 'Pick' || action === 'Omit') && isArray(keys)
 			? [type, Union(keys.map((key) => Literal(key)))]
 			: parameters,
 		options ?? {}

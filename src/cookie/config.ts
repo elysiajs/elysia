@@ -1,4 +1,4 @@
-import { nullObject } from '../utils'
+import { hasOwn, isArray, isStr, keys, nullObject } from '../utils'
 import { getReconstruct } from '../compile/aot'
 import { gatherCookieConfig } from '../type/bridge'
 import type { AnySchema } from '../type'
@@ -23,21 +23,21 @@ export interface CompiledCookieConfig {
 	// a codec field's `~codec.encode`: the value is set decoded, sent encoded
 	encode?: Record<string, (value: unknown) => unknown>
 	fields: Record<string, FieldCookieConfig>
-	globalSign: true | string[] | undefined
-	globalSignSet?: Set<string>
+	globalSign: true | Set<string> | undefined
 	globalSecrets: string | null | (string | null)[] | undefined
 	hasSign: boolean
 	verify: 'lazy' | 'eager'
 	legacySignature: boolean
 }
 
-function getAttributes(source: Partial<BaseCookie> | undefined) {
-	if (!source) return
-
-	let out: Record<string, unknown> | undefined
-
-	for (const key of COOKIE_ATTRIBUTE_KEYS)
-		if (Object.hasOwn(source, key)) (out ??= nullObject())[key] = source[key]
+function getAttributes(
+	source: Partial<BaseCookie> | undefined,
+	out?: Record<string, unknown>
+) {
+	if (source)
+		for (const key of COOKIE_ATTRIBUTE_KEYS)
+			if (hasOwn(source, key))
+				(out ??= nullObject())[key] = source[key]
 
 	return out as Partial<BaseCookie> | undefined
 }
@@ -46,10 +46,7 @@ function getAttributes(source: Partial<BaseCookie> | undefined) {
 // reproduce — treat it as absent so signing fails loudly
 const hasUsableSecret = (
 	secrets: string | null | (string | null)[] | undefined
-) =>
-	Array.isArray(secrets)
-		? secrets.some((s) => !!s?.trim())
-		: !!secrets?.trim()
+) => (isArray(secrets) ? secrets.some((s) => s?.trim()) : !!secrets?.trim())
 
 export function compileCookieConfig(
 	routeSchema: AnySchema | string | undefined,
@@ -71,7 +68,7 @@ export function compileCookieConfig(
 		encode = gathered.encode
 	} else {
 		const schema = (
-			typeof routeSchema === 'string' ? models?.[routeSchema] : routeSchema
+			isStr(routeSchema) ? models?.[routeSchema] : routeSchema
 		) as any
 		routeConfig = schema?.config ?? nullObject()
 		fieldConfigs = nullObject()
@@ -82,28 +79,20 @@ export function compileCookieConfig(
 			}
 	}
 
-	const appAttributes = getAttributes(appConfig)
-	const routeAttributes = getAttributes(routeConfig)
-
 	const defaults: Partial<BaseCookie> =
-		appAttributes && routeAttributes
-			? {
-					...appAttributes,
-					...routeAttributes
-				}
-			: (appAttributes ?? routeAttributes ?? nullObject())
+		getAttributes(routeConfig, getAttributes(appConfig)) ?? nullObject()
 
 	if (!defaults.path) defaults.path = '/'
 
 	const rawSign = routeConfig.sign ?? appConfig?.sign
-	const globalSign: true | string[] | undefined =
+	const globalSign: true | Set<string> | undefined =
 		rawSign === undefined || rawSign === true
 			? rawSign
-			: Array.isArray(rawSign)
+			: isArray(rawSign)
 				? rawSign.length
-					? rawSign
+					? new Set(rawSign)
 					: undefined
-				: [rawSign]
+				: new Set([rawSign])
 
 	const globalSecrets =
 		routeConfig.secrets !== undefined
@@ -112,7 +101,7 @@ export function compileCookieConfig(
 
 	const fields: Record<string, FieldCookieConfig> = nullObject()
 
-	let hasSign = false
+	let hasSign = globalSign !== undefined
 	for (const name in fieldConfigs) {
 		const config = fieldConfigs[name]
 
@@ -133,22 +122,14 @@ export function compileCookieConfig(
 		}
 	}
 
-	if (globalSign !== undefined) hasSign = true
-
 	if (hasSign) {
-		const hasGlobal = hasUsableSecret(globalSecrets)
-		if (globalSign !== undefined && !hasGlobal) {
-			const owned = new Set<string>()
-			for (const name in fields)
-				if (hasUsableSecret(fields[name].secrets)) owned.add(name)
-
-			const targets =
-				globalSign === true ? Object.keys(fields) : globalSign
-			if (
-				(globalSign === true && !targets.length) ||
-				targets.some((n) => !owned.has(n))
-			)
+		if (globalSign !== undefined && !hasUsableSecret(globalSecrets)) {
+			const targets = globalSign === true ? keys(fields) : globalSign
+			if (globalSign === true && !(targets as string[]).length)
 				throw InvalidCookie.secret()
+			for (const n of targets)
+				if (!hasUsableSecret(fields[n]?.secrets))
+					throw InvalidCookie.secret()
 		}
 
 		for (const name in fields)
@@ -164,9 +145,6 @@ export function compileCookieConfig(
 		encode,
 		fields,
 		globalSign,
-		globalSignSet: Array.isArray(globalSign)
-			? new Set(globalSign)
-			: undefined,
 		globalSecrets,
 		hasSign,
 		verify: appConfig?.verify ?? 'lazy',
@@ -181,43 +159,28 @@ export const acceptsLegacySignature = (
 	config: CompiledCookieConfig
 ) => config.fields[name]?.legacySignature ?? config.legacySignature
 
+const hasGlobalSign = (name: string, config: CompiledCookieConfig) =>
+	config.globalSign === true || !!config.globalSign?.has(name)
+
 export const isDeclaredSigned = (name: string, config: CompiledCookieConfig) =>
-	!!(
-		config.fields[name]?.sign ||
-		config.globalSign === true ||
-		config.globalSignSet?.has(name)
-	)
+	!!config.fields[name]?.sign || hasGlobalSign(name, config)
 
 export function resolveSignSecrets(
 	name: string,
-	config: CompiledCookieConfig
+	config: CompiledCookieConfig,
+	forWrite?: 1
 ): CompiledCookieConfig['globalSecrets'] | undefined {
 	const field = config.fields[name]
-	if (field?.sign) return field.secrets ?? config.globalSecrets
+	const isField = field?.sign
+	if (!isField && !hasGlobalSign(name, config)) return
 
-	if (config.globalSign === true || config.globalSignSet?.has(name))
-		// declared signed with no usable secret: an empty one verifies nothing,
-		// so a read rejects where an unset secret (reads as unsigned) or a
-		// `null`-only rotation (accepts unsigned) would pass the client's value
-		return hasUsableSecret(config.globalSecrets) ? config.globalSecrets : ''
-}
+	const secrets = isField
+		? (field.secrets ?? config.globalSecrets)
+		: config.globalSecrets
+	if (forWrite && secrets === undefined) throw InvalidCookie.secret()
 
-export function isCookieSigned(
-	name: string,
-	config: CompiledCookieConfig
-):
-	| { signed: true; secrets: string | null | (string | null)[] }
-	| { signed: false } {
-	const secrets = resolveSignSecrets(name, config)
-	if (
-		secrets !== undefined &&
-		// no secret set at all resolves to an empty one for reads: a write
-		// still throws below
-		(config.fields[name]?.sign || config.globalSecrets !== undefined)
-	)
-		return { signed: true, secrets }
-
-	if (isDeclaredSigned(name, config)) throw InvalidCookie.secret()
-
-	return { signed: false }
+	// declared signed with no usable secret: an empty one verifies nothing,
+	// so a read rejects where an unset secret (reads as unsigned) or a
+	// `null`-only rotation (accepts unsigned) would pass the client's value
+	return isField || hasUsableSecret(secrets) ? secrets : ''
 }

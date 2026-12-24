@@ -34,6 +34,12 @@ const handlers: Record<string, string> = {
 		})
 		return 'ok'
 	}`,
+	commented: `({ defer }) => {
+		defer(/* access log */ ({ query, headers, body, route, path }) =>
+			log({ query, headers, body, route, path })
+		)
+		return 'ok'
+	}`,
 	'function expression': `({ defer }) => {
 		defer(function (c) { log(c) })
 		return 'ok'
@@ -57,6 +63,9 @@ const handlers: Record<string, string> = {
 		return 'ok'
 	}`
 }
+
+// callbacks whose source names the body
+const readsBody = ['hook', 'destructured', 'async', 'commented']
 
 describe('defer callback', () => {
 	const app = new Elysia().post(
@@ -89,7 +98,7 @@ describe('defer callback', () => {
 	}
 
 	it.each(['hook', ...Object.keys(handlers)])(
-		'gets the whole context, %s',
+		'gets the context, %s',
 		async (name) => {
 			const path = `/${name.replaceAll(' ', '-')}`
 
@@ -98,7 +107,7 @@ describe('defer callback', () => {
 				expect(await send(`${path}/1`)).toEqual({
 					a: '1',
 					user: 'u',
-					body: { b: 2 },
+					body: readsBody.includes(name) ? { b: 2 } : undefined,
 					route: `${path}/:id`,
 					path: `${path}/1`
 				})
@@ -120,6 +129,32 @@ describe('defer callback', () => {
 		)
 
 		expect(await response.text()).toBe('raw')
+	})
+
+	// a logger in one hook would refuse, or answer, requests on every route
+	it('never makes a request fail', async () => {
+		const app = new Elysia({ cookie: { secrets: 'k', sign: ['session'] } })
+			.onBeforeHandle(({ defer }) => defer(log))
+			.post('/webhook', ({ request }) => request.text())
+			.post('/ignores-body', () => 'ok')
+
+		const send = async (path: string, headers = {}) => {
+			const response = await app.handle(
+				new Request(`http://localhost${path}`, {
+					method: 'POST',
+					headers: { 'content-type': 'application/json', ...headers },
+					body: '{oops'
+				})
+			)
+
+			return [response.status, await response.text()]
+		}
+
+		expect(await send('/webhook')).toEqual([200, '{oops'])
+		expect(await send('/ignores-body')).toEqual([200, 'ok'])
+		expect(
+			await send('/ignores-body', { cookie: 'session=forged' })
+		).toEqual([200, 'ok'])
 	})
 
 	it('counts only what an inline arrow reads', () => {

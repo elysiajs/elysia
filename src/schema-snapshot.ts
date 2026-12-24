@@ -1,11 +1,29 @@
-import { isPureRefinement, pureRefine } from './type/shared'
+import {
+	defineHidden,
+	isFrozen,
+	isObj,
+	isPureRefinement,
+	ownNames,
+	ownSymbols,
+	pureRefine,
+	touchCache
+} from './type/shared'
 import { env } from './universal'
 import {
+	assign,
 	assignOwn,
+	create,
+	defineProperty,
 	evictOldestHalf,
+	freeze as freezeObj,
+	getOwnPropertyDescriptor,
+	getPrototypeOf,
+	isArray,
 	isEmpty,
+	isFn,
 	isRecordNumber,
-	isSingleSchema
+	isSingleSchema,
+	keys as keysOf
 } from './utils'
 
 const modelSnapshots = new WeakMap<object, object>()
@@ -25,10 +43,7 @@ const INTERN_LIMIT = 1024
 
 function internGet(key: string) {
 	const shared = interned.get(key)
-	if (shared !== undefined && interned.size >= INTERN_LIMIT) {
-		interned.delete(key)
-		interned.set(key, shared)
-	}
+	if (shared !== undefined) touchCache(interned, key, shared, INTERN_LIMIT)
 	return shared
 }
 
@@ -63,14 +78,14 @@ function isClonableProto(proto: object | null): boolean {
 
 	let clonable = true
 
-	for (const key of Object.getOwnPropertyNames(proto))
+	for (const key of ownNames(proto))
 		if (!schemaProtoMarkers.has(key)) {
 			clonable = false
 			break
 		}
 
-	if (clonable && Object.getOwnPropertySymbols(proto).length) clonable = false
-	if (clonable) clonable = isClonableProto(Object.getPrototypeOf(proto))
+	if (clonable && ownSymbols(proto).length) clonable = false
+	if (clonable) clonable = isClonableProto(getPrototypeOf(proto))
 
 	clonableProtos.set(proto, clonable)
 
@@ -80,19 +95,16 @@ function isClonableProto(proto: object | null): boolean {
 function isImmutableNode(value: object) {
 	const memo = immutableNodes.get(value)
 	if (memo !== undefined) return memo
-	if (!Object.isFrozen(value)) return false
+	if (!isFrozen(value)) return false
 
 	let immutable = true
 
 	for (const key of Reflect.ownKeys(value)) {
-		const descriptor = Object.getOwnPropertyDescriptor(value, key)!
+		const descriptor = getOwnPropertyDescriptor(value, key)!
 
 		// an accessor may answer differently on every read, and an object value
 		// stays mutable behind the frozen node holding it
-		if (
-			!('value' in descriptor) ||
-			(descriptor.value !== null && typeof descriptor.value === 'object')
-		) {
+		if (!('value' in descriptor) || isObj(descriptor.value)) {
 			immutable = false
 			break
 		}
@@ -108,7 +120,7 @@ function copyMarker(marker: any, copies: Map<object, object>) {
 	if (!out)
 		copies.set(
 			marker,
-			(out = Array.isArray(marker)
+			(out = isArray(marker)
 				? marker.map((refinement) => {
 						const copy = { ...refinement }
 						if (isPureRefinement(refinement))
@@ -129,12 +141,12 @@ function deepCloneSchema(
 	copies: Map<object, object>,
 	canShare = true
 ) {
-	if (value === null || typeof value !== 'object') return value
+	if (!isObj(value)) return value
 
 	const cached = seen?.get(value)
 	if (cached) return cached
 
-	if (Array.isArray(value)) {
+	if (isArray(value)) {
 		const out: any[] = []
 
 		seen ??= new Map()
@@ -143,7 +155,7 @@ function deepCloneSchema(
 		for (let i = 0; i < value.length; i++)
 			out[i] = deepCloneSchema(value[i], freeze, seen, copies)
 
-		return freeze ? Object.freeze(out) : out
+		return freeze ? freezeObj(out) : out
 	}
 
 	// a nested `.model()` clone is copied from its source as registered: the
@@ -165,18 +177,18 @@ function deepCloneSchema(
 
 	if (canShare && isImmutableNode(value)) return value
 
-	const proto = Object.getPrototypeOf(value)
+	const proto = getPrototypeOf(value)
 	if (!isClonableProto(proto)) return value
 
-	const out: Record<keyof any, any> = Object.create(proto)
+	const out: Record<keyof any, any> = create(proto)
 
 	seen ??= new Map()
 	seen.set(value, out)
 
-	const keys = Object.getOwnPropertyNames(value)
+	const keys = ownNames(value)
 
 	// one length compare stands in for a `propertyIsEnumerable` call per key
-	const allEnumerable = Object.keys(value).length === keys.length
+	const allEnumerable = keysOf(value).length === keys.length
 
 	for (let i = 0; i < keys.length; i++) {
 		const key = keys[i]!
@@ -186,19 +198,15 @@ function deepCloneSchema(
 		// reference, matching `copyNonEnumerable`, but `~cookieFrom` is cloned
 		// and `~refine` / `~codec` copied unfrozen
 		if (!allEnumerable && !isEnumerable.call(value, key)) {
-			Object.defineProperty(out, key, {
-				value:
-					key === '~cookieFrom'
-						? deepCloneSchema(property, freeze, seen, copies)
-						: (key === '~refine' || key === '~codec') &&
-							  property &&
-							  typeof property === 'object'
-							? copyMarker(property, copies)
-							: property,
-				enumerable: false,
-				writable: true,
-				configurable: true
-			})
+			defineHidden(
+				out,
+				key,
+				key === '~cookieFrom'
+					? deepCloneSchema(property, freeze, seen, copies)
+					: (key === '~refine' || key === '~codec') && isObj(property)
+						? copyMarker(property, copies)
+						: property
+			)
 
 			continue
 		}
@@ -209,23 +217,17 @@ function deepCloneSchema(
 		else out[key] = cloned
 	}
 
-	const symbols = Object.getOwnPropertySymbols(value)
+	const symbols = ownSymbols(value)
 	for (let i = 0; i < symbols.length; i++) {
 		const key = symbols[i]!
 		const property = value[key]
 
 		if (isEnumerable.call(value, key))
 			out[key] = deepCloneSchema(property, freeze, seen, copies)
-		else
-			Object.defineProperty(out, key, {
-				value: property,
-				enumerable: false,
-				writable: true,
-				configurable: true
-			})
+		else defineHidden(out, key, property)
 	}
 
-	return freeze ? Object.freeze(out) : out
+	return freeze ? freezeObj(out) : out
 }
 
 const refIds = new WeakMap<object | Function, number>()
@@ -244,7 +246,7 @@ interface FingerprintState {
 
 // symbol-keyed members can't be keyed structurally, a node holding one opts out of sharing
 const byRefKey = (value: any, state: FingerprintState): string =>
-	value !== null && (typeof value === 'object' || typeof value === 'function')
+	isObj(value) || isFn(value)
 		? refKey(value)
 		: fingerprint(value, undefined, state)
 
@@ -289,7 +291,7 @@ function fingerprint(
 	const backReference = seen?.get(value)
 	if (backReference !== undefined) return 'b' + backReference + ';'
 
-	if (Array.isArray(value)) {
+	if (isArray(value)) {
 		seen ??= new Map()
 		seen.set(value, seen.size)
 
@@ -302,7 +304,7 @@ function fingerprint(
 
 	if (canShare && isImmutableNode(value)) return refKey(value)
 
-	const proto = Object.getPrototypeOf(value)
+	const proto = getPrototypeOf(value)
 	if (!isClonableProto(proto)) return refKey(value)
 
 	seen ??= new Map()
@@ -317,8 +319,8 @@ function fingerprint(
 				? 'q;'
 				: refKey(proto))
 
-	const keys = Object.getOwnPropertyNames(value)
-	const allEnumerable = Object.keys(value).length === keys.length
+	const keys = ownNames(value)
+	const allEnumerable = keysOf(value).length === keys.length
 
 	for (let i = 0; i < keys.length; i++) {
 		const key = keys[i]!
@@ -335,7 +337,7 @@ function fingerprint(
 				: (hidden ? '~' : '=') + fingerprint(property, seen, state)
 	}
 
-	if (Object.getOwnPropertySymbols(value).length) state.bail = true
+	if (ownSymbols(value).length) state.bail = true
 
 	return out + '};'
 }
@@ -357,7 +359,7 @@ function cloneOrWarn(object: object, freeze: boolean): object | undefined {
  * model's clone must not pass on its `$id`
  */
 export function snapshotSchema<T>(schema: T, name?: string): T {
-	if (schema === null || typeof schema !== 'object') return schema
+	if (!isObj(schema)) return schema
 
 	const object = schema as unknown as object
 
@@ -379,7 +381,7 @@ export function snapshotSchema<T>(schema: T, name?: string): T {
 		return cloned as T
 	}
 
-	if (produced.has(object) && !Object.isFrozen(object)) return schema
+	if (produced.has(object) && !isFrozen(object)) return schema
 
 	const existing = modelSnapshots.get(object)
 	if (existing) return existing as T
@@ -397,7 +399,7 @@ const refineMemo = new WeakMap<object, boolean>()
 
 // any keyword, like `collectRefinements` reaches `$defs` or `prefixItems`
 function hasRefine(schema: any, seen = new WeakSet<object>()) {
-	if (!schema || typeof schema !== 'object' || seen.has(schema)) return false
+	if (!isObj(schema) || seen.has(schema)) return false
 	seen.add(schema)
 
 	if (schema['~refine']) return true
@@ -408,8 +410,7 @@ function hasRefine(schema: any, seen = new WeakSet<object>()) {
 
 // a direct validator's schema is the caller's, a route's is already a snapshot
 export function ownSchema<T>(schema: T): T {
-	if (schema === null || typeof schema !== 'object' || produced.has(schema))
-		return schema
+	if (!isObj(schema) || produced.has(schema)) return schema
 
 	let needed = refineMemo.get(schema)
 	if (needed === undefined)
@@ -427,7 +428,7 @@ function internSchema<T>(
 	intern: boolean,
 	models: ModelScope | undefined
 ): T {
-	if (schema === null || typeof schema !== 'object') return schema
+	if (!isObj(schema)) return schema
 
 	const object = schema as unknown as object
 	if ('~standard' in object) return schema
@@ -525,7 +526,7 @@ function snapshotSlots(
 				for (const status in response) {
 					const schema = internSchema(response[status], intern, models)
 
-					Object.defineProperty(next, status, {
+					defineProperty(next, status, {
 						value: schema,
 						enumerable: true
 					})
@@ -538,7 +539,7 @@ function snapshotSlots(
 					else next = shared
 				}
 
-				target.response = Object.freeze(next)
+				target.response = freezeObj(next)
 			} else target.response = internSchema(response, intern, models)
 		} else target.response = internSchema(response, intern, models)
 	}
@@ -559,7 +560,7 @@ export function snapshotHookSchemas<T extends Record<string, any> | undefined>(
 
 	if (
 		!needsCopy &&
-		!(Array.isArray(schemas) && schemas.some((e) => e && hasSlot(e)))
+		!(isArray(schemas) && schemas.some((e) => e && hasSlot(e)))
 	)
 		return hook
 
@@ -568,19 +569,16 @@ export function snapshotHookSchemas<T extends Record<string, any> | undefined>(
 	const scope = models && { table: models }
 
 	const copyWithSlots = (entry: Record<string, any>) => {
-		const out = Object.assign(
-			Object.create(Object.getPrototypeOf(entry)),
-			entry
-		)
+		const out = assign(create(getPrototypeOf(entry)), entry)
 		snapshotSlots(out, intern, scope)
 		return out
 	}
 
 	const copy = copyWithSlots(hook)
 
-	if (Array.isArray(schemas))
+	if (isArray(schemas))
 		copy.schemas = schemas.map((entry) =>
-			entry && typeof entry === 'object' ? copyWithSlots(entry) : entry
+			isObj(entry) ? copyWithSlots(entry) : entry
 		)
 
 	return copy as T

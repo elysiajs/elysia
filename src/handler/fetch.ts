@@ -15,14 +15,12 @@ import {
 } from './utils'
 
 import { createContext, type Context } from '../context'
-import { parseQueryFromURL } from '../parse-query'
-import { mapCompactResponse } from '../adapter/web-standard/handler'
 import { origin } from '../constants'
 import { createErrorHandler, maskedResponse, signFailed } from './error'
 import { compileCookieConfig } from '../cookie/config'
 import { signCookieValues } from '../cookie/utils'
 import {
-	isContextFree,
+	isFn,
 	flattenChain,
 	frozenRootOf,
 	nullObject,
@@ -31,24 +29,15 @@ import {
 	extractPath
 } from '../utils'
 import { handleSet, hput, materializeSetHeaders } from '../adapter/utils'
-import {
-	InternalServerError,
-	NotFound,
-	ParseError,
-	PROBLEM_JSON
-} from '../error'
+import { InternalServerError, NotFound, PROBLEM_JSON } from '../error'
 
-import type {
-	AppHook,
-	CompiledHandler,
-	LightRoute,
-	MaybePromise
-} from '../types'
+import type { AppHook, CompiledHandler, MaybePromise } from '../types'
 import type {
 	WSAfterResponse,
 	WSMatcher,
 	WSUpgradeHandler
 } from '../ws/types'
+import type { TraceCapability } from '../trace'
 import type { Server } from '../universal/server'
 
 // Default 404 that still emits `Elysia.headers` defaults / hook-set headers + cookies.
@@ -73,8 +62,7 @@ function decodeParams(params: Record<string, string>) {
 	for (const key in params) {
 		const value = params[key]
 		if (value.indexOf('%') !== -1)
-			params[key] =
-				decodeComponent(value.replace(/%(?=2f|5c)/gi, '%25')) ?? value
+			params[key] = decodeComponent(value.replace(/%(?=2f|5c)/gi, '%25'))
 	}
 
 	return params
@@ -208,21 +196,17 @@ function createWSMatcher(
 		const upgrade = request.headers.get('upgrade')
 		if (!upgrade || upgrade.toLowerCase() !== 'websocket') return
 
-		if (handler)
-			return dispatchResult(
-				(handler as WSUpgradeHandler)(context, afterResponse),
-				context,
-				handleError,
-				afterResponse
-			)
-
-		context.params =
-			path.indexOf('%') === -1
-				? found!.params
-				: decodeParams(found!.params)
+		if (found)
+			context.params =
+				path.indexOf('%') === -1
+					? found.params
+					: decodeParams(found.params)
 
 		return dispatchResult(
-			(found!.store as WSUpgradeHandler)(context, afterResponse),
+			((handler ?? found!.store) as WSUpgradeHandler)(
+				context,
+				afterResponse
+			),
 			context,
 			handleError,
 			afterResponse
@@ -412,80 +396,6 @@ function scheduleAfterResponse(
 	})
 }
 
-const simpleNotFound = (context: Context) => {
-	scheduleAfterResponse(context, 404)
-	return notFound(context)
-}
-
-function createRouteFinalizer(
-	app: AnyElysia,
-	plainMap: (
-		response: unknown,
-		set: Context['set'],
-		context: Context,
-		sign?: (set: Context['set']) => unknown
-	) => unknown,
-	abortSignal: boolean,
-	allowUnsafe: boolean | undefined,
-	failRoute: (
-		context: Context,
-		error: Error,
-		sign?: (set: Context['set']) => unknown
-	) => MaybePromise<Response>,
-	fail: (
-		context: Context,
-		error: Error,
-		sign?: (set: Context['set']) => unknown
-	) => MaybePromise<Response>,
-	afterResponse: (
-		context: Context,
-		status?: number,
-		afterResponses?: AppHook['afterResponse'] | null
-	) => void,
-	routeAfterResponse: (context: Context, status?: number) => void
-): NonNullable<AnyElysia['~finalizeError']> {
-	let routeHandlers: WeakMap<object, ErrorHandler> | undefined
-
-	return (context, error, sign, wholeChain, route, result, step) => {
-		if (wholeChain) return fail(context, error, sign)
-		if (!route) return failRoute(context, error, sign)
-
-		let handle = routeHandlers?.get(route)
-		if (!handle) {
-			handle = createErrorHandler(
-				route.error?.length ? (route.error as any) : undefined,
-				(route.mapResponse?.length
-					? mapWithHooks.bind(
-							null,
-							app,
-							route.mapResponse as any,
-							abortSignal
-						)
-					: plainMap) as any,
-				allowUnsafe
-			)
-			;(routeHandlers ??= new WeakMap()).set(route, handle)
-		}
-
-		return finalizeError(
-			context,
-			handle,
-			route.runAfterResponse
-				? (context) =>
-						afterResponse(
-							context,
-							undefined,
-							route.runAfterResponse as AppHook['afterResponse']
-						)
-				: routeAfterResponse,
-			error,
-			sign,
-			result,
-			step
-		)
-	}
-}
-
 export function createFetchHandler(
 	app: AnyElysia
 ): (request: Request) => MaybePromise<Response> {
@@ -497,103 +407,9 @@ export function createFetchHandler(
 	const allowUnsafe = cfg?.allowUnsafeValidationDetails
 	const plainMap = finalMap.bind(null, app)
 
-	if (
-		!app['~hookChain'] &&
-		!app['~hasWS'] &&
-		!frozenRootOf(app)['~config']?.cookie?.sign &&
-		!app['~ext']?.hocOrigin
-	) {
-		const Context = createContext(app)
-
-		let handleError: ErrorHandler | undefined
-		const routeError: ErrorHandler = (...args) =>
-			(handleError ??= createErrorHandler(
-				undefined,
-				plainMap as any,
-				allowUnsafe,
-				true
-			))(...args)
-
-		const failRoute = (
-			context: Context,
-			error: Error,
-			sign?: (set: Context['set']) => unknown
-		) =>
-			finalizeError(
-				context,
-				routeError,
-				scheduleAfterResponse,
-				error,
-				sign
-			)
-
-		app['~finalizeError'] = createRouteFinalizer(
-			app,
-			plainMap,
-			abortSignal,
-			allowUnsafe,
-			failRoute,
-			failRoute,
-			scheduleAfterResponse,
-			scheduleAfterResponse
-		)
-
-		return (
-			request: Request,
-			server?: Server | null
-		): MaybePromise<Response> => {
-			const context = new Context(request)
-
-			extractPath(request.url, context)
-			context.server = server ?? null
-
-			try {
-				return findRoute(
-					context,
-					request,
-					map,
-					router,
-					simpleNotFound,
-					routeError,
-					scheduleAfterResponse,
-					strictPath,
-					undefined,
-					app
-				)
-			} catch (error) {
-				return failRoute(context, error as Error)
-			}
-		}
-	}
-
-	return createFullFetchHandler(
-		app,
-		map,
-		router,
-		strictPath,
-		abortSignal,
-		allowUnsafe,
-		plainMap
-	)
-}
-
-function createFullFetchHandler(
-	app: AnyElysia,
-	map: NonNullable<AnyElysia['~map']>,
-	router: NonNullable<AnyElysia['~router']>,
-	strictPath: boolean,
-	abortSignal: boolean,
-	allowUnsafe: boolean | undefined,
-	plainMap: (
-		response: unknown,
-		set: Context['set'],
-		context: Context,
-		sign?: (set: Context['set']) => unknown
-	) => unknown
-): (request: Request) => MaybePromise<Response> {
 	const Context = createListenedContext(app)
 
-	const hook = flattenChain(app['~hookChain'])
+	const hook = app['~hookChain'] ? flattenChain(app['~hookChain']) : undefined
 	// read once: a closure capturing `hook` keeps the whole root chain alive
 	const errorHooks = hook?.error
 	const requestHooks = hook?.request
@@ -604,30 +420,6 @@ function createFullFetchHandler(
 	const traceHandlers = hook?.trace as
 		| ((context: any) => unknown)[]
 		| undefined
-	const hasError = !!errorHooks
-
-	/**
-	 * Arm `context['~sig']` unless this request is provably the untouched
-	 * `Request` the Bun adapter received, in which case materializing
-	 * `request.signal` is deferred to the first suspension
-	 * @see `../adapter/origin`
-	 *
-	 * Anything without provenance, `app.handle`, every non-Bun adapter, or a
-	 * `.wrap()` HOC that substituted or delayed the request, falls back to
-	 * today's eager behaviour
-	 */
-	const armEager = (request: Request, context: Context) => {
-		if (!abortSignal || request === origin.request) return false
-
-		return ((context as any)['~sig'] = request.signal).aborted
-	}
-
-	/**
-	 * Peek after each callback. The actual await branch arms deferred requests;
-	 * immediate callbacks must not materialize a signal just for this check.
-	 */
-	const armedAbort = (context: Context) =>
-		abortSignal && (context as any)['~sig']?.aborted === true
 
 	const mapResponse = mapResponseHooks?.length
 		? mapWithHooks.bind(null, app, mapResponseHooks, false)
@@ -666,49 +458,57 @@ function createFullFetchHandler(
 				signCookieValues(set.cookie, rootCookieConfig!, set)
 		: undefined
 
-	const hasTrace = !!traceHandlers?.length
+	let traceAR:
+		| ((
+				context: Context,
+				afterResponses?: AppHook['afterResponse'] | null
+		  ) => (() => void) | undefined)
+		| undefined
+	let traceRequest:
+		| {
+				provider: TraceCapability
+				factories: any[]
+		  }
+		| undefined
 
-	const traceProvider = hasTrace
-		? app['~resolvedCapability']('trace')!
-		: undefined
-
-	const tracePhases = hasTrace
-		? traceProvider!.unionTracePhases(
-				traceHandlers as unknown as Function[]
-			)
-		: null
-
-	const traceRequestPhase =
-		hasTrace && (tracePhases === null || tracePhases.has('request'))
-
-	const traceAfterResponsePhase =
-		hasTrace && (tracePhases === null || tracePhases.has('afterResponse'))
-
-	if (
-		(traceRequestPhase || traceAfterResponsePhase) &&
-		typeof traceProvider!.requestLane !== 'function'
-	)
-		throw new Error(
-			'[Elysia] the trace capability comes from an older elysia copy without request/afterResponse tracing: install a single elysia version'
+	if (traceHandlers?.length) {
+		const provider = app['~resolvedCapability']('trace')!
+		const phases = provider.unionTracePhases(
+			traceHandlers as unknown as Function[]
 		)
+		const hasReq = phases === null || phases.has('request')
+		const hasAR = phases === null || phases.has('afterResponse')
 
-	const tracerFactories = hasTrace
-		? traceHandlers!.map((fn) => traceProvider!.createTracer(fn as any))
-		: undefined
+		if ((hasReq || hasAR) && !isFn(provider.requestLane))
+			throw new Error(
+				'[Elysia] trace capability is from an older elysia copy: deduplicate elysia'
+			)
 
-	const traceAR = traceAfterResponsePhase
-		? traceProvider!.afterResponseBracket(tracerFactories!)
-		: undefined
+		const factories = traceHandlers.map((fn) =>
+			provider.createTracer(fn as any)
+		)
+		if (hasAR) traceAR = provider.afterResponseBracket(factories)
+		if (hasReq) traceRequest = { provider, factories }
+	}
 
-	const afterResponse = (
-		context: Context,
-		status?: number,
-		// `null` on a matched route's lane: its own are compiled into it
-		afterResponses:
-			| AppHook['afterResponse']
-			| null
-			| undefined = afterResponseHooks
-	) => scheduleAfterResponse(context, status, afterResponses, traceAR)
+	const afterResponse =
+		afterResponseHooks || traceAR
+			? (
+					context: Context,
+					status?: number,
+					// `null` on a matched route's lane: its own are compiled into it
+					afterResponses:
+						| AppHook['afterResponse']
+						| null
+						| undefined = afterResponseHooks
+				) =>
+					scheduleAfterResponse(
+						context,
+						status,
+						afterResponses,
+						traceAR
+					)
+			: scheduleAfterResponse
 
 	const fail = (
 		context: Context,
@@ -716,11 +516,11 @@ function createFullFetchHandler(
 		sign: ((set: Context['set']) => unknown) | undefined = rootSign
 	) => finalizeError(context, handleError, afterResponse, error, sign)
 
-	const routeAfterResponse: WSAfterResponse = (
-		context,
-		status,
-		afterResponses = null
-	) => afterResponse(context, status, afterResponses)
+	const routeAfterResponse: WSAfterResponse =
+		afterResponseHooks || traceAR
+			? (context, status, afterResponses = null) =>
+					afterResponse(context, status, afterResponses)
+			: scheduleAfterResponse
 
 	const matchWS = app['~hasWS']
 		? createWSMatcher(
@@ -742,19 +542,56 @@ function createFullFetchHandler(
 			sign
 		)
 
-	app['~finalizeError'] = createRouteFinalizer(
-		app,
-		plainMap,
-		abortSignal,
-		allowUnsafe,
-		failRoute,
-		fail,
-		afterResponse,
-		routeAfterResponse
-	)
+	let routeHandlers: WeakMap<object, ErrorHandler> | undefined
+	app['~finalizeError'] = (
+		context,
+		error,
+		sign,
+		wholeChain,
+		route,
+		result,
+		step
+	) => {
+		if (wholeChain) return fail(context, error, sign)
+		if (!route) return failRoute(context, error, sign)
+
+		let handle = routeHandlers?.get(route)
+		if (!handle) {
+			handle = createErrorHandler(
+				route.error?.length ? (route.error as any) : undefined,
+				(route.mapResponse?.length
+					? mapWithHooks.bind(
+							null,
+							app,
+							route.mapResponse as any,
+							abortSignal
+						)
+					: plainMap) as any,
+				allowUnsafe
+			)
+			;(routeHandlers ??= new WeakMap()).set(route, handle)
+		}
+
+		return finalizeError(
+			context,
+			handle,
+			route.runAfterResponse
+				? (context) =>
+						afterResponse(
+							context,
+							undefined,
+							route.runAfterResponse as AppHook['afterResponse']
+						)
+				: routeAfterResponse,
+			error,
+			sign,
+			result,
+			step
+		)
+	}
 
 	const onNotFound = (context: Context) => {
-		if (hasError) return fail(context, new NotFound())
+		if (errorHooks) return fail(context, new NotFound())
 
 		// the plain 404, signed as the error lane signs, see `rootSign`
 		if (rootSign && context.set.cookie)
@@ -770,64 +607,86 @@ function createFullFetchHandler(
 		return notFound(context)
 	}
 
-	// an onRequest answer, see `rootSign`
-	const signedEarly: typeof mapResponse | undefined =
-		rootSign &&
-		((response, set, context) => {
-			const checked = (r: unknown) =>
-				signFailed(set) ? fail(context, new InternalServerError()) : r
-			const mapped = mapResponse(response, set, context, rootSign)
+	if (traceRequest || requestHooks) {
+		/**
+		 * Arm `context['~sig']` unless this request is provably the untouched
+		 * `Request` the Bun adapter received, in which case materializing
+		 * `request.signal` is deferred to the first suspension
+		 * @see `../adapter/origin`
+		 */
+		const armEager = (request: Request, context: Context) => {
+			if (!abortSignal || request === origin.request) return false
 
-			return isThenable(mapped)
-				? Promise.resolve(mapped).then(checked)
-				: checked(mapped)
-		})
+			return ((context as any)['~sig'] = request.signal).aborted
+		}
 
-	// an answer with no cookie yet still takes the signer: its body can
-	// write one while it is mapped
-	const mapEarly: typeof mapResponse = signedEarly ?? mapResponse
+		/**
+		 * Peek after each callback. The actual await branch arms deferred requests;
+		 * immediate callbacks must not materialize a signal just for this check.
+		 */
+		const armedAbort = (context: Context) =>
+			abortSignal && (context as any)['~sig']?.aborted === true
 
-	// an error an onRequest hook returns is a thrown one, as in the route lanes
-	const earlyErrorClasses = returnedErrorClasses({ error: errorHooks })
-	const forwardEarly = earlyErrorClasses
-		? forwardErrorOf(earlyErrorClasses)
-		: forwardError
+		// an onRequest answer, see `rootSign`; even with no cookie yet its body
+		// can write one while it is mapped
+		const mapEarly: typeof mapResponse = rootSign
+			? (response, set, context) => {
+					const checked = (r: unknown) =>
+						signFailed(set)
+							? fail(context, new InternalServerError())
+							: r
+					const mapped = mapResponse(response, set, context, rootSign)
 
-	const route = (context: Context, request: Request) =>
-		findRoute(
-			context,
-			request,
-			map,
-			router,
-			onNotFound,
-			handleRouteError,
-			routeAfterResponse,
-			strictPath,
-			matchWS,
-			app
-		)
+					return isThenable(mapped)
+						? Promise.resolve(mapped).then(checked)
+						: checked(mapped)
+				}
+			: mapResponse
 
-	if (traceRequestPhase)
-		return traceProvider!.requestLane({
-			Context,
-			onRequests: requestHooks,
-			tracerFactories: tracerFactories!,
-			abortSignal,
-			armEager,
-			armedAbort,
-			extractPath,
-			// a provider older than this core has no `forward` to call
-			mapResponse: (response, set, context) =>
-				mapEarly(forwardEarly(response), set, context),
-			forward: forwardEarly,
-			afterResponse,
-			fail,
-			failRoute,
-			route
-		})
+		// an error an onRequest hook returns is a thrown one, as in the route lanes
+		const earlyErrorClasses = returnedErrorClasses({ error: errorHooks })
+		const forwardEarly = earlyErrorClasses
+			? forwardErrorOf(earlyErrorClasses)
+			: forwardError
 
-	if (requestHooks) {
-		const onRequests = requestHooks
+		const route = (context: Context, request: Request) => {
+			// a request hook can't change the route by assigning `path`
+			extractPath(request.url, context)
+
+			return findRoute(
+				context,
+				request,
+				map,
+				router,
+				onNotFound,
+				handleRouteError,
+				routeAfterResponse,
+				strictPath,
+				matchWS,
+				app
+			)
+		}
+
+		if (traceRequest)
+			return traceRequest.provider.requestLane({
+				Context,
+				onRequests: requestHooks,
+				tracerFactories: traceRequest.factories,
+				abortSignal,
+				armEager,
+				armedAbort,
+				extractPath,
+				// a provider older than this core has no `forward` to call
+				mapResponse: (response, set, context) =>
+					mapEarly(forwardEarly(response), set, context),
+				forward: forwardEarly,
+				afterResponse,
+				fail,
+				failRoute,
+				route
+			})
+
+		const onRequests = requestHooks!
 
 		const respond = (context: Context, result: unknown) => {
 			const response = mapEarly(result, context.set, context) as
@@ -926,7 +785,18 @@ function createFullFetchHandler(
 		context.server = server ?? null
 
 		try {
-			return route(context, request)
+			return findRoute(
+				context,
+				request,
+				map,
+				router,
+				onNotFound,
+				handleRouteError,
+				routeAfterResponse,
+				strictPath,
+				matchWS,
+				app
+			)
 		} catch (error) {
 			return failRoute(context, error as Error)
 		}
@@ -937,49 +807,6 @@ const plainCodes = Uint8Array.from({ length: 128 }, (_, code) =>
 	/[\w\-.~!$&'()*+,;=:@]/.test(String.fromCharCode(code)) ? 1 : 0
 )
 
-function isPlainParam(value: string) {
-	if (!value || value === '.' || value === '..') return false
-
-	for (let i = 0; i < value.length; i++)
-		if (!plainCodes[value.charCodeAt(i)]) return false
-
-	return true
-}
-
-function isSizedJSON({ headers }: Request) {
-	if (headers.get('content-type') !== 'application/json') return false
-	const length = headers.get('content-length')
-
-	return length !== null && length !== '0'
-}
-
-const destructuredInput = /^(?:async\s*)?\(\s*\{([\w$\s:,]*)\}\s*\)\s*=>/
-
-/**
- * `~light` level of a handler that names all it can see, as
- * `({ params, query }) => …`, and so does not need the context itself
- */
-function visibleLevel(handler: Function, hasParams: boolean) {
-	if (isContextFree(handler)) return 2
-
-	const input = destructuredInput.exec(
-		Function.prototype.toString.call(handler)
-	)?.[1]
-	// `({}) => …` names nothing but still needs an object
-	if (!input?.trim()) return
-
-	let level: LightRoute = 2
-	for (const property of input.split(',')) {
-		const name = property.split(':', 1)[0].trim()
-
-		if (!name || (name === 'params' && hasParams)) continue
-		if ((name !== 'query' && name !== 'body') || level !== 2) return
-		level = name === 'query' ? 3 : 4
-	}
-
-	return level
-}
-
 function readParams(request: Request, names: string[]) {
 	const matched = (request as any).params
 	const params: Record<string, string> = {}
@@ -987,7 +814,9 @@ function readParams(request: Request, names: string[]) {
 	// last first, the key order of the JS router
 	for (let i = names.length - 1; i >= 0; i--) {
 		const value = matched[names[i]]
-		if (!isPlainParam(value)) return
+		if (!value || value === '.' || value === '..') return
+		for (let j = 0; j < value.length; j++)
+			if (!plainCodes[value.charCodeAt(j)]) return
 		params[names[i]] = value
 	}
 
@@ -1009,118 +838,25 @@ export function createNativeLane(
 	// a custom parser may read `path`, which a lane leaves unset
 	if (adapter.parse !== defaultAdapter.parse) return
 
-	const canMap = adapter.response.compact === mapCompactResponse
-
-	const contextOf = (request: Request, server: unknown) => {
-		const context = new Context(request)
-		context.server = (server as Server) ?? null
-
-		return context
-	}
-
-	// a new context will do: these routes have no error hook to read it
-	const fail = (request: Request, server: unknown, error: unknown) =>
-		finalize(contextOf(request, server), error as Error)
-
-	// checks in the order the compiled route does, a getter can tell
-	const answer = (
-		value: any,
-		request: Request,
-		server: unknown,
-		// a route that parses a body awaits a thenable even if it is an `Error`
-		settleFirst?: boolean
-	) => {
-		if (typeof value === 'string') return new Response(value)
-
-		let thenable: boolean
-		const proto =
-			typeof value === 'object' && value !== null
-				? Object.getPrototypeOf(value)
-				: undefined
-		if (proto === Object.prototype || proto === Array.prototype) {
-			thenable = typeof value.then === 'function'
-			if (
-				!thenable &&
-				(proto === Array.prototype || typeof value.next !== 'function')
-			)
-				return Response.json(value)
-		} else {
-			if (value instanceof Error && !(settleFirst && isThenable(value)))
-				throw value
-			thenable = isThenable(value)
-		}
-
-		const response: any = thenable
-			? Promise.resolve(value).then((value) =>
-					mapCompactResponse(
-						forwardError(value) as any,
-						request,
-						true
-					)
-				)
-			: mapCompactResponse(value, request, true)
-
-		return isThenable(response)
-			? Promise.resolve(response).catch((error) =>
-					fail(request, server, error)
-				)
-			: response
-	}
-
-	const answerJSON = (
-		handler: (context: Context) => unknown,
-		request: Request,
-		server: unknown,
-		input: Partial<Context>
-	) => {
-		const parseFailed = (error: Error) =>
-			fail(request, server, new ParseError(error))
-
-		let body: unknown
-		try {
-			body = defaultAdapter.parse.json(input as Context)
-		} catch (error) {
-			return parseFailed(error as Error)
-		}
-
-		return Promise.resolve(body).then((body) => {
-			try {
-				input.body = body as any
-
-				return answer(handler(input as Context), request, server, true)
-			} catch (error) {
-				return fail(request, server, error)
-			}
-		}, parseFailed)
-	}
-
-	return (
-		index: number,
-		method: string,
-		names: string[],
-		userHandler: (context: Context) => unknown
-	) => {
+	return (index: number, method: string, names: string[]) => {
 		const maybeWS = hasWS && method === 'GET'
-		const length = names.length
+		const { length } = names
 
 		// kept until `.compile()` replaces the table
 		let compiled: CompiledHandler[] | undefined
 		let handler: CompiledHandler | undefined
-		let light: LightRoute | undefined
+		let light: boolean | undefined
 
-		const lane = (request: Request, server: unknown) => {
+		return (request: Request, server: unknown) => {
 			if (!light || compiled !== app['compiled']) {
 				compiled = app['compiled']
 				handler = compiled?.[index]
 				// own: a polluted prototype must not vouch for a guarded route
 				light =
-					handler && Object.hasOwn(handler, '~light')
-						? handler['~light']
-						: undefined
+					handler &&
+					Object.hasOwn(handler, '~light') &&
+					handler['~light']
 				if (!light) return fetch(request, server)
-
-				// a macro may have replaced the handler
-				if (!canMap || handler!['~handler'] !== userHandler) light = 1
 			}
 
 			if (maybeWS && request.headers.has('upgrade'))
@@ -1132,21 +868,12 @@ export function createNativeLane(
 				if (!params) return fetch(request, server)
 			}
 
-			const context = contextOf(request, server)
+			const context = new Context(request)
+			context.server = (server as Server) ?? null
 			if (params) context.params = params as any
 
 			origin.request = request
 			try {
-				if (light > 1 && (light !== 4 || isSizedJSON(request))) {
-					if (light === 4)
-						return answerJSON(userHandler, request, server, context)
-
-					if (light === 3)
-						context.query = parseQueryFromURL(request.url) as any
-
-					return answer(userHandler(context), request, server)
-				}
-
 				const result = handler!(context)
 
 				return isThenable(result)
@@ -1160,75 +887,6 @@ export function createNativeLane(
 				origin.request = undefined
 			}
 		}
-
-		const level =
-			typeof userHandler === 'function' && !maybeWS
-				? visibleLevel(userHandler, length !== 0)
-				: undefined
-
-		// lanes without a context, a closure each: a shared one is slower
-		if (level === 4)
-			return (request: Request, server: unknown) => {
-				if (
-					light !== 4 ||
-					compiled !== app['compiled'] ||
-					!isSizedJSON(request)
-				)
-					return lane(request, server)
-
-				const input: Partial<Context> = { request }
-				if (length) {
-					const params = readParams(request, names)
-					if (!params) return fetch(request, server)
-					input.params = params as any
-				}
-
-				return answerJSON(userHandler, request, server, input)
-			}
-
-		if (level === 3 || (level && length))
-			return (request: Request, server: unknown) => {
-				if (light !== level || compiled !== app['compiled'])
-					return lane(request, server)
-
-				const input: Partial<Context> = {}
-				if (length) {
-					const params = readParams(request, names)
-					if (!params) return fetch(request, server)
-					input.params = params as any
-				}
-
-				try {
-					if (level === 3)
-						input.query = parseQueryFromURL(request.url) as any
-
-					return answer(
-						userHandler(input as Context),
-						request,
-						server
-					)
-				} catch (error) {
-					return fail(request, server, error)
-				}
-			}
-
-		if (level)
-			return (request: Request, server: unknown) => {
-				if (light !== 2 || compiled !== app['compiled'])
-					return lane(request, server)
-
-				try {
-					return answer(
-						(userHandler as () => unknown)(),
-						request,
-						server
-					)
-				} catch (error) {
-					return fail(request, server, error)
-				}
-			}
-
-		return lane
 	}
 }
 

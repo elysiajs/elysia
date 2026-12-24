@@ -3,8 +3,8 @@ import { Elysia } from '../../src'
 import { trace } from '../../src/plugin/trace'
 
 describe('context.path', () => {
-	// a request hook may reroute by assigning context.path, in every
-	// onRequest lane: sync, async (awaited hook) and traced
+	// the URL picks the route, in every onRequest lane: sync, async (awaited
+	// hook) and traced. `.wrap()` with a new Request is the way to rewrite
 	for (const [lane, build] of [
 		[
 			'sync',
@@ -25,22 +25,34 @@ describe('context.path', () => {
 			(app: Elysia) =>
 				app
 					.use(trace())
-					.trace(() => {})
+					.trace(({ onRequest }) => {
+						onRequest(() => {})
+					})
 					.onRequest((context) => {
 						;(context as any).path = '/moved'
 					})
 		]
 	] as const)
-		it(`reroutes the request when a request hook assigns to path (${lane})`, async () => {
+		it(`keeps the route when a request hook assigns to path (${lane})`, async () => {
 			const app = build(new Elysia() as Elysia)
-				.get('/original', () => 'original')
+				.get('/original', ({ path }) => path)
+				.get('/id/:id', ({ path, params: { id } }) => path + ' ' + id)
 				.get('/moved', () => 'moved')
+				.mount(
+					'/mount',
+					(request) => new Response(new URL(request.url).pathname)
+				)
 
-			const request = () =>
-				app.handle(new Request('http://localhost/original'))
+			const text = (path: string) =>
+				app.handle(path).then((response) => response.text())
 
-			await expect((await request()).text()).resolves.toBe('moved')
-			await expect((await request()).text()).resolves.toBe('moved')
+			for (let i = 0; i < 2; i++) {
+				expect(await text('/original?a=1')).toBe('/original')
+				expect(await text('/id/1')).toBe('/id/1 1')
+				expect(await text('/mount/a')).toBe('/a')
+			}
+
+			expect((await app.handle('/missing')).status).toBe(404)
 		})
 
 	it('remains enumerable and serializable inside request hooks', async () => {
@@ -84,7 +96,7 @@ describe('context.path', () => {
 		expect(keys).not.toContain('~path')
 	})
 
-	it('still reroutes after the app publishes a new generation', async () => {
+	it('keeps the route after the app publishes a new generation', async () => {
 		const app = new Elysia()
 			.onRequest((context) => {
 				;(context as any).path = '/moved'
@@ -93,7 +105,7 @@ describe('context.path', () => {
 			.get('/moved', () => 'moved')
 
 		await expect((await app.handle('/original')).text()).resolves.toBe(
-			'moved'
+			'original'
 		)
 		;(app as any)['~generation'] = undefined
 		app.get('/late', () => 'late')
@@ -101,7 +113,7 @@ describe('context.path', () => {
 		expect(app['~generation']).toBeDefined()
 
 		await expect((await app.handle('/original')).text()).resolves.toBe(
-			'moved'
+			'original'
 		)
 	})
 

@@ -23,27 +23,21 @@ export const parse: ElysiaAdapterOptions['parse'] = {
 	text,
 	urlencoded,
 	default(context, ct) {
-		switch (ct.charCodeAt(12)) {
-			case 106:
-				if (ct === 'application/json') return json(context)
-				break
+		switch (ct) {
+			case 'application/json':
+				return json(context)
 
-			case 120:
-				if (ct === 'application/x-www-form-urlencoded')
-					return urlencoded(context)
-				break
+			case 'application/x-www-form-urlencoded':
+				return urlencoded(context)
 
-			case 111:
-				if (ct === 'application/octet-stream')
-					return arrayBuffer(context)
-				break
+			case 'application/octet-stream':
+				return arrayBuffer(context)
 
-			case 114:
-				if (ct === 'multipart/form-data') return parseFormData(context)
+			case 'multipart/form-data':
+				return parseFormData(context)
 		}
 
-		if (ct.charCodeAt(0) === 116 && ct.startsWith('text/'))
-			return text(context)
+		if (ct.startsWith('text/')) return text(context)
 
 		// RFC 6839 structured syntax suffix
 		if (ct.endsWith('+json')) return json(context)

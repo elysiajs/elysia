@@ -1,5 +1,13 @@
-import { isDisposable, isSingleton, isThenable, list } from '../utils'
-import { getHTTPErrorTypeBase, problemTypeOf } from '../error'
+import {
+	isArray,
+	isDisposable,
+	isFn,
+	isSingleton,
+	isThenable,
+	keepURL,
+	list
+} from '../utils'
+import { problemTypeOf } from '../error'
 import { isCloudflareWorker, isFastly, PROBLEM_JSON } from '../constants'
 import { env } from '../universal'
 
@@ -18,19 +26,19 @@ export const emptyResponse = (
 		: { clone: () => (_emptyResponse ??= new Response(null)).clone() }
 ) as { clone(): Response }
 
-// typeBase can change after import, so cache the body and response by base.
-let notFoundBase: string | undefined
+// typeBase can change after import, so cache the body and response by type.
+let notFoundType: string | undefined
 let notFoundBody: string | undefined
 let notFoundResponse: Response | undefined
 
 export function getNotFoundBody() {
-	const base = getHTTPErrorTypeBase()
+	const type = problemTypeOf('not-found')
 
-	if (notFoundBody === undefined || base !== notFoundBase) {
-		notFoundBase = base
+	if (notFoundBody === undefined || type !== notFoundType) {
+		notFoundType = type
 		notFoundResponse = undefined
 		notFoundBody = JSON.stringify({
-			type: problemTypeOf('not-found'),
+			type,
 			code: 'not-found',
 			status: 404,
 			title: 'Not Found'
@@ -166,12 +174,13 @@ export function registerDeriveDisposable(
 	const stack = (context['~dispose'] ??= [])
 	for (const release of stack) if (release.value === value) return
 
+	keepURL(context.request)
+
 	const disposable = value as Disposable & AsyncDisposable
 	const asyncDispose = disposable[Symbol.asyncDispose]
-	const dispose =
-		typeof asyncDispose === 'function'
-			? asyncDispose
-			: disposable[Symbol.dispose]
+	const dispose = isFn(asyncDispose)
+		? asyncDispose
+		: disposable[Symbol.dispose]
 
 	const release = () => dispose.call(value)
 	release.value = value
@@ -262,22 +271,21 @@ export function drainDisposables(context: any): Promise<void> | undefined {
 }
 
 async function releaseDisposables(stack: (() => unknown)[]) {
-	try {
-		if (!Array.isArray(stack))
-			throw new TypeError('Invalid disposable stack')
-		const errors: unknown[] = []
-		while (stack.length) {
-			try {
-				await stack.pop()!()
-			} catch (error) {
-				errors.push(error)
-			}
+	if (!isArray(stack))
+		return console.error(new TypeError('Invalid disposable stack'))
+
+	const errors: unknown[] = []
+	while (stack.length)
+		try {
+			await stack.pop()!()
+		} catch (error) {
+			errors.push(error)
 		}
-		if (errors.length)
-			throw errors.length === 1
+
+	if (errors.length)
+		console.error(
+			errors.length === 1
 				? errors[0]
 				: new AggregateError(errors, 'Multiple disposers failed')
-	} catch (error) {
-		console.error(error)
-	}
+		)
 }

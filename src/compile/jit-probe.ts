@@ -10,28 +10,22 @@ export interface JITProbeResult {
 	reasons: JITProbeReason[]
 }
 
-// Module-level tripwire state, mirroring the `Compiled` registry pattern in
-// `src/compile/aot.ts` (module `let` + an abstract class of static methods).
-let armed = false
-const reasons = new Set<JITProbeReason>()
+let reasons: Set<JITProbeReason> | undefined
+
+export const recordJitProbe = (reason: JITProbeReason) => {
+	reasons?.add(reason)
+}
 
 export abstract class JITProbe {
-	static record(reason: JITProbeReason) {
-		if (!armed) return
-
-		reasons.add(reason)
-	}
+	static readonly record = recordJitProbe
 
 	static begin() {
-		armed = true
-		reasons.clear()
+		reasons = new Set()
 	}
 
 	static end(): JITProbeResult {
-		armed = false
-
-		const fired = [...reasons]
-		reasons.clear()
+		const fired = reasons ? [...reasons] : []
+		reasons = undefined
 
 		return { jit: fired.length === 0, reasons: fired }
 	}

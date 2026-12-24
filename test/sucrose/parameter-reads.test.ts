@@ -35,7 +35,8 @@ const everyChannel = {
 	set: true,
 	route: true,
 	afterResponse: true,
-	url: true
+	url: true,
+	request: true
 }
 
 describe('a renamed member reads the member, not the local', () => {

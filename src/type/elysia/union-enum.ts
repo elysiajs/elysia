@@ -1,7 +1,9 @@
 import { Unsafe } from '../typebox-type'
 import type { TSchemaOptions } from 'typebox'
 
+import { defineProperty } from '../../utils'
 import { ELYSIA_TYPES } from '../constants'
+import { isObj } from '../shared'
 import type { NonEmptyArray, TEnumValue, TUnionEnum } from '../types'
 import { elyType } from './utils'
 
@@ -15,7 +17,7 @@ export function UnionEnum<
 	let mixed = false
 
 	for (const v of values) {
-		if (typeof v === 'object' && v !== null)
+		if (isObj(v))
 			throw new Error('This type does not support objects or arrays')
 
 		const type = v === null ? 'null' : typeof v
@@ -24,7 +26,7 @@ export function UnionEnum<
 		else if (kind !== type) mixed = true
 	}
 
-	const schema = Object.defineProperty(
+	const schema = defineProperty(
 		{ ...options, enum: values },
 		'~kind',
 		unionEnumKind

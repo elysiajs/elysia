@@ -18,11 +18,11 @@ import { Compiled } from '../../src/compile/aot'
 import { injectTypebox } from '../../src/type/typebox-value'
 import * as defaultOps from '../../src/type/typebox-value-ops'
 
-const encodeSpy = spyOn(TBValue, 'Encode')
+const encodeSpy = spyOn(TBValue, 'EncodeUnsafe')
 
 // TypeBox's ops are snapshotted into `type/typebox-value` on first use, so
 // patching the namespace afterwards is invisible to the runtime. Re-inject the
-// spied namespace so the spy is the `Encode` Elysia actually calls, whether or
+// spied namespace so the spy is the `EncodeUnsafe` Elysia actually calls, whether or
 // not an earlier test file already triggered the lazy load
 beforeAll(() => {
 	injectTypebox({ value: TBValue, schema: TBSchema, compile: TBCompile })
@@ -32,7 +32,11 @@ afterAll(() => {
 	encodeSpy.mockRestore()
 	injectTypebox({
 		value: defaultOps,
-		schema: { Compile: defaultOps.SchemaCompile, Build: defaultOps.Build },
+		schema: {
+			...TBSchema,
+			Compile: defaultOps.SchemaCompile,
+			Build: defaultOps.Build
+		},
 		compile: { Compile: defaultOps.Compile }
 	})
 })

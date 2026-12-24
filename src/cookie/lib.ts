@@ -1,13 +1,18 @@
-import { EmptyObject, nullObject } from '../utils'
+import { EmptyObject, assign, nullObject } from '../utils'
 import { dangerousKeys } from '../constants'
 import { InvalidCookie } from './error'
 import type { CookieOptions } from './types'
 
 function trimSlice(str: string, start: number, end: number) {
 	let c: number
+
 	while (start < end && ((c = str.charCodeAt(start)) === 0x20 || c === 0x09))
 		start++
-	while (end > start && ((c = str.charCodeAt(end - 1)) === 0x20 || c === 0x09))
+
+	while (
+		end > start &&
+		((c = str.charCodeAt(end - 1)) === 0x20 || c === 0x09)
+	)
 		end--
 
 	return str.slice(start, end)
@@ -43,13 +48,13 @@ export function parse(str: string): Record<string, string | undefined> {
 	return obj
 }
 
-const PRIORITIES: Record<string, string> = Object.assign(nullObject(), {
+const PRIORITIES: Record<string, string> = assign(nullObject(), {
 	low: 'Low',
 	medium: 'Medium',
 	high: 'High'
 })
 
-const SAMESITES: Record<string, string> = Object.assign(nullObject(), {
+const SAMESITES: Record<string, string> = assign(nullObject(), {
 	strict: 'Strict',
 	lax: 'Lax',
 	none: 'None'
@@ -62,12 +67,17 @@ const COOKIE_NAME_INVALID = /[\x00-\x1F\x7F()<>@,;:\\"/[\]?={} \t]/
 // eslint-disable-next-line no-control-regex
 const COOKIE_ATTR_INVALID = /[\x00-\x1F\x7F;]/
 
+const badAttr = (label: string, val?: unknown): never => {
+	throw new InvalidCookie(
+		val === undefined
+			? `Invalid cookie ${label}.`
+			: `Invalid cookie ${label} ${JSON.stringify(val)}.`
+	)
+}
+
 function formatAttr(label: string, val: string | undefined) {
 	if (!val) return ''
-	if (COOKIE_ATTR_INVALID.test(val))
-		throw new InvalidCookie(
-			`Invalid cookie ${label} ${JSON.stringify(val)}.`
-		)
+	if (COOKIE_ATTR_INVALID.test(val)) badAttr(label, val)
 
 	return `; ${label}=${val}`
 }
@@ -81,10 +91,7 @@ function formatKeyword(
 	if (!val) return ''
 
 	const keyword = keywords[String(val).toLowerCase()]
-	if (!keyword)
-		throw new InvalidCookie(
-			`Invalid cookie ${label} ${JSON.stringify(val)}.`
-		)
+	if (!keyword) badAttr(label, val)
 
 	return `; ${label}=${keyword}`
 }
@@ -94,10 +101,7 @@ export function serialize(
 	value: string = '',
 	options: CookieOptions
 ) {
-	if (COOKIE_NAME_INVALID.test(name))
-		throw new InvalidCookie(
-			`[Elysia] Invalid cookie name ${JSON.stringify(name)}. Cookie names cannot contain separators, whitespace, or control characters.`
-		)
+	if (COOKIE_NAME_INVALID.test(name)) badAttr('name', name)
 
 	if (value) value = encodeURIComponent(value)
 
@@ -106,20 +110,17 @@ export function serialize(
 	const maxAge = options.maxAge
 	if (maxAge !== undefined) {
 		const age = Math.floor(maxAge as number)
-		if (!Number.isFinite(age))
-			throw new InvalidCookie(
-				`Invalid cookie Max-Age ${JSON.stringify(maxAge)}.`
-			)
+		if (!isFinite(age)) badAttr('Max-Age', maxAge)
 
 		str += '; Max-Age=' + age
 	}
 
-	str += formatAttr('Domain', options.domain) + formatAttr('Path', options.path)
+	str +=
+		formatAttr('Domain', options.domain) + formatAttr('Path', options.path)
 
 	const expires = options.expires
 	if (expires) {
-		if (Number.isNaN(+expires))
-			throw new InvalidCookie('Invalid cookie Expires.')
+		if (isNaN(+expires)) badAttr('Expires')
 
 		str += '; Expires=' + expires.toUTCString()
 	}

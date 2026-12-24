@@ -916,10 +916,8 @@ export const STUB_SOURCES: Record<
 				`const e=()=>{throw new Error("[elysia-aot] cookie support was stripped (strip mode) but a route used cookies. Rebuild with strip:false.")}\n` +
 				`export const hasSyncHmac=false\n` +
 				`export function parseCookieRaw(){return e()}\n` +
-				`export function parseCookieRawSync(){return e()}\n` +
 				`export function parseCookieRawSigned(){return e()}\n` +
 				`export function parseCookieRawLazy(){return e()}\n` +
-				`export function parseCookieRawDeferred(){return e()}\n` +
 				`export function buildCookieJar(){return e()}\n` +
 				`export function signCookieValues(){return e()}\n`
 		},
@@ -1093,7 +1091,7 @@ export const STUB_SOURCES: Record<
 				`export * from './typebox-value-live'\n` +
 				`export interface TypeboxNamespaces {\n` +
 				`\tvalue: Pick<typeof import('typebox/value'), 'Check' | 'Clean' | 'Clone' | 'Create' | 'Decode' | 'DecodeUnsafe' | 'Default' | 'Encode' | 'EncodeUnsafe' | 'Errors' | 'HasCodec'>\n` +
-				`\tschema: Pick<typeof import('typebox/schema'), 'Compile' | 'Build'>\n` +
+				`\tschema: Pick<typeof import('typebox/schema'), 'Compile' | 'Build' | 'NextStack' | 'Stack'> & { Resolve: Pick<typeof import('typebox/schema').Resolve, 'Ref'> }\n` +
 				`\tcompile: Pick<typeof import('typebox/compile'), 'Compile'>\n` +
 				`}\n`
 		}

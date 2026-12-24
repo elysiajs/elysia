@@ -1,5 +1,6 @@
 import { type BaseSchema, type AnySchema } from '.'
 
+import { isArray } from '../utils'
 import { ELYSIA_TYPES, primitiveElysiaTypes } from './constants'
 import { schemaSome } from './validator/clean-safe'
 
@@ -32,7 +33,7 @@ export function hasTypes(
 		if (
 			wantsFiles &&
 			node.items &&
-			!Array.isArray(node.items) &&
+			!isArray(node.items) &&
 			node.items['~elyTyp'] === ELYSIA_TYPES.File
 		)
 			return true

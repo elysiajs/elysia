@@ -67,6 +67,7 @@ describe('typebox-value', () => {
 			ops.injectTypebox({
 				value: valueOps,
 				schema: {
+					...schema,
 					Compile: valueOps.SchemaCompile,
 					Build: valueOps.Build
 				},
@@ -106,6 +107,7 @@ describe('typebox-value', () => {
 			ops.injectTypebox({
 				value: valueOps,
 				schema: {
+					...schema,
 					Compile: valueOps.SchemaCompile,
 					Build: valueOps.Build
 				},
@@ -125,7 +127,11 @@ describe('typebox-value', () => {
 
 		ops.injectTypebox({
 			value: valueOps,
-			schema: { Compile: valueOps.SchemaCompile, Build: valueOps.Build },
+			schema: {
+				...(await import('typebox/schema')),
+				Compile: valueOps.SchemaCompile,
+				Build: valueOps.Build
+			},
 			compile: { Compile: valueOps.Compile }
 		})
 

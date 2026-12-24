@@ -384,6 +384,142 @@ describe('native lane: the same context', () => {
 		expect(seen.sort()).toEqual(['/defer/1', '/hook/1', '/timer/1'])
 	})
 
+	// the later reader never names `request`
+	it('a `request` that `derive` kept outlives the response', async () => {
+		const seen: string[] = []
+		const later = (request: Request) => async () => {
+			await Bun.sleep(2)
+			seen.push(new URL(request.url).pathname)
+		}
+		const logger = await serve(
+			new Elysia({ precompile: true })
+				.derive(({ request }) => ({ log: later(request) }))
+				.onAfterResponse(({ log }) => log())
+				.get('/logger/:id', () => 'logger')
+		)
+		const disposable = await serve(
+			new Elysia({ precompile: true })
+				.derive(({ request }) => ({
+					span: { [Symbol.asyncDispose]: later(request) }
+				}))
+				.get('/dispose/:id', () => 'dispose')
+		)
+
+		const named = await serve(
+			new Elysia({ precompile: true })
+				.derive(({ request }) => ({
+					path: 'mine',
+					span: { [Symbol.asyncDispose]: later(request) }
+				}))
+				.get('/named/:id', () => 'named')
+		)
+
+		await raw(logger, '/logger/1')
+		await raw(disposable, '/dispose/1')
+		await raw(named, '/named/1')
+		await Bun.sleep(10)
+
+		expect(seen.sort()).toEqual(['/dispose/1', '/logger/1', '/named/1'])
+	})
+
+	// Elysia ends these streams itself and doesn't wait for the cleanup
+	it('`request.url` reaches a stream cleanup that ends after the response', async () => {
+		const seen: string[] = []
+		const cleanup = async (request: Request) => {
+			await Bun.sleep(2)
+			seen.push(new URL(request.url).pathname)
+		}
+		const port = await serve(
+			new Elysia({ precompile: true })
+				.get('/status/:id', async function* ({ request, status }) {
+					try {
+						yield 'a'
+						yield status(200, 'b')
+					} finally {
+						await cleanup(request)
+					}
+				})
+				.get('/refused/:id', async function* ({ request }) {
+					try {
+						yield { big: 1n }
+					} finally {
+						await cleanup(request)
+					}
+				})
+				.get('/empty/:id', async function* ({ request, set }) {
+					set.status = 204
+					try {
+						yield 'a'
+					} finally {
+						await cleanup(request)
+					}
+				})
+				.get('/stream/:id', ({ request, set }) => {
+					set.status = 304
+					return new ReadableStream({
+						pull: (controller) => controller.enqueue('a'),
+						cancel: () => cleanup(request)
+					})
+				})
+		)
+
+		const routes = ['empty', 'refused', 'status', 'stream']
+		for (const route of routes) await raw(port, `/${route}/1`)
+		await Bun.sleep(20)
+
+		expect(seen.sort()).toEqual(routes.map((route) => `/${route}/1`))
+	})
+
+	it('`request` reaches every hook, and the end of a stream', async () => {
+		const read = (request: Request) =>
+			[request.method, request.url, request.headers.get('a')].join(' ')
+		const same = await lanes((config) =>
+			new Elysia(config)
+				.get('/handler/:id', ({ request }) => read(request))
+				.get('/await/:id', async ({ request }) => {
+					await Bun.sleep(2)
+					return read(request)
+				})
+				.get('/stream/:id', async function* ({ request }) {
+					yield 'a '
+					await Bun.sleep(2)
+					yield read(request)
+				})
+				.use(
+					new Elysia()
+						.derive(({ request }) => ({ derived: read(request) }))
+						.get('/derive/:id', ({ derived }) => derived)
+				)
+				.use(
+					new Elysia()
+						.onBeforeHandle(async ({ request }) => {
+							await Bun.sleep(2)
+							return read(request)
+						})
+						.get('/before/:id', () => 'unreachable')
+				)
+				.use(
+					new Elysia()
+						.mapResponse(
+							({ request }) => new Response(read(request))
+						)
+						.get('/map/:id', () => 'unreachable')
+				)
+		)
+
+		for (const route of [
+			'handler',
+			'await',
+			'stream',
+			'derive',
+			'before',
+			'map'
+		])
+			expect(
+				await same(`/${route}/1?b=2`, 'GET', 'a: 1\r\n')
+			).toContain(`GET http://localhost/${route}/1?b=2 1`)
+	})
+
 	it('a decorator named after an internal field stays out of the query', async () => {
 		const same = await lanes((config) =>
 			new Elysia(config)
@@ -902,8 +1038,9 @@ describe('native lane: stands down', () => {
 		expect(nativeRoutes(app)?.['/1']).toBeUndefined()
 	})
 
-	// an error hook runs before the response: the url is still there to read
-	it('for a route that reads the url, unless only an error hook does', () => {
+	// an error hook, or a read of `request`, runs before the response: the
+	// url is still there to read
+	it('for a route that reads `path`, unless only an error hook does', () => {
 		const light = (app: Elysia) => {
 			const instance = app.get('/a/:id', () => 'a') as AnyElysia
 			void instance.fetch
@@ -914,6 +1051,10 @@ describe('native lane: stands down', () => {
 		expect(light(create())).toBe(true)
 		expect(light(create().onError(({ path }) => path))).toBe(true)
 		expect(light(create().onError((context) => context.path))).toBe(true)
+		expect(
+			light(create().onBeforeHandle(({ request }) => void request))
+		).toBe(true)
+		expect(light(create().onAfterResponse(() => {}))).toBe(true)
 		for (const hook of [
 			'onParse',
 			'onTransform',
@@ -928,6 +1069,13 @@ describe('native lane: stands down', () => {
 			]).toEqual([hook, false])
 		expect(
 			light(create().onAfterResponse(({ request }) => void request))
+		).toBe(false)
+		expect(
+			light(
+				create()
+					.derive(({ request }) => ({ kept: request }))
+					.onAfterResponse(() => {})
+			)
 		).toBe(false)
 		expect(
 			light(
@@ -959,6 +1107,30 @@ describe('native lane: stands down', () => {
 				new Elysia({ nativeStaticResponse: false }).get('/a', () => 'a')
 			)
 		).toBeUndefined()
+	})
+
+	// the way out when Bun's router and ours disagree
+	it('for `systemRouter: false`, static responses and bundles stay native', async () => {
+		const create = () =>
+			new Elysia({ precompile: true, systemRouter: false })
+				.get('/static', 'static')
+				.get('/a/:id', ({ params }) => params.id)
+				.get('/a/b', () => 'b')
+
+		const routes = nativeRoutes(create())!
+		expect(Object.keys(routes)).toEqual(['/static', '/static/'])
+		expect(routes['/static'].GET).toBeInstanceOf(Response)
+
+		const app = create()
+			.get('/page/*', index as any)
+			.get('/page/api', () => 'api')
+		expect(nativeRoutes(app)!['/page/*'].GET).toBe(index)
+
+		const port = await serve(app)
+		expect(await raw(port, '/static')).toEndWith('\nstatic')
+		expect(await raw(port, '/a/1')).toEndWith('\n1')
+		expect(await raw(port, '/a/b')).toEndWith('\nb')
+		expect(await raw(port, '/page/api')).toEndWith('\napi')
 	})
 
 	it('when one path has too many children', () => {
@@ -1073,7 +1245,7 @@ describe('native lane: stands down', () => {
 				.get('/admin', () => 'secret')
 		)
 		const prototype = Object.prototype as any
-		prototype['~light'] = 1
+		prototype['~light'] = true
 		try {
 			expect(await get('/admin')).toEndWith('denied')
 		} finally {

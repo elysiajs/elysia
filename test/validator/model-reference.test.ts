@@ -31,6 +31,11 @@ const models = {
 		t.Object({
 			value: t.Number(),
 			patch: t.Optional(t.Partial(t.Ref('node')))
+		}),
+	box: () =>
+		t.Object({
+			size: t.Refine(t.Number(), (size) => size % 2 === 0),
+			inner: t.Optional(t.Ref('box'))
 		})
 } as Record<string, () => any>
 
@@ -60,6 +65,12 @@ const asKeyword: Case[] = [
 		() => T.Array(t.String(), { contains: t.Ref('tag') }),
 		['x', 'y'],
 		['y']
+	],
+	[
+		'not next to a reference',
+		() => T.Ref('pet', { not: t.Ref('tagged') }),
+		{ legs: 4 },
+		{ legs: 4, k: 'x' }
 	],
 	[
 		'not of an object',
@@ -180,6 +191,13 @@ const plain: Case[] = [
 		() => t.Ref('node'),
 		{ value: 1, patch: { patch: { value: 2 } } },
 		{ value: 1, patch: { patch: { value: 'x' } } }
+	],
+	// a build can't freeze this check, so it is compiled at startup
+	[
+		'a refinement inside a recursive model',
+		() => t.Ref('box'),
+		{ size: 4, inner: { size: 2 } },
+		{ size: 4, inner: { size: 3 } }
 	]
 ]
 
@@ -287,6 +305,158 @@ describe('a model reference', () => {
 				await lane.dispose()
 			}
 		}
+	})
+
+	describe('keeps what is written on it', () => {
+		const even = (value: any) => value.legs % 2 === 0
+		const wrap = (schema: any) =>
+			T.Codec(schema)
+				.Decode((value: any) => ({ decoded: value }))
+				.Encode((value: any) => value.decoded)
+		const legs = () => t.Object({ legs: t.Number() })
+
+		const refused: [string, () => any, body: unknown][] = [
+			['a refinement', () => t.Refine(t.Ref('pet'), even), { legs: 3 }],
+			[
+				'a refinement of a derived model',
+				() => t.Refine(t.Partial(t.Ref('pet')) as any, even),
+				{ legs: 3 }
+			],
+			[
+				'a refinement in a registered model',
+				() => t.Ref('even'),
+				{ legs: 3 }
+			],
+			[
+				'a refinement on a recursive model',
+				() =>
+					t.Refine(
+						t.Ref('node'),
+						(node: any) => node.value % 2 === 0
+					),
+				{ value: 3 }
+			],
+			[
+				'both refinements',
+				() => t.Refine(t.Ref('even'), (value: any) => value.legs > 2),
+				{ legs: 2 }
+			],
+			[
+				'the refinement of the model next to its own',
+				() => t.Refine(t.Ref('even'), (value: any) => value.legs > 2),
+				{ legs: 3 }
+			],
+			// a reference narrows its model, it never opens it
+			[
+				'a stricter bound',
+				() => t.Object({ legs: t.Ref('count', { minimum: 4 }) }),
+				{ legs: 2 }
+			],
+			[
+				'a pattern next to the pattern of the model',
+				() => t.Object({ code: t.Ref('code', { pattern: 'z$' }) }),
+				{ code: 'abcde' }
+			],
+			[
+				'a stricter minContains',
+				() => t.Object({ list: t.Ref('list', { minContains: 2 }) }),
+				{ list: ['a'] }
+			],
+			[
+				'the bound of the model over a looser one',
+				() => t.Object({ code: t.Ref('code', { minLength: 1 }) }),
+				{ code: 'a' }
+			],
+			[
+				'the pattern of the model over another one',
+				() => t.Object({ code: t.Ref('code', { pattern: '^b' }) }),
+				{ code: 'bcdef' }
+			]
+		]
+
+		const decoded: [string, () => any, body: unknown, reply: unknown][] = [
+			[
+				'a codec',
+				() => wrap(t.Ref('pet')),
+				{ legs: 4 },
+				{ decoded: { legs: 4 } }
+			],
+			[
+				'a codec of a derived model',
+				() => wrap(t.Partial(t.Ref('pet'))),
+				{ legs: 4 },
+				{ decoded: { legs: 4 } }
+			],
+			[
+				'a codec around the codec of the model',
+				() => wrap(t.Ref('wrapped')),
+				{ legs: 4 },
+				{ decoded: { decoded: { legs: 4 } } }
+			],
+			[
+				'a default',
+				() => t.Object({ pet: t.Ref('pet', { default: { legs: 2 } }) }),
+				{},
+				{ pet: { legs: 2 } }
+			]
+		]
+
+		for (const factory of [
+			jitHandle,
+			precompileHandle,
+			aotReconstructHandle
+		]) {
+			const send = async (schema: any, body: unknown) => {
+				const lane = await factory.make((app: any) =>
+					app
+						.model({
+							...registered(),
+							even: t.Refine(t.Partial(legs()) as any, even),
+							wrapped: wrap(legs()),
+							code: t.String({ minLength: 5, pattern: '^a' }),
+							count: t.Number({ minimum: 1 }),
+							list: t.Array(t.String(), {
+								contains: t.Literal('a'),
+								minContains: 1
+							} as any)
+						})
+						.post('/', { body: schema }, ({ body }: any) => body)
+				)
+
+				try {
+					return await lane.handle(post(body))
+				} finally {
+					await lane.dispose()
+				}
+			}
+
+			it.each(refused)(`%s (${factory.id})`, async (_, schema, body) => {
+				expect((await send(schema(), body)).status).toBe(422)
+			})
+
+			it.each(decoded)(
+				`%s (${factory.id})`,
+				async (_, schema, body, reply) => {
+					const response = await send(schema(), body)
+					expect(await response.json()).toEqual(reply as any)
+				}
+			)
+		}
+
+		it('a custom error', async () => {
+			const app = new Elysia().model({ pet: legs() }).post(
+				'/',
+				{
+					body: t.Object({
+						pet: t.Ref('pet', { error: 'not a pet' })
+					})
+				},
+				() => 'ok'
+			)
+
+			const response = await app.handle(post({ pet: 1 }))
+			expect(await response.text()).toBe('not a pet')
+		})
 	})
 
 	it('keeps undeclared fields of a recursive response out', async () => {

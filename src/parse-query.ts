@@ -1,5 +1,5 @@
 import decodeComponent from 'deuri'
-import { EmptyObject } from './utils'
+import { EmptyObject, isArray } from './utils'
 
 // bit flags
 const KEY_HAS_PLUS = 1
@@ -7,11 +7,22 @@ const KEY_NEEDS_DECODE = 2
 const VALUE_HAS_PLUS = 4
 const VALUE_NEEDS_DECODE = 8
 
+const isBracket = (s: string) =>
+	s.charCodeAt(0) === 91 && s.charCodeAt(s.length - 1) === 93
+
+function tryJson(s: string, fallback: unknown) {
+	try {
+		return JSON.parse(s)
+	} catch {
+		return fallback
+	}
+}
+
 function splitRawParts(raw: string, flags: number) {
 	const parts = raw.split(',')
 	if (flags & VALUE_NEEDS_DECODE)
 		for (let i = 0; i < parts.length; i++)
-			parts[i] = decodeComponent(parts[i]) ?? parts[i]
+			parts[i] = decodeComponent(parts[i])
 
 	return parts
 }
@@ -102,11 +113,12 @@ export function parseQueryFromURL(
 	// a repeated key becomes an array, instead of keeping the last value
 	multi = false
 ): Record<string, string> {
-	const result = new EmptyObject() as Record<string, string>
-	if (startIndex === -1) return result
+	if (startIndex === -1) return new EmptyObject()
 
 	if (array || object || multi)
 		return scanQuery(input, startIndex, multi, array, object)
+
+	const result = new EmptyObject() as Record<string, string>
 
 	const end = input.length
 	let start = startIndex + 1
@@ -169,12 +181,9 @@ function processKeyValuePair(
 	if (!hasBothKeyValuePair && effectiveEqualityIndex === startingIndex + 1)
 		return
 
-	const keySlice = input.slice(startingIndex + 1, effectiveEqualityIndex)
-
-	let finalKey = keySlice
+	let finalKey = input.slice(startingIndex + 1, effectiveEqualityIndex)
 	if (flags & KEY_HAS_PLUS) finalKey = finalKey.replace(/\+/g, ' ')
-	if (flags & KEY_NEEDS_DECODE)
-		finalKey = decodeComponent(finalKey) || finalKey
+	if (flags & KEY_NEEDS_DECODE) finalKey = decodeComponent(finalKey)
 
 	let rawValue = ''
 	let finalValue = ''
@@ -182,83 +191,46 @@ function processKeyValuePair(
 		rawValue = input.slice(equalityIndex + 1, endIndex)
 		if (flags & VALUE_HAS_PLUS) rawValue = rawValue.replace(/\+/g, ' ')
 		finalValue =
-			flags & VALUE_NEEDS_DECODE
-				? decodeComponent(rawValue) || rawValue
-				: rawValue
+			flags & VALUE_NEEDS_DECODE ? decodeComponent(rawValue) : rawValue
 	}
 
 	if (array?.[finalKey]) {
 		const currentValue = result[finalKey]
 		const isObject = object?.[finalKey]
+		const rawBracket = isBracket(rawValue)
+		let items: any
 
-		const rawBracket =
-			rawValue.charCodeAt(0) === 91 &&
-			rawValue.charCodeAt(rawValue.length - 1) === 93
-		const decodedBracket =
-			!rawBracket &&
-			finalValue.charCodeAt(0) === 91 &&
-			(finalValue as string).charCodeAt(
-				(finalValue as string).length - 1
-			) === 93
-
-		if (rawBracket || decodedBracket) {
+		if (
+			rawBracket ||
+			(finalValue !== rawValue && isBracket(finalValue))
+		) {
 			// 'ids=[]' is an explicit empty array, not ['']
-			let toBracketArray: any
-			if (rawBracket)
-				toBracketArray =
-					rawValue.length === 2
+			items = isObject ? tryJson(finalValue, null) : null
+			if (items === null)
+				items = rawBracket
+					? rawValue.length === 2
 						? []
 						: splitRawParts(rawValue.slice(1, -1), flags)
-			else {
-				const inner = (finalValue as string).slice(1, -1)
-				toBracketArray = inner === '' ? [] : inner.split(',')
-			}
+					: finalValue.length === 2
+						? []
+						: finalValue.slice(1, -1).split(',')
+		} else if (isObject && finalValue.charCodeAt(0) === 123)
+			items = tryJson(finalValue, finalValue)
+		else if (!isObject && rawValue.indexOf(',') !== -1)
+			items = splitRawParts(rawValue, flags)
+		else items = finalValue
 
-			if (isObject)
-				try {
-					finalValue = JSON.parse(finalValue) as any
-				} catch {
-					finalValue = toBracketArray
-				}
-			else finalValue = toBracketArray
-
-			if (currentValue === undefined) result[finalKey] = finalValue
-			else if (Array.isArray(currentValue))
-				for (let i = 0; i < finalValue.length; i++)
-					currentValue.push(finalValue[i])
-			else {
-				result[finalKey] = finalValue
-				result[finalKey].unshift(currentValue)
-			}
-		} else {
-			if (isObject && finalValue.charCodeAt(0) === 123) {
-				try {
-					finalValue = JSON.parse(finalValue) as any
-				} catch {}
-			} else if (!isObject && rawValue.indexOf(',') !== -1)
-				finalValue = splitRawParts(rawValue, flags) as any
-
-			if (currentValue === undefined) {
-				result[finalKey] = Array.isArray(finalValue)
-					? finalValue
-					: [finalValue]
-			} else if (Array.isArray(finalValue))
-				for (let i = 0; i < finalValue.length; i++)
-					currentValue.push(finalValue[i])
-			else currentValue.push(finalValue)
-		}
-	} else if (object?.[finalKey] && finalValue.charCodeAt(0) === 123) {
-		try {
-			result[finalKey] = JSON.parse(finalValue)
-		} catch {
-			result[finalKey] = finalValue
-		}
-	} else if (multi) {
+		if (currentValue === undefined)
+			result[finalKey] = isArray(items) ? items : [items]
+		else if (isArray(items))
+			for (let i = 0; i < items.length; i++) currentValue.push(items[i])
+		else currentValue.push(items)
+	} else if (object?.[finalKey] && finalValue.charCodeAt(0) === 123)
+		result[finalKey] = tryJson(finalValue, finalValue)
+	else if (multi) {
 		const currentValue = result[finalKey]
 		if (currentValue === undefined) result[finalKey] = finalValue
-		else if (Array.isArray(currentValue)) currentValue.push(finalValue)
+		else if (isArray(currentValue)) currentValue.push(finalValue)
 		else result[finalKey] = [currentValue, finalValue]
-	} else {
-		result[finalKey] = finalValue
-	}
+	} else result[finalKey] = finalValue
 }

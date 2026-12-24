@@ -1,7 +1,7 @@
 import { Refine, Unsafe } from '../typebox-type'
 import type { Static, TSchema } from 'typebox'
 
-import { isEmpty } from '../../utils'
+import { freeze, isEmpty } from '../../utils'
 import { ELYSIA_TYPES } from '../constants'
 import type { ArrayBufferOptions } from '../types'
 import {
@@ -23,7 +23,7 @@ export function bufferType<S extends TSchema>(
 		base ??= createBase()
 
 		if (!property || isEmpty(property))
-			return (empty ??= Object.freeze(elyType(tag, base)))
+			return (empty ??= freeze(elyType(tag, base)))
 
 		// `base` already refines the instance type, but TypeBox runs every
 		// refinement to collect errors, on `null` as well

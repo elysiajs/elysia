@@ -1,8 +1,15 @@
 import {
 	EmptyObject,
+	assign,
+	entries,
+	getPrototypeOf,
+	isArray,
 	isByteStream,
+	isFn,
 	isNotEmpty,
+	isStr,
 	isThenable,
+	keepURL,
 	list,
 	nullObject,
 	sseData,
@@ -60,17 +67,39 @@ export function materializeSetHeaders(set: Context['set']) {
 	const headers = set.headers
 	if ((headers as any)[defaultHeaders] !== headers) return headers
 
-	return (set.headers = Object.assign(new EmptyObject(), headers))
+	return (set.headers = assign(new EmptyObject(), headers))
 }
-
-const sseFormat = (data: string) => sseData(data) + '\n'
-const identityFormat = (data: string) => data
 
 export const isImmutableFileStatus = (status: unknown) =>
 	status === 206 || status === 304 || status === 412 || status === 416
 
-const isNullBodyStatus = (status: unknown) =>
+export const isNullBodyStatus = (status: unknown) =>
 	status === 204 || status === 205 || status === 304
+
+const zeroHWM = { highWaterMark: 0 }
+
+function pullStream(
+	read: () => Promise<IteratorResult<unknown>>,
+	cancel: (reason?: unknown) => unknown,
+	zero?: 1,
+	map?: (value: unknown) => unknown
+) {
+	return new ReadableStream(
+		{
+			async pull(controller) {
+				try {
+					const { done, value } = await read()
+					if (done) controller.close()
+					else controller.enqueue(map ? map(value) : value)
+				} catch (error) {
+					controller.error(error)
+				}
+			},
+			cancel: cancel as any
+		},
+		zero ? zeroHWM : undefined
+	)
+}
 
 export function normalizeContentType(contentType: string) {
 	if (contentType === 'application/json') return contentType
@@ -112,29 +141,19 @@ export function toWebBody(body: any) {
 
 	let iterator: AsyncIterator<unknown>
 
-	return new ReadableStream(
-		{
-			async pull(controller) {
-				const { done, value } = await (iterator ??=
-					body[Symbol.asyncIterator]()).next()
-
-				if (done) return controller.close()
-
-				controller.enqueue(
-					typeof value === 'string'
-						? textEncoder.encode(value)
-						: // copied as undici does
-							value instanceof Uint8Array ||
-							  value instanceof ArrayBuffer
-							? new Uint8Array(value as Uint8Array)
-							: value
-				)
-			},
-			cancel() {
-				body.destroy?.()
-			}
+	return pullStream(
+		() => (iterator ??= body[Symbol.asyncIterator]()).next(),
+		() => {
+			body.destroy?.()
 		},
-		{ highWaterMark: 0 }
+		1,
+		(value) =>
+			typeof value === 'string'
+				? textEncoder.encode(value)
+				: // copied as undici does
+					value instanceof Uint8Array || value instanceof ArrayBuffer
+					? new Uint8Array(value as Uint8Array)
+					: value
 	)
 }
 
@@ -150,46 +169,40 @@ export function handleFile(
 	if (rangeHeader && isResumable(request!, set?.headers)) {
 		const match = /^bytes=(\d*)-(\d*)/i.exec(rangeHeader)
 		if (match) {
-			let start: number
-			let end: number
+			const [, s, e] = match
+			const start = s ? +s : e ? Math.max(0, size - +e) : 0
+			const end = s && e ? Math.min(+e, size - 1) : size - 1
+			const invalid = (!s && !e) || start >= size || start > end
 
-			if (!match[1] && match[2]) {
-				const suffix = parseInt(match[2])
-				start = Math.max(0, size - suffix)
-				end = size - 1
-			} else {
-				start = match[1] ? parseInt(match[1]) : 0
-				end = match[2]
-					? Math.min(parseInt(match[2]), size - 1)
-					: size - 1
-			}
-
-			const setHeaders = set?.headers ?? new EmptyObject()
-			const rangeRes = (
-				body: Blob | null,
-				status: number,
-				headers: Record<string, string>
-			) =>
-				new Response(body, {
-					status,
-					headers: mergeHeaders(new Headers(headers), setHeaders)
-				})
-
-			if ((!match[1] && !match[2]) || start >= size || start > end)
-				return rangeRes(null, 416, {
-					'content-range': `bytes */${size}`,
-					'content-length': '0'
-				})
-
-			return rangeRes(
-				toWebBody(
-					(response as any).slice(start, end + 1, response.type)
-				),
-				206,
+			return new Response(
+				invalid
+					? null
+					: toWebBody(
+							(response as any).slice(
+								start,
+								end + 1,
+								response.type
+							)
+						),
 				{
-					'accept-ranges': 'bytes',
-					'content-range': `bytes ${start}-${end}/${size}`,
-					'content-length': String(end - start + 1)
+					status: invalid ? 416 : 206,
+					headers: mergeHeaders(
+						new Headers(
+							invalid
+								? {
+										'content-range': `bytes */${size}`,
+										'content-length': '0'
+									}
+								: {
+										'accept-ranges': 'bytes',
+										'content-range': `bytes ${start}-${end}/${size}`,
+										'content-length': String(
+											end - start + 1
+										)
+									}
+						),
+						set?.headers ?? new EmptyObject()
+					)
 				}
 			)
 		}
@@ -223,7 +236,7 @@ export function handleFile(
 
 	return new Response(body, {
 		status: set.status as number,
-		headers: Object.assign(defaultHeader, set.headers)
+		headers: assign(defaultHeader, set.headers)
 	})
 }
 
@@ -245,9 +258,7 @@ export function parseSetCookies(headers: Headers, setCookies: string[]) {
 	if (!headers) return headers
 
 	headers.delete(setCookie)
-
-	for (let i = 0; i < setCookies.length; i++)
-		headers.append(setCookie, setCookies[i])
+	for (const cookie of setCookies) headers.append(setCookie, cookie)
 
 	return headers
 }
@@ -260,8 +271,7 @@ export function responseToSetHeaders(response: Response, set?: Context['set']) {
 
 	const headers: Record<string, any> = set?.headers ?? new EmptyObject()
 	if (response) {
-		if (hasHeaderShorthand)
-			Object.assign(headers, response.headers.toJSON())
+		if (hasHeaderShorthand) assign(headers, response.headers.toJSON())
 		else
 			for (const [key, value] of response.headers.entries())
 				headers[key] = value
@@ -298,42 +308,33 @@ const describesFields = (schema: any): boolean =>
 	schema?.type === 'array' ||
 	!!schema?.allOf?.some(describesFields)
 
-const hasFields = (value: unknown) =>
-	Array.isArray(value) ||
-	Object.prototype.toString.call(value) === '[object Object]'
-
-const hasToSSE = (v: any) => typeof v?.toSSE === 'function'
-
-// an sse() payload carries a `toSSE` function; a data chunk with a key of
-// that name is not one
-const unwrapChunk = (chunk: any, value: any, typedSSE: boolean) =>
-	hasToSSE(chunk)
-		? { ...chunk, ...value, data: value.data }
-		: typedSSE
-			? value.data
-			: value
+const hasToSSE = (v: any) => isFn(v?.toSSE)
 
 function cleanChunk(validator: any, chunk: any, typedSSE: boolean) {
-	const payload = hasToSSE(chunk)
-		? { ...chunk }
-		: typedSSE
-			? { data: chunk }
-			: chunk
+	// an sse() payload carries a `toSSE` function; a data chunk with a key of
+	// that name is not one
+	const isEvent = hasToSSE(chunk)
+	const payload = isEvent ? { ...chunk } : typedSSE ? { data: chunk } : chunk
+	const unwrap = (value: any) =>
+		isEvent
+			? { ...chunk, ...value, data: value.data }
+			: typedSSE
+				? value.data
+				: value
 
 	if (validator.Clean)
-		return hasFields(payload) || !describesFields(validator.schema)
-			? unwrapChunk(chunk, validator.Clean(payload), typedSSE)
+		return isArray(payload) ||
+			Object.prototype.toString.call(payload) === '[object Object]' ||
+			!describesFields(validator.schema)
+			? unwrap(validator.Clean(payload))
 			: chunk
 
 	try {
 		const parsed: any = validator.EncodeFrom(payload, 'response', true)
 
 		return parsed instanceof Promise
-			? parsed.then(
-					(value) => unwrapChunk(chunk, value, typedSSE),
-					() => chunk
-				)
-			: unwrapChunk(chunk, parsed, typedSSE)
+			? parsed.then(unwrap, () => chunk)
+			: unwrap(parsed)
 	} catch {
 		return chunk
 	}
@@ -359,6 +360,8 @@ export function createStreamHandler({
 		// `null` request = static pre-mapping (`mapStaticValue`), don't consume
 		if (request === null) return undefined!
 
+		keepURL(request)
+
 		if (isByteStream(generator)) {
 			if (generator.locked)
 				throw new TypeError(
@@ -383,8 +386,7 @@ export function createStreamHandler({
 			)
 		}
 
-		// taken before the first pull: a stream the error hook answers with
-		// is not this route's response
+		// taken before the first pull, may yield a status line
 		const pickChunk = (set as any)?.['~chunk']
 		if (pickChunk) (set as any)['~chunk'] = undefined
 
@@ -436,6 +438,7 @@ export function createStreamHandler({
 				const validator = pickChunk(
 					wrapped ? value.status : (set?.status ?? 200)
 				)
+
 				if (validator) {
 					let body = wrapped ? value.response : value
 					if (isThenable(body)) body = await body
@@ -489,8 +492,6 @@ export function createStreamHandler({
 								| undefined
 						)?.startsWith('text/event-stream'))))
 
-		const format = isSSE ? sseFormat : identityFormat
-
 		const contentType = isSSE
 			? 'text/event-stream'
 			: init?.value && typeof init?.value === 'object'
@@ -519,40 +520,31 @@ export function createStreamHandler({
 			yieldedStream && !init!.done ? sourceIterator : undefined
 
 		let end = false
-		let finalizing: Promise<void> | undefined
 		let onAbort: (() => void) | undefined
 		const signal = request?.signal
+		// one controller per stream: callbacks close over it once, not per chunk
+		let controller!: ReadableStreamDefaultController
 
-		const finalize = (
-			mode: 'close' | 'error',
-			controller?: ReadableStreamDefaultController,
-			error?: unknown
-		) => {
-			if (end) return finalizing
+		const finalize = (mode?: 1 | 2, error?: unknown) => {
+			if (end) return
 
 			end = true
 			if (signal && onAbort) {
 				signal.removeEventListener('abort', onAbort)
 				onAbort = undefined
 			}
-			finalizing = safeReturn(iterator).then(() =>
-				safeReturn(outerIterator)
-			)
+			safeReturn(iterator).then(() => safeReturn(outerIterator))
 
-			if (!controller) return finalizing
-
-			try {
-				if (mode === 'error') controller.error(error)
-				else controller.close()
-			} catch {}
+			if (mode)
+				try {
+					if (mode === 2) controller.error(error)
+					else controller.close()
+				} catch {}
 		}
 
 		// Synchronous except for a Blob, whose bytes arrive later: an async
 		// function here cost a Promise and an await per chunk
-		const enqueueValue = (
-			controller: ReadableStreamDefaultController,
-			value: unknown
-		): Promise<void> | undefined => {
+		const enqueueValue = (value: unknown): Promise<void> | undefined => {
 			let chunk: Uint8Array
 			if (hasToSSE(value))
 				// @ts-ignore
@@ -568,14 +560,13 @@ export function createStreamHandler({
 					value.byteOffset,
 					value.byteLength
 				)
-			else
-				chunk = textEncoder.encode(
-					format(
-						typeof value === 'object'
-							? JSON.stringify(value)
-							: (value as any).toString()
-					)
-				)
+			else {
+				const raw =
+					typeof value === 'object'
+						? JSON.stringify(value)
+						: (value as any).toString()
+				chunk = textEncoder.encode(isSSE ? sseData(raw) + '\n' : raw)
+			}
 
 			controller.enqueue(chunk)
 		}
@@ -586,36 +577,24 @@ export function createStreamHandler({
 
 		const enqueueWith = (validator: any): typeof enqueueValue =>
 			validator?.Clean || validator?.mayReturnPromise
-				? (controller, value) => {
+				? (value) => {
 						const cleaned = cleanChunk(validator, value, typedSSE)
 
 						return cleaned instanceof Promise && cleaned !== value
-							? cleaned.then(enqueueValue.bind(null, controller))
-							: enqueueValue(controller, cleaned)
+							? cleaned.then(enqueueValue)
+							: enqueueValue(cleaned)
 					}
 				: enqueueValue
 
 		const enqueueChunk = enqueueWith(validator)
-
-		// one controller per stream: the pull callbacks are made once, not per
-		// chunk
-		let controller!: ReadableStreamDefaultController
-
-		const fail = (error: unknown) => {
-			finalize('error', controller, error)
-		}
+		const fail = (error: unknown) => finalize(2, error)
 
 		// `null` / `undefined` are skipped; returning without an enqueue
 		// would leave the stream waiting for a pull that never comes
 		const step = (
 			result: IteratorResult<unknown>
 		): Promise<void> | undefined => {
-			while (true) {
-				if (result.done || end) {
-					finalize('close', controller)
-					return
-				}
-
+			while (!result.done && !end) {
 				const chunk = result.value
 				// the status line is sent: the body of a yielded status, under
 				// its own schema, is the last chunk
@@ -626,10 +605,10 @@ export function createStreamHandler({
 								sourceStream
 									? undefined
 									: pickChunk?.(chunk.status)
-							)(controller, chunk.response)
-					).then(() => finalize('close', controller))
+							)(chunk.response)
+					).then(() => finalize(1))
 
-				if (chunk != null) return enqueueChunk(controller, chunk)
+				if (chunk != null) return enqueueChunk(chunk)
 
 				const next = iterator.next() as
 					| IteratorResult<unknown>
@@ -638,6 +617,8 @@ export function createStreamHandler({
 
 				result = next as IteratorResult<unknown>
 			}
+
+			finalize(1)
 		}
 
 		return new Response(
@@ -647,7 +628,7 @@ export function createStreamHandler({
 						controller = c
 
 						if (signal) {
-							onAbort = () => finalize('close', controller)
+							onAbort = () => finalize(1)
 
 							if (signal.aborted) onAbort()
 							else
@@ -659,9 +640,7 @@ export function createStreamHandler({
 						if (!init || yieldedStream || init.value == null) return
 
 						try {
-							return enqueueChunk(controller, init.value)?.catch(
-								fail
-							)
+							return enqueueChunk(init.value)?.catch(fail)
 						} catch (error) {
 							fail(error)
 						}
@@ -689,10 +668,10 @@ export function createStreamHandler({
 					},
 
 					cancel() {
-						finalize('close')
+						finalize()
 					}
 				},
-				typedSSE ? { highWaterMark: 0 } : undefined
+				typedSSE ? zeroHWM : undefined
 			),
 			set as any
 		)
@@ -705,22 +684,18 @@ export async function* streamResponse(response: Response) {
 }
 
 export function handleSet(set: Context['set']) {
-	if (typeof set.status === 'string')
+	if (isStr(set.status))
 		set.status = StatusMap[set.status as keyof typeof StatusMap]
 
 	if (set.headers instanceof Headers) normalizeHeaders(set)
 
-	const proto = Object.getPrototypeOf(set.headers)
+	const proto = getPrototypeOf(set.headers)
 	if (
 		proto !== null &&
 		proto !== Object.prototype &&
 		proto !== EmptyObject.prototype
-	) {
-		const flat: Record<string, unknown> = new EmptyObject()
-
-		for (const key of Object.keys(set.headers)) flat[key] = set.headers[key]
-		set.headers = flat as Context['set']['headers']
-	}
+	)
+		set.headers = assign(new EmptyObject(), set.headers)
 
 	if (set.cookie && isNotEmpty(set.cookie)) {
 		const pending = (set as { '~sign'?: Function })['~sign']?.(set)
@@ -752,30 +727,11 @@ export function handleSet(set: Context['set']) {
 		}
 	}
 
-	if (set.headers[setCookie] && Array.isArray(set.headers[setCookie]))
+	if (set.headers[setCookie] && isArray(set.headers[setCookie]))
 		set.headers = parseSetCookies(
 			new Headers(set.headers as any) as Headers,
 			set.headers[setCookie]
 		) as any
-}
-
-function applySetHeaders(
-	target: Headers,
-	setHeaders: Context['set']['headers'],
-	present: Headers
-) {
-	let cookies: string[] | undefined
-	for (const [key, value] of setHeaders instanceof Headers
-		? setHeaders
-		: (Object.entries(setHeaders) as [string, string][]))
-		if (key.length === 10 && key.toLowerCase() === setCookie) {
-			cookies ??= target.getSetCookie()
-			for (const cookie of list(value))
-				if (!cookies.includes(cookie)) {
-					target.append(setCookie, cookie)
-					cookies.push(cookie)
-				}
-		} else if (!present.has(key)) target.set(key, value)
 }
 
 function mergeHeaders(
@@ -783,7 +739,18 @@ function mergeHeaders(
 	setHeaders: Context['set']['headers']
 ) {
 	const headers = new Headers(responseHeaders)
-	applySetHeaders(headers, setHeaders, responseHeaders)
+	let cookies: string[] | undefined
+	for (const [key, value] of setHeaders instanceof Headers
+		? setHeaders
+		: (entries(setHeaders) as [string, string][]))
+		if (key.length === 10 && key.toLowerCase() === setCookie) {
+			cookies ??= headers.getSetCookie()
+			for (const cookie of list(value))
+				if (!cookies.includes(cookie)) {
+					headers.append(setCookie, cookie)
+					cookies.push(cookie)
+				}
+		} else if (!responseHeaders.has(key)) headers.set(key, value)
 
 	return headers
 }
@@ -795,14 +762,9 @@ function cancelPropagatingBody(
 ) {
 	const reader = clonedBody.getReader()
 
-	return new ReadableStream({
-		async pull(controller) {
-			const { done, value } = await reader.read()
-
-			if (done) controller.close()
-			else controller.enqueue(value)
-		},
-		cancel(reason) {
+	return pullStream(
+		() => reader.read(),
+		(reason) => {
 			if (preserveOrphan) {
 				// Tee waits for every branch before resolving cancellation
 				// Detach this response while leaving the owner reusable branch intact
@@ -813,7 +775,7 @@ function cancelPropagatingBody(
 			orphanedBranch.cancel(reason)
 			return reader.cancel(reason)
 		}
-	})
+	)
 }
 
 export function createResponseHandler() {
@@ -844,12 +806,10 @@ export function createResponseHandler() {
 			status = response.status === 200 ? set.status : response.status
 			if (typeof status === 'string')
 				status = StatusMap[status as keyof typeof StatusMap]
-			const statusUnchanged =
-				status === undefined || status === response.status
 
 			if (
 				!mustClone &&
-				statusUnchanged &&
+				(status === undefined || status === response.status) &&
 				!set.cookie &&
 				!isNotEmpty(set.headers)
 			)
@@ -908,26 +868,18 @@ interface Pending<T> {
 }
 
 function streamIterator(source: ReadableStream): AsyncIterator<unknown> {
-	let reader:
-		| {
-				read(): Promise<IteratorResult<unknown>>
-				cancel(reason?: unknown): Promise<void>
-				releaseLock(): void
-		  }
-		| undefined
+	let reader: any
 
 	return {
-		next: () => (reader ??= source.getReader()).read(),
+		next: () =>
+			(reader ??= source.getReader()).read() as Promise<
+				IteratorResult<unknown>
+			>,
 		async return(reason?: unknown) {
-			if (!reader) {
-				await source.cancel(reason)
-				return doneResult
-			}
-
 			try {
-				await reader.cancel(reason)
+				await (reader ?? source).cancel(reason)
 			} finally {
-				reader.releaseLock()
+				reader?.releaseLock()
 			}
 
 			return doneResult
@@ -952,22 +904,10 @@ export function observeStream(
 		[Symbol.asyncIterator]: () => streamIterator(source)
 	})
 
-	const body = new ReadableStream(
-		{
-			async pull(controller) {
-				try {
-					const result = await value.next()
-					if (result.done) controller.close()
-					else controller.enqueue(result.value)
-				} catch (error) {
-					controller.error(error)
-				}
-			},
-			cancel(reason) {
-				return value.return?.(reason) as Promise<void> | undefined
-			}
-		},
-		{ highWaterMark: 0 }
+	const body = pullStream(
+		() => value.next(),
+		(reason) => value.return?.(reason) as Promise<void> | undefined,
+		1
 	)
 
 	if ((source as any).sse === true) (body as any).sse = true
@@ -980,19 +920,16 @@ function makeAsyncIter<T>(
 	next: () => Promise<IteratorResult<T>>,
 	onStop?: () => void
 ) {
-	return Object.assign(nullObject() as AsyncIterableIterator<T>, {
+	return assign(nullObject() as AsyncIterableIterator<T>, {
 		[Symbol.asyncIterator]() {
 			return this
 		},
 		next,
-		return: (result?: unknown) => {
-			onStop?.()
-			return Promise.resolve({ done: true as const, value: result as T })
-		},
-		throw: (error?: unknown) => {
-			onStop?.()
-			return Promise.reject(error)
-		}
+		return: (value?: unknown) => (
+			onStop?.(),
+			Promise.resolve({ done: true as const, value: value as T })
+		),
+		throw: (error?: unknown) => (onStop?.(), Promise.reject(error))
 	})
 }
 
@@ -1022,19 +959,17 @@ export function tee<T>(
 	const buffer: T[] = []
 	const sizes: number[] = []
 	let windowBytes = 0
-	let done = false
 	let stopped = false
-	let failed = false
-	let sourceError: unknown
-	// a generator's `return` value is the response when nothing was yielded
-	let end: IteratorResult<T> = doneResult as IteratorResult<any>
+	let settled: Promise<IteratorResult<T>> | undefined
 	let drainResume: (() => void) | null = null
 	let pending: Pending<T> | null = null
 
-	let finish!: Pending<T>
-	const completed = new Promise<IteratorResult<T>>(
-		(resolve, reject) => (finish = { resolve, reject })
-	)
+	let resolveCompleted!: (r: IteratorResult<T>) => void
+	let rejectCompleted!: (e: unknown) => void
+	const completed = new Promise<IteratorResult<T>>((resolve, reject) => {
+		resolveCompleted = resolve
+		rejectCompleted = reject
+	})
 	// nobody may await the completion iterator
 	completed.catch(() => {})
 
@@ -1057,19 +992,19 @@ export function tee<T>(
 		takePending()?.resolve(doneResult)
 
 		if (stopped) return
-		stopped = done = true
+		stopped = true
+		settled ??= Promise.resolve(doneResult as IteratorResult<T>)
 		buffer.length = sizes.length = windowBytes = 0
 		resumeProducer()
-
-		try {
-			const r = iterator.return?.()
-			if (isThenable(r)) Promise.resolve(r).catch(() => {})
-		} catch {}
-
-		finish.resolve(doneResult)
+		void safeReturn(iterator as AsyncIterator<unknown>)
+		resolveCompleted(doneResult as IteratorResult<T>)
 	}
 
 	;(async () => {
+		// a generator's `return` value is the response when nothing was yielded
+		let end: IteratorResult<T> = doneResult as IteratorResult<any>
+		let failed = false
+		let sourceError: unknown
 		try {
 			let result: IteratorResult<T> | undefined
 
@@ -1105,15 +1040,16 @@ export function tee<T>(
 			failed = !stopped
 			sourceError = error
 		} finally {
-			done = true
-
 			const p = takePending()
 			if (failed) {
+				settled = Promise.reject(sourceError)
+				settled.catch(() => {})
 				p?.reject(sourceError)
-				finish.reject(sourceError)
+				rejectCompleted(sourceError)
 			} else {
+				settled ??= Promise.resolve(end)
 				p?.resolve(end)
-				finish.resolve(doneResult)
+				resolveCompleted(doneResult as IteratorResult<T>)
 			}
 		}
 	})()
@@ -1128,12 +1064,11 @@ export function tee<T>(
 			return Promise.resolve({ done: false, value })
 		}
 
-		if (failed) return Promise.reject(sourceError)
-		if (done) return Promise.resolve(end)
+		if (settled) return settled
 
-		return new Promise<IteratorResult<T>>(
-			(resolve, reject) => (pending = { resolve, reject })
-		)
+		return new Promise<IteratorResult<T>>((resolve, reject) => {
+			pending = { resolve, reject }
+		})
 	}, stop)
 
 	const observer = makeAsyncIter<T>(() => completed)

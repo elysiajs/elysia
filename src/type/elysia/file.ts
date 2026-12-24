@@ -1,7 +1,7 @@
 import { Refine, Unsafe } from '../typebox-type'
 import type { Type } from 'typebox'
 
-import { isBlob, isEmpty } from '../../utils'
+import { freeze, isBlob, isEmpty, isStr } from '../../utils'
 import { ASYNC_REFINE, ELYSIA_TYPES } from '../constants'
 import type { FileOptions, FilesOptions, FileType } from '../types'
 import {
@@ -37,7 +37,7 @@ export function File(options?: FileOptions) {
 	)
 
 	if (!options || isEmpty(options))
-		return (emptyFile ??= Object.freeze(
+		return (emptyFile ??= freeze(
 			elyType(ELYSIA_TYPES.File, cloneSchema(BaseFile))
 		))
 
@@ -68,8 +68,9 @@ function FileWithProperty(options: FilesOptions) {
 	}
 
 	if (options.type) {
-		const types: FileType[] =
-			typeof options.type === 'string' ? [options.type] : options.type
+		const types: FileType[] = isStr(options.type)
+			? [options.type]
+			: options.type
 
 		const message =
 			types.length === 1

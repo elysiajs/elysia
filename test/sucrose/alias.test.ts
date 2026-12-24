@@ -17,6 +17,7 @@ const everything = [
 	'cookie',
 	'headers',
 	'query',
+	'request',
 	'route',
 	'set',
 	'url'

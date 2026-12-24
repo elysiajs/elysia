@@ -1,5 +1,4 @@
 import { describe, it, expect, beforeEach, afterEach } from 'bun:test'
-import { createNativeLane } from '../../src/handler/fetch'
 import { Elysia, t } from '../../src'
 import { Validator } from '../../src/validator'
 import { Compiled } from '../../src/compile/aot'
@@ -104,7 +103,7 @@ describe('AOT handler freeze', () => {
 
 	it('does not take whether it reads the url from a polluted prototype', async () => {
 		Object.defineProperty(Object.prototype, 'l', {
-			value: 2,
+			value: true,
 			configurable: true
 		})
 		try {
@@ -119,10 +118,8 @@ describe('AOT handler freeze', () => {
 		}
 	})
 
-	// above level 1 the native lane answers without the compiled route
 	it.each([
-		[2, () => new Elysia().get('/', () => 'ok')],
-		[2, () => new Elysia().get('/', ({ params }) => params)],
+		[true, () => new Elysia().get('/', ({ params }) => params)],
 		[
 			undefined,
 			() =>
@@ -133,53 +130,13 @@ describe('AOT handler freeze', () => {
 		[
 			undefined,
 			() => new Elysia().get('/', (...all: unknown[]) => all.length)
-		],
-		[3, () => new Elysia().get('/', ({ query }) => query)],
-		[1, () => new Elysia().get('/', ({ headers }) => headers)],
-		[1, () => new Elysia().get('/', ({ route }) => route)],
-		[1, () => new Elysia().get('/', ({ set }) => set.status)],
-		[4, () => new Elysia().post('/', ({ body }) => body)],
-		[1, () => new Elysia().post('/', ({ body, query }) => [body, query])],
-		[
-			1,
-			() => new Elysia().post('/', ({ body, headers }) => [body, headers])
-		],
-		[
-			1,
-			() => new Elysia().post('/', { body: t.Any() }, ({ body }) => body)
-		],
-		[
-			1,
-			() => new Elysia().post('/', { parse: 'text' }, ({ body }) => body)
-		],
-		[1, () => new Elysia().onError(() => {}).post('/', ({ body }) => body)],
-		[
-			1,
-			() =>
-				new Elysia()
-					.onAfterHandle(() => {})
-					.post('/', ({ body }) => body)
-		],
-		[
-			1,
-			() =>
-				new Elysia().post(
-					'/',
-					{ cookie: t.Cookie({}) },
-					({ body }) => body
-				)
-		],
-		[1, () => new Elysia().onError(() => {}).get('/', () => 'ok')],
-		[1, () => new Elysia().onAfterHandle(() => {}).get('/', () => 'ok')],
-		[1, () => new Elysia().onBeforeHandle(() => {}).get('/', () => 'ok')],
-		[1, () => new Elysia().get('/', { query: t.Object({}) }, () => 'ok')],
-		[1, () => new Elysia().get('/', { response: t.String() }, () => 'ok')]
-	] as [number | undefined, () => Elysia][])(
-		'carries how much of the route is left to run: %i, %p',
+		]
+	] as [boolean | undefined, () => Elysia][])(
+		'carries whether a handler can hold the whole context: %p, %p',
 		async (light, build) => {
 			const frozen = await compileFromFrozenHandler(build)
 
-			expect(frozen['compiled']![0]!['~light'] as unknown).toBe(light)
+			expect(frozen['compiled']![0]!['~light']).toBe(light)
 		}
 	)
 
@@ -226,30 +183,6 @@ describe('AOT handler freeze', () => {
 		} finally {
 			if (previousNodeEnv === undefined) delete process.env.NODE_ENV
 			else process.env.NODE_ENV = previousNodeEnv
-		}
-	})
-
-	// same route shape, but only the built handler can do without a context
-	it('passes the context to a runtime handler that has a default for it', async () => {
-		;(new Elysia().get('/', () => 'build') as any).compile()
-		const handlers = endHandlerCapture()
-		endValidatorCapture()
-		registerManifest({ handlers: materialiseHandlers(handlers) })
-
-		delete process.env.ELYSIA_AOT_BUILD
-		const handler = (context: any = { path: 'default' }) => context.path
-		const app = new Elysia().get('/', handler) as any
-		app.compile()
-		expect(app.compiled[0]['~light']).toBe(2)
-
-		const lane = createNativeLane(app, app.fetch)(0, 'GET', [], handler)
-		// the first request finds the compiled route, the next ones reuse it
-		for (let i = 0; i < 2; i++) {
-			const response = (await lane(
-				new Request('http://localhost/'),
-				null
-			)) as Response
-			expect(await response.text()).not.toBe('default')
 		}
 	})
 
@@ -307,7 +240,7 @@ describe('AOT handler emit dedup', () => {
 		expect(
 			(
 				src.match(
-					/const _w\d+ = \{ a: _a0, f: _h0, k: \d+, l: [123] \}/g
+					/const _w\d+ = \{ a: _a0, f: _h0, k: \d+, l: true \}/g
 				) ?? []
 			).length
 		).toBe(3)

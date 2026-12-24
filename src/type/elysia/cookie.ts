@@ -2,6 +2,8 @@ import type { TObject, TProperties, TSchema } from 'typebox'
 
 import { ObjectType } from './object'
 import type { CookieValidatorOptions } from '../types'
+import { create, getPrototypeOf } from '../../utils'
+import { isObj, ownDescriptors } from '../shared'
 
 const COOKIE_OPTION_KEYS = [
 	'domain',
@@ -19,7 +21,7 @@ const COOKIE_OPTION_KEYS = [
 ] as const
 
 const isSchema = (value: unknown): value is TSchema =>
-	!!value && typeof value === 'object' && '~kind' in (value as object)
+	isObj(value) && '~kind' in value
 
 export interface TCookieObject<T extends TProperties> extends TObject<T> {
 	config?: CookieValidatorOptions
@@ -79,10 +81,7 @@ export function Cookie(
 						([] as unknown[]).concat(value, own)
 			}
 
-		const target = Object.create(
-			Object.getPrototypeOf(first),
-			Object.getOwnPropertyDescriptors(first)
-		)
+		const target = create(getPrototypeOf(first), ownDescriptors(first))
 		target.config = config
 		return target
 	}

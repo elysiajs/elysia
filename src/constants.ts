@@ -5,9 +5,8 @@ function mapBack<const T extends Record<string, number>>(
 ): {
 	[K in keyof T as T[K]]: K
 } {
-	const keys = Object.keys(map)
 	const result: Record<number, string> = {}
-	for (let i = 0; i < keys.length; i++) result[map[keys[i]]] = keys[i]
+	for (const key of Object.keys(map)) result[map[key]] = key
 
 	return result as any
 }
@@ -141,22 +140,18 @@ export const isBun = typeof Bun !== 'undefined'
 export const isFastly = typeof fastly !== 'undefined'
 export const isCloudflareWorker = /* @__PURE__ */ (() => {
 	try {
-		// Check for the presence of caches.default, which is a global in Workers
-		if (
+		return (
+			// Check for the presence of caches.default, which is a global in Workers
 			// @ts-ignore
-			typeof caches !== 'undefined' &&
+			(typeof caches !== 'undefined' &&
+				// @ts-ignore
+				typeof caches.default !== 'undefined') ||
 			// @ts-ignore
-			typeof caches.default !== 'undefined'
+			typeof WebSocketPair !== 'undefined'
 		)
-			return true
-
-		// @ts-ignore
-		if (typeof WebSocketPair !== 'undefined') return true
 	} catch {
 		return false
 	}
-
-	return false
 })()
 
-export const hasHeaderShorthand = isBun ? 'toJSON' in new Headers() : false
+export const hasHeaderShorthand = isBun && 'toJSON' in new Headers()

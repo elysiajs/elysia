@@ -1,10 +1,10 @@
 import type { FileType, FileUnit } from '../types'
 import type { MaybeArray, MaybePromise } from '../../types'
 import { ValidationError } from '../../error'
-import { isAsyncFunction } from '../../utils'
+import { isArray, isAsyncFunction, isFn, isStr } from '../../utils'
 import { isProduction } from '../../universal/is-production'
 import { ASYNC_REFINE } from '../constants'
-import { escapePointerSegment } from '../shared'
+import { escapePointerSegment, isObj } from '../shared'
 
 export type FileTypeDetector = (
 	file: File
@@ -13,7 +13,7 @@ export type FileTypeDetector = (
 let fileTypeDetectors: FileTypeDetector[] | undefined
 
 export function setFileTypeDetector(detector: MaybeArray<FileTypeDetector>) {
-	fileTypeDetectors = Array.isArray(detector) ? detector : [detector]
+	fileTypeDetectors = isArray(detector) ? detector : [detector]
 }
 
 let warnedMissingDetector = false
@@ -30,7 +30,7 @@ function warnMissingFileTypeDetector() {
 async function detectFileType(file: File): Promise<string | undefined> {
 	for (let i = 0; i < fileTypeDetectors!.length; i++) {
 		const result = await fileTypeDetectors![i](file)
-		const mime = typeof result === 'string' ? result : result?.mime
+		const mime = isStr(result) ? result : result?.mime
 
 		if (mime) return mime
 	}
@@ -40,7 +40,7 @@ export async function fileType(
 	file: MaybeArray<File | undefined>,
 	type: MaybeArray<FileType>
 ): Promise<boolean> {
-	if (Array.isArray(file)) {
+	if (isArray(file)) {
 		const results = await Promise.all(file.map((f) => fileType(f, type)))
 
 		return results.every(Boolean)
@@ -48,7 +48,7 @@ export async function fileType(
 
 	if (!file) return false
 
-	const types = typeof type === 'string' ? [type] : type
+	const types = isStr(type) ? [type] : type
 	if (!matchesAnyFileType(file.type, types)) return false
 
 	if (!fileTypeDetectors) {
@@ -84,9 +84,9 @@ export interface FileTypeBudget {
 }
 
 export const isAsyncPredicate = (v: any): boolean =>
-	Array.isArray(v)
+	isArray(v)
 		? v.some(isAsyncPredicate)
-		: typeof v?.check === 'function' &&
+		: isFn(v?.check) &&
 			(isAsyncFunction(v.check) || v.check[ASYNC_REFINE] === true)
 
 export function collectFileTypeChecks() {
@@ -178,9 +178,9 @@ function findInstancePath(
 	path = ''
 ): string | undefined {
 	if (value === target) return path
-	if (!value || typeof value !== 'object') return
+	if (!isObj(value)) return
 
-	if (Array.isArray(value)) {
+	if (isArray(value)) {
 		for (let i = 0; i < value.length; i++) {
 			const found = findInstancePath(value[i], target, `${path}/${i}`)
 			if (found !== undefined) return found
@@ -251,7 +251,7 @@ export function checkFileExtension(type: string, extension: string) {
 }
 
 export function parseFileUnit(size: FileUnit) {
-	if (typeof size !== 'string') return size
+	if (!isStr(size)) return size
 
 	const unit = size.slice(-1)
 	const mult = unit === 'k' ? 1024 : unit === 'm' ? 1048576 : 0

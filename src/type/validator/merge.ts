@@ -1,14 +1,29 @@
 import type { TSchema } from 'typebox/type'
 
 import { Intersect } from '../elysia/intersect'
-import { cloneNode, originalFunction } from '../shared'
-import { assignOwn } from '../../utils'
+import {
+	cloneNode,
+	defineHidden,
+	isObj,
+	originalFunction,
+	ownNames
+} from '../shared'
+import {
+	assignOwn,
+	getPrototypeOf,
+	hasOwn,
+	isArray,
+	isFn,
+	keys as keysOf,
+	nullObject
+} from '../../utils'
 
 const lowerBounds = new Set([
 	'minimum',
 	'exclusiveMinimum',
 	'minLength',
 	'minItems',
+	'minContains',
 	'minProperties'
 ])
 
@@ -17,6 +32,7 @@ const upperBounds = new Set([
 	'exclusiveMaximum',
 	'maxLength',
 	'maxItems',
+	'maxContains',
 	'maxProperties'
 ])
 
@@ -33,26 +49,35 @@ const annotations = new Set([
 	'title'
 ])
 
+// what a keyword on a `t.Ref` leaves of the same keyword on its model, undefined
+// when one value can't say both
+export function narrowKeyword(key: string, model: any, own: any) {
+	if (model === undefined || annotations.has(key)) return own
+	if (lowerBounds.has(key)) return model > own ? model : own
+	if (upperBounds.has(key)) return model < own ? model : own
+	if (key === 'additionalProperties') return own === false ? own : model
+	if (isSame(model, own)) return model
+}
+
 function isSame(a: any, b: any): boolean {
 	if (a === b) return true
-	if (typeof a === 'function' && typeof b === 'function')
-		return originalFunction(a) === originalFunction(b)
-	if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false
+	if (isFn(a) && isFn(b)) return originalFunction(a) === originalFunction(b)
+	if (!isObj(a) || !isObj(b)) return false
 
-	const proto = Object.getPrototypeOf(a)
+	const proto = getPrototypeOf(a)
 	if (
-		proto !== Object.getPrototypeOf(b) ||
+		proto !== getPrototypeOf(b) ||
 		(proto !== Object.prototype &&
 			proto !== Array.prototype &&
 			proto !== null)
 	)
 		return false
 
-	const keys = Object.getOwnPropertyNames(a)
+	const keys = ownNames(a)
 
 	return (
-		keys.length === Object.getOwnPropertyNames(b).length &&
-		keys.every((key) => Object.hasOwn(b, key) && isSame(a[key], b[key]))
+		keys.length === ownNames(b).length &&
+		keys.every((key) => hasOwn(b, key) && isSame(a[key], b[key]))
 	)
 }
 
@@ -63,7 +88,7 @@ const isAny = (node: any) =>
 	!node['~codec'] &&
 	node['~elyTyp'] === undefined &&
 	node.default === undefined &&
-	Object.keys(node).every((key) => annotations.has(key))
+	keysOf(node).every((key) => annotations.has(key))
 
 // an object that its properties, bounds and refinements fully describe
 const isFlatObject = (node: any): boolean =>
@@ -71,7 +96,7 @@ const isFlatObject = (node: any): boolean =>
 	node['~elyTyp'] === undefined &&
 	!node['~codec'] &&
 	!!node.properties &&
-	Object.keys(node).every(
+	keysOf(node).every(
 		(key) =>
 			key === 'type' ||
 			key === 'properties' ||
@@ -89,7 +114,7 @@ const isGroup = (node: any, key: 'anyOf' | 'allOf'): boolean =>
 	node['~elyTyp'] === undefined &&
 	!node['~codec'] &&
 	!node['~refine'] &&
-	Object.keys(node).every((k) => k === key || annotations.has(k)) &&
+	keysOf(node).every((k) => k === key || annotations.has(k)) &&
 	node[key].every(isObjectLike)
 
 const isObjectLike = (node: any): boolean =>
@@ -99,14 +124,6 @@ const refinementsOf = (a: any, b: any): unknown[] | undefined =>
 	a['~refine'] && b['~refine']
 		? [...a['~refine'], ...b['~refine']]
 		: (a['~refine'] ?? b['~refine'])
-
-const defineHidden = (node: any, key: string, value: unknown) =>
-	Object.defineProperty(node, key, {
-		value,
-		enumerable: false,
-		writable: true,
-		configurable: true
-	})
 
 function keepOwn(node: any, a: any, b: any) {
 	const own = cloneNode(node, node) as any
@@ -120,11 +137,11 @@ function keepOwn(node: any, a: any, b: any) {
 
 function mergeObjects(a: any, b: any): any {
 	const properties = assignOwn({}, a.properties) as Record<string, any>
-	for (const key of Object.keys(b.properties)) {
+	for (const key of keysOf(b.properties)) {
 		const property = b.properties[key]
 
 		assignOwn(properties, {
-			[key]: Object.hasOwn(properties, key)
+			[key]: hasOwn(properties, key)
 				? mergePair(properties[key], property)
 				: property
 		})
@@ -187,12 +204,27 @@ function mergeWithAny(node: any, any: any): any {
 	const open = cloneNode(node, node) as any
 	open.additionalProperties = true
 	open.properties = assignOwn({}, node.properties)
-	for (const key of Object.keys(node.properties))
+	for (const key of keysOf(node.properties))
 		assignOwn(open.properties, {
 			[key]: mergeWithAny(node.properties[key], any)
 		})
 
 	return open
+}
+
+// the values of a record and the items of a tuple, undefined when the keys differ
+function mergeEach(a: any, b: any) {
+	const keys = keysOf(a)
+	if (
+		keys.length !== keysOf(b).length ||
+		!keys.every((key) => hasOwn(b, key))
+	)
+		return
+
+	const merged: any = isArray(a) ? [] : nullObject()
+	for (const key of keys) merged[key] = mergeSchemas([a[key], b[key]])
+
+	return merged
 }
 
 // one node with the stricter bound of each side, undefined when it can't be told
@@ -211,19 +243,21 @@ function narrow(a: any, b: any): any {
 		return
 
 	const node = cloneNode(a, a) as any
-	for (const key of Object.keys(b)) {
+	for (const key of keysOf(b)) {
 		const value = b[key]
 
 		if (node[key] === undefined) node[key] = value
-		else if (lowerBounds.has(key)) node[key] = Math.max(node[key], value)
-		else if (upperBounds.has(key)) node[key] = Math.min(node[key], value)
-		else if (
-			key === 'items' &&
-			!Array.isArray(node.items) &&
-			!Array.isArray(value)
-		)
+		else if (lowerBounds.has(key) || upperBounds.has(key))
+			node[key] = narrowKeyword(key, node[key], value)
+		else if (key === 'items' && !isArray(node.items) && !isArray(value))
 			node.items = mergeSchemas([node.items, value])
 		else if (
+			key === 'patternProperties' ||
+			(key === 'items' && isArray(value))
+		) {
+			node[key] = mergeEach(node[key], value)
+			if (!node[key]) return
+		} else if (
 			!annotations.has(key) &&
 			!(key === 'type' && isIntegerOfNumber) &&
 			!isSame(node[key], value)

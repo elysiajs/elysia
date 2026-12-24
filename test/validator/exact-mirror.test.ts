@@ -119,6 +119,27 @@ describe('degraded normalization warning', () => {
 	})
 })
 
+it('strips an encoded response when a mirror fails to build', () => {
+	setExactMirror(() => {
+		throw new Error('mirror generation failed')
+	})
+
+	const validator = new TypeBoxValidator(t.Object({ at: t.Date() }), {
+		slot: 'response'
+	} as any)
+
+	const reply = { at: new Date(0), passwordHash: 'x' }
+	const warn = console.warn
+	console.warn = () => {}
+	try {
+		expect(validator.EncodeFrom(reply as any) as unknown).toEqual({
+			at: '1970-01-01T00:00:00.000Z'
+		})
+	} finally {
+		console.warn = warn
+	}
+})
+
 describe('mirror failure diagnostics', () => {
 	// `t.Cookie` parks its HMAC `secrets` on the schema itself, and this warning
 	// goes to stderr — into the log pipeline, where it is durable and widely

@@ -4,7 +4,15 @@ import type { Validator as BaseTypeBoxValidator } from 'typebox/schema'
 import { isBuiltinCoercions, type CoerceOption } from '../coerce'
 import { ELYSIA_TYPES } from '../constants'
 
-import { nullObject, evictOldestHalf } from '../../utils'
+import {
+	evictOldestHalf,
+	getPrototypeOf,
+	hasOwn,
+	isArray,
+	isFn,
+	nullObject
+} from '../../utils'
+import { isObj, touchCache } from '../shared'
 import { isCloudflareWorker } from '../../constants'
 
 const DEFAULT_CACHE_LIMIT = 1024
@@ -56,9 +64,9 @@ function walk(
 	state: WalkState,
 	root = false
 ) {
-	if (value !== null && typeof value === 'object') {
+	if (isObj(value)) {
 		const elyTyp = value['~elyTyp']
-		const proto = Object.getPrototypeOf(value)
+		const proto = getPrototypeOf(value)
 
 		if (
 			!state.isOpaque &&
@@ -98,26 +106,20 @@ function walk(
 
 		if (!state.hasCodec) {
 			const codec = value['~codec']
-			if (
-				codec !== null &&
-				typeof codec === 'object' &&
-				'encode' in codec &&
-				'decode' in codec
-			) {
+			if (isObj(codec) && 'encode' in codec && 'decode' in codec) {
 				state.hasCodec = true
 				if (!state.forceKey) state.buildKey = false
 			}
 		}
 
 		const toJSON = value.toJSON
-		if (typeof toJSON === 'function')
+		if (isFn(toJSON))
 			value = toJSON.call(value, typeof key === 'number' ? '' + key : key)
 	}
 
-	if (typeof value === 'function')
-		return state.buildKey ? quote(fnKey(value)) : ''
+	if (isFn(value)) return state.buildKey ? quote(fnKey(value)) : ''
 
-	if (value !== null && typeof value === 'object') {
+	if (isObj(value)) {
 		if (
 			value instanceof Number ||
 			value instanceof String ||
@@ -130,7 +132,7 @@ function walk(
 
 			const optional = value['~optional'] === true
 			const serialized =
-				!optional && Array.isArray(value)
+				!optional && isArray(value)
 					? walkArray(value, state, root)
 					: walkObject(value, state, optional, root)
 
@@ -170,7 +172,7 @@ function walkObject(
 	let emittedOptional = false
 
 	for (const key in value) {
-		if (!optional && !Object.hasOwn(value, key)) continue
+		if (!optional && !hasOwn(value, key)) continue
 		if (key === '~optional') emittedOptional = true
 
 		const piece = walk(
@@ -289,13 +291,6 @@ const bucketSet = (b: Bucket, c: Coercions, v: BaseTypeBoxValidator) => {
 const getRefBucket = (e: RefEntry | undefined, n: string) =>
 	e && (e.m ? e.m.get(n) : e.n === n ? e.b : undefined)
 
-const touch = <K, V>(map: Map<K, V>, key: K, value: V) => {
-	if (map.size >= DEFAULT_CACHE_LIMIT) {
-		map.delete(key)
-		map.set(key, value)
-	}
-}
-
 const modelsIds = new WeakMap<object, number>()
 let nextModelsId = 0
 let lastSchema: TSchema | undefined
@@ -348,7 +343,13 @@ export class TypeBoxValidatorCache {
 		if (refBucket) {
 			const hit = bucketGet(refBucket, coercions)
 			if (hit !== undefined) {
-				if (entry!.m) touch(entry!.m, normalize, refBucket)
+				if (entry!.m)
+					touchCache(
+						entry!.m,
+						normalize,
+						refBucket,
+						DEFAULT_CACHE_LIMIT
+					)
 				return hit
 			}
 		}
@@ -358,7 +359,7 @@ export class TypeBoxValidatorCache {
 		const key = meta.key + '\0' + normalize
 		const bucket = this.#cache.get(key)
 		if (bucket) {
-			touch(this.#cache, key, bucket)
+			touchCache(this.#cache, key, bucket, DEFAULT_CACHE_LIMIT)
 			return bucketGet(bucket, coercions)
 		}
 	}

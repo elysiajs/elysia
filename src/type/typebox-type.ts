@@ -66,7 +66,7 @@ function resolveNamespaces(): TypeboxTypeNamespaces {
 
 	if (!req)
 		throw new Error(
-			"TypeBox couldn't be loaded: this runtime has no synchronous module loader. Build with the AOT plugin ('elysia/plugin/aot/<bundler>', e.g. /bun or /vite) so TypeBox is wired statically, or register it manually with setupTypebox({ typebox: { type, system } })."
+			"TypeBox couldn't load: no sync require. Use the AOT plugin or setupTypebox()."
 		)
 
 	return { type: req('typebox/type'), system: req('typebox/system') }
@@ -140,25 +140,26 @@ export function injectTypeboxType(typebox: TypeboxTypeNamespaces) {
 	// Elysia's default is applied on first materialization only: a
 	// reinjection must never clobber a user's later `Settings.Set`
 	namespaces = typebox
-
-	Codec = typebox.type.Codec
-	Composite = typebox.type.Composite
-	Decode = typebox.type.Decode
-	Evaluate = typebox.type.Evaluate
-	Interface = typebox.type.Interface
-	Intersect = typebox.type.Intersect
-	Mapped = typebox.type.Mapped
-	Module = typebox.type.Module
-	Null = typebox.type.Null
-	Omit = typebox.type.Omit
-	Partial = typebox.type.Partial
-	Pick = typebox.type.Pick
-	ReadonlyObject = typebox.type.ReadonlyObject
-	Ref = typebox.type.Ref
-	Refine = typebox.type.Refine
-	Required = typebox.type.Required
-	Undefined = typebox.type.Undefined
-	Unsafe = typebox.type.Unsafe
+	;({
+		Codec,
+		Composite,
+		Decode,
+		Evaluate,
+		Interface,
+		Intersect,
+		Mapped,
+		Module,
+		Null,
+		Omit,
+		Partial,
+		Pick,
+		ReadonlyObject,
+		Ref,
+		Refine,
+		Required,
+		Undefined,
+		Unsafe
+	} = typebox.type)
 
 	applyDefaultSettings(typebox.system.Settings)
 }

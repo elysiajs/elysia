@@ -6,6 +6,9 @@ import {
 } from './error'
 import {
 	EmptyObject,
+	assign,
+	defineProperty,
+	freeze,
 	isNotEmpty,
 	markSingletons,
 	nullObject,
@@ -41,24 +44,10 @@ let contextCache = new WeakMap<AnyElysia, new (request: Request) => any>()
 const emptyStores = new WeakMap<AnyElysia, object>()
 
 function storeOf(app: AnyElysia) {
-	const store = app['~ext']?.store ?? emptyStores.get(app)
-	if (store) return store
+	let store = app['~ext']?.store ?? emptyStores.get(app)
+	if (!store) emptyStores.set(app, (store = nullObject()))
 
-	const empty = nullObject()
-	emptyStores.set(app, empty)
-
-	return empty
-}
-
-const defer = {
-	configurable: true,
-	get(this: any) {
-		const queue = (this['~afterResponse'] ??= [])
-		const append = (fn: Function) => queue.push(fn)
-		Object.defineProperty(this, 'defer', { value: append })
-
-		return append
-	}
+	return store
 }
 
 // top-level base: Bun's AOT compiler guards a constructor against its direct
@@ -81,8 +70,15 @@ class Decorator {
 		this.set = { headers, status: undefined, cookie: undefined }
 		this.server = this.path = this.qi = undefined as any
 	}
+
+	get defer() {
+		const queue = ((this as any)['~afterResponse'] ??= [])
+		const append = (fn: Function) => void queue.push(fn)
+		Object.defineProperty(this, 'defer', { value: append })
+
+		return append
+	}
 }
-Object.defineProperty(Decorator.prototype, 'defer', defer)
 
 function decoratorMembers(members: object) {
 	// an own `__proto__` (a table written past decorate's own guard) would
@@ -98,7 +94,7 @@ function decoratorMembers(members: object) {
 
 function buildDecorator(members: object) {
 	class AppDecorator extends Decorator {}
-	Object.assign(AppDecorator.prototype, decoratorMembers(members))
+	assign(AppDecorator.prototype, decoratorMembers(members))
 	return AppDecorator
 }
 
@@ -114,12 +110,8 @@ export const createBaseContext = (app: AnyElysia) =>
 	buildDecorator(contextMembers(app))
 
 export function clearContextCache(app?: AnyElysia) {
-	if (app !== undefined) {
-		contextCache.delete(app)
-		return
-	}
-
-	contextCache = new WeakMap()
+	if (app !== undefined) contextCache.delete(app)
+	else contextCache = new WeakMap()
 }
 
 function buildEmptyContext(members: object, headers: object | null) {
@@ -142,12 +134,12 @@ function buildEmptyContext(members: object, headers: object | null) {
 					? (headers! as Record<string, string>)
 					: headers === null
 						? new EmptyObject()
-						: Object.assign(new EmptyObject(), headers)
+						: assign(new EmptyObject(), headers)
 			)
 		}
 	}
 
-	Object.assign(Context.prototype, decoratorMembers(members))
+	assign(Context.prototype, decoratorMembers(members))
 	return Context
 }
 
@@ -161,7 +153,7 @@ export function createContext(
 	const adapter = app['~config']?.adapter
 	const headers =
 		ext?.headers && isNotEmpty(ext.headers)
-			? Object.assign(nullObject(), ext.headers)
+			? assign(nullObject(), ext.headers)
 			: null
 
 	// undici reads own keys that are not enumerable too, so off Bun the marker
@@ -171,8 +163,8 @@ export function createContext(
 		headers &&
 		(!adapter || adapter.response.supportsDefaultHeaderSink)
 	) {
-		Object.defineProperty(headers, defaultHeaders, { value: headers })
-		Object.freeze(headers)
+		defineProperty(headers, defaultHeaders, { value: headers })
+		freeze(headers)
 	}
 
 	const context = buildEmptyContext(
@@ -240,6 +232,12 @@ interface ContextBase<
 	 * Per-request id, populated when `.trace(...)` is registered.
 	 */
 	rid?: string
+	/**
+	 * The incoming request
+	 *
+	 * Read what you need from it before responding: later, eg. in a timer or a
+	 * promise nobody awaits, its url and headers may be empty
+	 */
 	request: Request
 	store: Singleton['store']
 }

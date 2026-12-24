@@ -1,5 +1,11 @@
 // Not in sucrose.ts because of circular dependency
 import type { Sucrose } from './sucrose'
+import {
+	freeze,
+	getOwnPropertyDescriptor,
+	hasOwn,
+	isFn
+} from './utils'
 
 export const inferenceKeys = [
 	'query',
@@ -9,23 +15,22 @@ export const inferenceKeys = [
 	'set',
 	'route',
 	'afterResponse',
-	'url'
+	'url',
+	'request'
 ] as const
 
-export const defaultInference = (fill = false): Sucrose.Inference => ({
-	query: fill,
-	headers: fill,
-	body: fill,
-	cookie: fill,
-	set: fill,
-	route: fill,
-	...(fill ? { afterResponse: true, url: true } : {})
-})
+export const defaultInference = (fill = false): Sucrose.Inference => {
+	const out: any = {}
+	for (let i = 0; i < (fill ? inferenceKeys.length : 6); i++)
+		out[inferenceKeys[i]] = fill
+
+	return out
+}
 
 export function declaredInference(fn: unknown) {
-	if (typeof fn !== 'function') return
+	if (!isFn(fn)) return
 
-	const value = Object.getOwnPropertyDescriptor(fn, '~inference')?.value
+	const value = getOwnPropertyDescriptor(fn, '~inference')?.value
 	if (value === null || typeof value !== 'object') return
 
 	const declared = defaultInference()
@@ -34,8 +39,7 @@ export function declaredInference(fn: unknown) {
 		if (value[field] === true) declared[field] = true
 
 	// may be written before this field existed
-	if (!Object.hasOwn(value, 'url') || value.url !== false)
-		declared.url = true
+	if (!hasOwn(value, 'url') || value.url !== false) declared.url = true
 
-	return Object.freeze(declared)
+	return freeze(declared)
 }

@@ -11,7 +11,8 @@ const allContextProperties = {
 	set: true,
 	route: true,
 	afterResponse: true,
-	url: true
+	url: true,
+	request: true
 }
 
 const queryOnly = {

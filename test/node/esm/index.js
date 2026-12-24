@@ -8,6 +8,8 @@ import assertTrace from '../assert-trace.cjs'
 import assertNullBodyStatus from '../assert-null-body-status.cjs'
 import assertReturnedFunction from '../assert-returned-function.cjs'
 import assertDefaultHeaders from '../assert-default-headers.cjs'
+import assertCleanResponse from '../assert-clean-response.cjs'
+import assertBundledValueOps from '../assert-bundled-value-ops.cjs'
 import assertFormFile from '../assert-form-file.cjs'
 import assertBodyCancel from '../assert-body-cancel.cjs'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
@@ -36,6 +38,8 @@ await assertTrace(Elysia, trace, 'ESM')
 await assertNullBodyStatus(Elysia, status, 'ESM')
 await assertReturnedFunction(Elysia, 'ESM')
 await assertDefaultHeaders(Elysia, 'ESM')
+await assertCleanResponse(Elysia, t, 'ESM')
+await assertBundledValueOps()
 
 const app = new Elysia().get(
 	'/',
@@ -252,7 +256,7 @@ if (openedFiles !== 2)
 
 const temp = await mkdtemp(join(tmpdir(), 'elysia-file-'))
 await assertFormFile(Elysia, file, form, status, t, temp, 'ESM')
-await assertBodyCancel(Elysia, file, form, autoHead, temp, 'ESM')
+await assertBodyCancel({ Elysia, file, form, status }, autoHead, temp, 'ESM')
 let unhandled
 const onUnhandled = (error) => (unhandled = error)
 try {

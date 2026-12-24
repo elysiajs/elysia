@@ -1,7 +1,7 @@
 import { Decode } from '../typebox-type'
 import type { Type } from 'typebox'
 
-import { isBlob, isEmpty } from '../../utils'
+import { freeze, isArray, isBlob, isEmpty } from '../../utils'
 import { ELYSIA_TYPES } from '../constants'
 import type { FileOptions, FilesOptions } from '../types'
 import { ArrayType } from './array'
@@ -48,7 +48,7 @@ export function Files(options?: FilesOptions): TFiles {
 	BaseFiles ??= filesUnion()
 
 	if (!options || isEmpty(options))
-		return (emptyFiles ??= Object.freeze(
+		return (emptyFiles ??= freeze(
 			elyType(ELYSIA_TYPES.Files, cloneSchema(BaseFiles))
 		)) as unknown as TFiles
 
@@ -72,7 +72,7 @@ function FilesWithProperty(options: FilesOptions) {
 		: filesUnion(fileOptions)
 
 	const fileCount = (value: unknown) =>
-		Array.isArray(value) ? value.length : isBlob(value) ? 1 : 0
+		isArray(value) ? value.length : isBlob(value) ? 1 : 0
 
 	const refines: RefinesType<File[]> = []
 

@@ -1,8 +1,7 @@
 import { env } from '../universal'
-import { isNotEmpty, nullObject } from '../utils'
+import { assign, freeze, isNotEmpty, nullObject } from '../utils'
 import packageJson from '../../package.json'
 import type { CoerceNode } from '../type/coerce'
-import type { LightRoute } from '../types'
 import type { gatherCookieConfig } from '../type/cookie-config'
 import type {
 	collapseCoercionErrors,
@@ -38,7 +37,7 @@ export interface ProgramId {
 let sharedAotFingerprint: AotFingerprint | undefined
 
 export const createAotFingerprint = () =>
-	(sharedAotFingerprint ??= Object.freeze({
+	(sharedAotFingerprint ??= freeze({
 		abi: `${packageJson.version}:${AOT_MANIFEST_FORMAT}`
 	}))
 
@@ -199,7 +198,7 @@ export interface FrozenHandler {
 	// without function source would infer that every hook reads everything
 	c?: boolean
 	// `~light` of the compiled handler, never re-inferred for the same reason
-	l?: LightRoute
+	l?: boolean
 }
 
 export interface HandlerManifest {
@@ -312,13 +311,16 @@ let drifted: Set<string> | undefined
 export const aotDriftMessage = (method: string, path: string) =>
 	`[elysia-aot] ${method} ${path} differs from the AOT build`
 
-export function warnAotDrift(method: string, path: string) {
+const markDrifted = (method: string, path: string) => {
 	const key = method + ' ' + path
-	if (drifted?.has(key)) return
+	if (drifted?.has(key)) return false
+	;(drifted ??= new Set()).add(key)
+	return true
+}
 
-	drifted ??= new Set()
-	drifted.add(key)
-	console.warn(aotDriftMessage(method, path) + ', compiled at runtime')
+export function warnAotDrift(method: string, path: string) {
+	if (markDrifted(method, path))
+		console.warn(aotDriftMessage(method, path) + ', compiled at runtime')
 }
 
 export function reportAotDrift(method: string, path: string, cause: unknown) {
@@ -337,12 +339,8 @@ export function reportAotFailure(
 	cause: unknown,
 	reason = `[elysia-aot] ${method} ${path} failed to compile, it answers 500. `
 ) {
-	const key = method + ' ' + path
-	if (drifted?.has(key)) return
-
-	drifted ??= new Set()
-	drifted.add(key)
-	console.error(reason + ((cause as Error | undefined)?.message ?? cause))
+	if (markDrifted(method, path))
+		console.error(reason + ((cause as Error | undefined)?.message ?? cause))
 }
 
 interface CompiledOps {
@@ -387,9 +385,7 @@ interface CompiledOps {
 let compiledOps: CompiledOps | undefined
 
 const replayMissing = () =>
-	new Error(
-		'[elysia-aot] Replay module is not installed: please rebuild th server'
-	)
+	new Error('[elysia-aot] Replay module is not installed; rebuild')
 
 function createCompiledOps(): CompiledOps {
 	// build registry by instance name
@@ -457,7 +453,7 @@ function createCompiledOps(): CompiledOps {
 
 				for (const m in slice) {
 					const into = (programValidators[m] ??= nullObject() as any)
-					Object.assign(into, slice[m])
+					assign(into, slice[m])
 				}
 
 				e = programValidators?.[method]?.[path]?.[slot]
@@ -531,36 +527,29 @@ export function frozenRouteValidator(
 		throw replayMissing()
 }
 
-export function claimProgram(
+export const claimProgram = (
 	id: ProgramId,
 	fingerprint?: AotFingerprint,
 	key = ''
-) {
-	return compiledOps ? compiledOps.claim(id, fingerprint, key) : false
-}
+) => compiledOps?.claim(id, fingerprint, key) ?? false
 
-export function getHandler(
+export const getHandler = (
 	id: ProgramId | undefined,
 	method: string,
 	path: string
-): FrozenHandler | undefined {
-	return compiledOps?.lookupHandler(id, method, path)
-}
+): FrozenHandler | undefined => compiledOps?.lookupHandler(id, method, path)
 
-export function hasProgram(id: ProgramId | undefined) {
-	return compiledOps ? compiledOps.hasProgram(id) : false
-}
+export const hasProgram = (id: ProgramId | undefined) =>
+	compiledOps?.hasProgram(id) ?? false
 
-export function hasValidator(
+export const hasValidator = (
 	method: string,
 	path: string,
 	slot: ValidatorSlot,
 	id?: ProgramId
-) {
-	return compiledOps ? compiledOps.hasValidator(method, path, slot, id) : false
-}
+) => compiledOps?.hasValidator(method, path, slot, id) ?? false
 
-export function releaseProgram(id: ProgramId) {
+export const releaseProgram = (id: ProgramId) => {
 	compiledOps?.release(id)
 }
 
@@ -690,7 +679,7 @@ export interface CheckBuildResult {
 	external: { identifier: string; variables: unknown[] }
 }
 
-export const EMPTY_EXTERNALS = /* @__PURE__ */ Object.freeze(
+export const EMPTY_EXTERNALS = /* @__PURE__ */ freeze(
 	[]
 ) as unknown as unknown[]
 
@@ -772,7 +761,7 @@ export interface CapturedHandler {
 	// empty on a WS route
 	code: string
 	k: number | undefined
-	light?: LightRoute
+	light?: boolean
 	// WS only: the route built a cookie config, see `planFromReport`
 	cookie?: boolean
 	// WS only: a hook reads `cookie`, see `FrozenHandler.c`

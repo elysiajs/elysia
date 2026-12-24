@@ -1,7 +1,8 @@
 // ! This module must be typebox free
 import { dangerousKeys } from '../../constants'
 import { ELYSIA_TYPES } from '../constants'
-import { isPlainObject } from '../../utils'
+import { hasOwn, isArray as isArr, isPlainObject, keys } from '../../utils'
+import { isObj } from '../shared'
 
 export function schemaSome(
 	schema: any,
@@ -12,9 +13,9 @@ export function schemaSome(
 	// also descend if/then/else and inherited `properties` keys
 	// (default-precompute walkers)
 	conditional = false
-): boolean {
+) {
 	const walk = (n: any): boolean => {
-		if (!n || typeof n !== 'object' || seen.has(n)) return false
+		if (!isObj(n) || seen.has(n)) return false
 		seen.add(n)
 
 		if (test(n)) return true
@@ -26,29 +27,27 @@ export function schemaSome(
 					if (
 						(conditional ||
 							map !== n.properties ||
-							Object.hasOwn(map, k)) &&
+							hasOwn(map, k)) &&
 						walk(map[k])
 					)
 						return true
 
 		const items = n.items
-		if (Array.isArray(items)) {
+		if (isArr(items)) {
 			for (const it of items) if (walk(it)) return true
 		} else if (walk(items)) return true
 
 		for (const k of ['anyOf', 'allOf', 'oneOf']) {
 			const arr = n[k]
-			if (Array.isArray(arr))
-				for (const x of arr) if (walk(x)) return true
+			if (isArr(arr)) for (const x of arr) if (walk(x)) return true
 		}
 
 		if (
-			typeof n.additionalProperties === 'object' &&
-			walk(n.additionalProperties)
+			(typeof n.additionalProperties === 'object' &&
+				walk(n.additionalProperties)) ||
+			walk(n.not)
 		)
 			return true
-
-		if (walk(n.not)) return true
 
 		if (conditional)
 			for (const k of ['if', 'then', 'else']) if (walk(n[k])) return true
@@ -62,20 +61,24 @@ export function schemaSome(
 function declaresDangerousProperty({ properties }: any) {
 	if (!properties) return false
 
-	for (const key of dangerousKeys)
-		if (Object.hasOwn(properties, key)) return true
+	for (const key of dangerousKeys) if (hasOwn(properties, key)) return true
 
 	return false
 }
 
-const isScalar = (node: any) =>
-	!node?.['~codec'] &&
-	(node?.const !== undefined ||
-		node?.type === 'string' ||
-		node?.type === 'number' ||
-		node?.type === 'integer' ||
-		node?.type === 'boolean' ||
-		node?.type === 'null')
+export function isScalar(node: any) {
+	const t = node?.type
+
+	return (
+		!node?.['~codec'] &&
+		(node?.const !== undefined ||
+			t === 'string' ||
+			t === 'number' ||
+			t === 'integer' ||
+			t === 'boolean' ||
+			t === 'null')
+	)
+}
 
 const isPlainObjectNode = (node: any) =>
 	node?.['~kind'] === 'Object' && !node['~codec'] && !!node.properties
@@ -84,13 +87,98 @@ const isPlainObjectNode = (node: any) =>
 const acceptsAnyObject = (node: any): boolean =>
 	node?.['~kind'] === 'Object'
 		? !node.required?.length
-		: !!node?.anyOf?.some(acceptsAnyObject)
+		: node?.['~kind'] === 'Record' || !!node?.anyOf?.some(acceptsAnyObject)
+
+// several members can take the same value at every level of it
+export const isRecursiveUnion = (schema: any) =>
+	schemaSome(schema, (node) => node.$defs) &&
+	schemaSome(
+		schema,
+		({ allOf, anyOf }) =>
+			!!allOf ||
+			anyOf?.filter((member: any) => !isScalar(member)).length > 1
+	)
+
+// `t.Nullable` and `t.MaybeEmpty` hold a schema as it was given
+const isElysiaCodec = ({ '~elyTyp': type }: any) =>
+	type !== undefined &&
+	type !== ELYSIA_TYPES.Nullable &&
+	type !== ELYSIA_TYPES.MaybeEmpty
+
+// Elysia's own codecs are on a `t.Date` or a string member
+const hasCustomCodec = (schema: any) =>
+	schemaSome(
+		schema,
+		(node) =>
+			(node['~codec'] && node['~elyTyp'] !== ELYSIA_TYPES.Date) ||
+			(isElysiaCodec(node) &&
+				!!node.anyOf?.some(
+					(member: any) =>
+						member['~codec'] && member.type !== 'string'
+				)),
+		undefined,
+		isElysiaCodec
+	)
+
+// `a` requires a literal that `b` has another one for
+const refusedBy = (a: any, b: any) =>
+	!!a.required?.some((key: string) => {
+		const tag = a.properties?.[key]?.const
+		const other = b.properties?.[key]?.const
+
+		return tag !== undefined && other !== undefined && tag !== other
+	})
+
+const sharesCodecs = ({ properties }: any, other: any) =>
+	keys(properties).every((key) => {
+		const mine = properties[key]
+		const theirs = other.properties[key]
+
+		return (
+			mine === theirs ||
+			!schemaSome(mine, (node) => node['~codec']) ||
+			(!!theirs &&
+				!!mine['~codec'] &&
+				mine['~codec'] === theirs['~codec'] &&
+				'~optional' in mine === '~optional' in theirs)
+		)
+	})
+
+const holdsTuple = (schema: any) =>
+	schemaSome(schema, ({ items }) => isArr(items))
+
+// exact-mirror encodes a value with the codecs of every member of a union
+const mayEncodeWrongMember = (schema: any) =>
+	hasCustomCodec(schema) &&
+	(isRecursiveUnion(schema) ||
+		schemaSome(schema, (node) => {
+			const [scalars, members]: [any[], any[]] = [[], []]
+			for (const member of node.anyOf ?? [])
+				(isScalar(member) ? scalars : members).push(member)
+
+			return (
+				members.some((member) =>
+					members.some(
+						(other) =>
+							other !== member &&
+							(holdsTuple(member) ||
+								!refusedBy(member, other) ||
+								!sharesCodecs(member, other))
+					)
+				) ||
+				members.some(
+					(member) =>
+						member['~codec'] &&
+						scalars.some(({ type }) => type === member.type)
+				)
+			)
+		}))
 
 function hasSharedProperty(members: any[]) {
 	const seen = new Set<string>()
 
 	return members.some(({ properties }) =>
-		Object.keys(properties).some((key) => seen.has(key) || !seen.add(key))
+		keys(properties).some((key) => seen.has(key) || !seen.add(key))
 	)
 }
 
@@ -98,24 +186,56 @@ function hasSharedProperty(members: any[]) {
  * Shapes exact-mirror (1.2.8) loses data on, or hands back uncleaned
  *
  * - an intersect of anything but objects that share no key
+ * - an `allOf` or a record written as plain JSON Schema
+ * - fields next to an intersect, or to a union with a codec
  * - an array of intersects or of `t.Cyclic`
  * - an optional tuple with an object in it, once it is left out
  * - a schema for unknown keys, or for keys that match a pattern
  * - a codec next to an object that takes what it decodes to
+ * - a codec over an object, a list of more than scalars, a reference, or
+ *   another codec
+ * - a tuple with an object in it, next to other members
  */
 function isMirrorUnsafe(node: any, sanitize?: unknown): boolean {
 	const { allOf, anyOf, items, patternProperties } = node
+	const ownsFields = node.properties || patternProperties || items
 
 	if (
-		Array.isArray(allOf) &&
-		!(allOf.every(isPlainObjectNode) && !hasSharedProperty(allOf))
+		isArr(allOf) &&
+		(node['~kind'] !== 'Intersect' ||
+			ownsFields ||
+			anyOf ||
+			!allOf.every(isPlainObjectNode) ||
+			hasSharedProperty(allOf))
+	)
+		return true
+
+	if (
+		ownsFields &&
+		(anyOf ?? node.oneOf)?.some(
+			(member: any) =>
+				sanitize ||
+				schemaSome(
+					member,
+					(inner) => inner['~codec'] || inner.$ref !== undefined
+				)
+		)
+	)
+		return true
+
+	// it takes the value whole, or without what `unevaluatedProperties` allows
+	if (
+		(node.properties && node.type === undefined) ||
+		(anyOf && node.type === 'object' && !ownsFields) ||
+		node.oneOf?.some((member: any) => !isScalar(member)) ||
+		node.unevaluatedProperties
 	)
 		return true
 
 	if (items?.allOf || items?.['~kind'] === 'Cyclic') return true
 
 	if (
-		Array.isArray(items) &&
+		isArr(items) &&
 		'~optional' in node &&
 		schemaSome(node, ({ properties }) => !!properties)
 	)
@@ -129,10 +249,38 @@ function isMirrorUnsafe(node: any, sanitize?: unknown): boolean {
 
 	if (patternProperties)
 		for (const pattern in patternProperties)
-			if (pattern !== '^.*$' && pattern !== '^(.*)$') return true
+			if (
+				node['~kind'] !== 'Record' ||
+				(pattern !== '^.*$' && pattern !== '^(.*)$')
+			)
+				return true
+
+	if (
+		node['~codec'] &&
+		schemaSome(
+			node,
+			(inner) =>
+				inner.$ref !== undefined ||
+				inner.properties ||
+				inner.type === 'object' ||
+				(inner.items && !isScalar(inner.items)) ||
+				(inner !== node && inner['~codec'])
+		)
+	)
+		return true
+
+	if (!isArr(anyOf)) return false
+
+	if (
+		anyOf.some(
+			(member) =>
+				isArr(member.items) &&
+				schemaSome(member, (inner) => inner.properties)
+		)
+	)
+		return true
 
 	return (
-		Array.isArray(anyOf) &&
 		// t.ObjectString cleans what it decodes with its own object member
 		node['~elyTyp'] !== ELYSIA_TYPES.ObjectString &&
 		anyOf.some((member: any) => member['~codec']) &&
@@ -140,50 +288,59 @@ function isMirrorUnsafe(node: any, sanitize?: unknown): boolean {
 	)
 }
 
-// exact-mirror hands back anything below 8 objects and unions as it is, a
-// higher limit makes its source grow exponentially
-const MIRROR_LEVELS = 8
+const MIRROR_LEVELS = 7
 
 function countLevels(node: any, known = new Map<object, number>()): number {
-	if (!node || typeof node !== 'object') return 0
+	if (!isObj(node)) return 0
 
 	const counted = known.get(node)
 	if (counted !== undefined) return counted
 
-	const deepest = (nodes: any[]) =>
-		nodes.reduce(
-			(max, child) => Math.max(max, countLevels(child, known)),
-			0
-		)
+	const deepest = (children: any) => {
+		let levels = 0
+		for (const key in children)
+			levels = Math.max(levels, countLevels(children[key], known))
 
-	const members = node.anyOf ?? Object.values(node.properties ?? {})
+		return levels
+	}
+
+	const { properties, anyOf, items } = node
 	const levels = Math.max(
-		members.length && deepest(members) + 1,
-		deepest(
-			[
-				node.items,
-				node.allOf,
-				Object.values(node.patternProperties ?? {})
-			].flat()
-		)
+		properties || anyOf
+			? Math.max(deepest(properties), deepest(anyOf)) + 1
+			: 0,
+		isArr(items) ? deepest(items) : countLevels(items, known),
+		deepest(node.allOf),
+		deepest(node.patternProperties),
+		deepest(node.$defs)
 	)
+
 	known.set(node, levels)
 
 	return levels
 }
 
-export const needsTypeboxClean = (schema: any, sanitize?: unknown) =>
+export const needsTypeboxClean = (
+	schema: any,
+	sanitize?: unknown,
+	encodes?: boolean
+) =>
 	countLevels(schema) > MIRROR_LEVELS ||
+	// exact-mirror cleans and checks every member of a value none accepts
+	(hasClosedObject(schema) && isRecursiveUnion(schema)) ||
 	schemaSome(
 		schema,
 		(node) =>
 			declaresDangerousProperty(node) || isMirrorUnsafe(node, sanitize)
-	)
+	) ||
+	(encodes
+		? mayEncodeWrongMember(schema)
+		: // it leaves the strings a codec makes as they are
+			!!sanitize && hasCustomCodec(schema))
 
 export function isFullyClosedObject(schema: any) {
 	if (
-		!schema ||
-		typeof schema !== 'object' ||
+		!isObj(schema) ||
 		(schema['~kind'] !== 'Object' && schema.type !== 'object')
 	)
 		return false
@@ -192,7 +349,7 @@ export function isFullyClosedObject(schema: any) {
 	const clean = new WeakSet<object>()
 
 	const walk = (node: any): boolean => {
-		if (!node || typeof node !== 'object' || clean.has(node)) return true
+		if (!isObj(node) || clean.has(node)) return true
 		if (visiting.has(node)) return false // cycle: bail (Ref/This/Cyclic territory)
 
 		visiting.add(node)
@@ -210,9 +367,9 @@ export function isFullyClosedObject(schema: any) {
 			kind === 'This' ||
 			kind === 'Cyclic' ||
 			node.$ref !== undefined ||
-			Array.isArray(node.anyOf) ||
-			Array.isArray(node.allOf) ||
-			Array.isArray(node.oneOf) ||
+			isArr(node.anyOf) ||
+			isArr(node.allOf) ||
+			isArr(node.oneOf) ||
 			node.not !== undefined ||
 			node.if !== undefined ||
 			node.patternProperties !== undefined
@@ -224,7 +381,7 @@ export function isFullyClosedObject(schema: any) {
 			else if (node.properties)
 				for (const k in node.properties)
 					if (
-						Object.hasOwn(node.properties, k) &&
+						hasOwn(node.properties, k) &&
 						!walk(node.properties[k])
 					) {
 						safe = false
@@ -232,8 +389,13 @@ export function isFullyClosedObject(schema: any) {
 					}
 		} else if (kind === 'Array' || node.type === 'array') {
 			const items = node.items
-			safe = !Array.isArray(items) && items !== undefined && walk(items)
-		}
+			safe = !isArr(items) && items !== undefined && walk(items)
+		} else if (
+			node.properties ||
+			node.items ||
+			isObj(node.additionalProperties)
+		)
+			safe = false
 
 		visiting.delete(node)
 		if (safe) clean.add(node)
@@ -250,20 +412,14 @@ export const hasClosedObject = (schema: unknown) =>
 const notStripped = new TypeError()
 
 function keptKeys(cleaned: any, value: any): unknown {
-	if (cleaned === value || cleaned === null || typeof cleaned !== 'object')
-		return value
+	if (cleaned === value || !isObj(cleaned)) return value
 
-	const isArray = Array.isArray(cleaned)
+	const isArray = isArr(cleaned)
 
 	// a leaf such as a Date, which a cleaner working on a copy hands back new
 	if (!isArray && !isPlainObject(cleaned)) return value
 
-	if (
-		value === null ||
-		typeof value !== 'object' ||
-		isArray !== Array.isArray(value)
-	)
-		throw notStripped
+	if (!isObj(value) || isArray !== isArr(value)) throw notStripped
 
 	if (isArray) {
 		if (cleaned.length !== value.length) throw notStripped

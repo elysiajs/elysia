@@ -193,6 +193,12 @@
 			"import": "./dist/utils.mjs",
 			"require": "./dist/utils.js"
 		},
+		"./value-ops": {
+			"aot": "./src/type/typebox-value-ops.ts",
+			"types": "./dist/type/typebox-value-ops.d.ts",
+			"import": "./dist/type/typebox-value-ops.mjs",
+			"require": "./dist/type/typebox-value-ops.mjs"
+		},
 		"./websocket": {
 			"aot": "./src/plugin/websocket.ts",
 			"types": "./dist/plugin/websocket.d.ts",

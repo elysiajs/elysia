@@ -28,11 +28,17 @@ import { applyCoercions, nonAdditionalProperties } from '../coerce'
 import { ELYSIA_TYPES } from '../constants'
 import {
 	cloneNode,
+	defineHidden,
 	dropCompiledSource,
 	guardCheck,
 	guardedChecks,
+	isFrozen as isFrozenObj,
+	isObj as isObjVal,
 	isPureRefinement,
-	replaceFunction
+	ownNames,
+	replaceFunction,
+	copyNonEnumerable,
+	replaceNodes
 } from '../shared'
 import { Validator, type ValidatorOptions } from '../../validator'
 
@@ -50,7 +56,16 @@ import { checkFileTypes, isAsyncPredicate } from '../elysia/file-type'
 import {
 	ELYSIA_FORM_PROTOTYPE,
 	EmptyObject,
+	defineProperty,
+	freeze,
+	getOwnPropertyDescriptor,
+	getPrototypeOf,
+	hasOwn,
+	isArray,
 	isEmpty,
+	isFn,
+	isStr,
+	keys as keysOf,
 	nullObject
 } from '../../utils'
 import { ValidationError } from '../../error'
@@ -71,10 +86,12 @@ import {
 	isFullyClosedObject,
 	needsTypeboxClean,
 	schemaSome,
+	isRecursiveUnion,
 	stripRejected
 } from './clean-safe'
 import { sanitizeValue } from './sanitize'
-import { mergeSchemas } from './merge'
+import { mergeSchemas, narrowKeyword } from './merge'
+import { ownModels } from './references'
 
 import type { MaybePromise } from '../../types'
 
@@ -84,12 +101,12 @@ const moduleCache = new WeakMap<
 >()
 
 function planHasObjStr(node: any): boolean {
-	if (!node || typeof node !== 'object') return false
+	if (!isObjVal(node)) return false
 	if (node.os !== undefined) return true
 	if (node.i && planHasObjStr(node.i)) return true
 	if (node.p)
 		for (const k in node.p) if (planHasObjStr(node.p[k])) return true
-	if (Array.isArray(node.u))
+	if (isArray(node.u))
 		for (const b of node.u) if (planHasObjStr(b)) return true
 	return false
 }
@@ -172,7 +189,7 @@ function guardRefinement(refinement: Refinement) {
 	const guarded = guardCheck(refinement)
 	if (!guarded) return
 
-	if (Object.isFrozen(refinement)) throw new Error(FROZEN_REFINE)
+	if (isFrozenObj(refinement)) throw new Error(FROZEN_REFINE)
 
 	refinement.check = guarded
 }
@@ -184,29 +201,27 @@ function collectRefinements(
 ) {
 	// TypeBox takes what is not a schema as "anything", so a model name left
 	// inside a schema would validate nothing
-	if (typeof schema === 'string')
+	if (isStr(schema))
 		throw new Error(
 			`[Elysia] "${schema}" is used as a schema, use t.Ref("${schema}")`
 		)
 
-	if (!schema || typeof schema !== 'object' || seen.has(schema)) return out
+	if (!isObjVal(schema) || seen.has(schema)) return out
 	seen.add(schema)
 
 	// the same for a `t.Partial`, `t.Pick`, ... whose model is not known
 	if (schema['~kind'] === 'Deferred')
 		throw new Error(
-			`[Elysia] t.${schema.action} can't find the model of its t.Ref, register it with .model()`
+			`[Elysia] t.${schema.action} can't find the model of its t.Ref`
 		)
 
 	const refinements = schema['~refine']
-	if (Array.isArray(refinements)) {
+	if (isArray(refinements)) {
 		let group = refinementGroups.get(refinements)
 		if (!group) {
 			const members = refinements.filter(
 				(refinement): refinement is Refinement =>
-					refinement &&
-					typeof refinement === 'object' &&
-					typeof refinement.check === 'function'
+					isObjVal(refinement) && isFn(refinement.check)
 			)
 
 			for (const refinement of members) guardRefinement(refinement)
@@ -221,7 +236,7 @@ function collectRefinements(
 				if (!group.pure)
 					for (let index = 0; index < members.length; index++) {
 						const refinement = members[index]
-						if (Object.isFrozen(refinement))
+						if (isFrozenObj(refinement))
 							throw new Error(FROZEN_REFINE)
 						refinement.check = replaceFunction(function (
 							this: unknown,
@@ -282,9 +297,8 @@ function collectRefinements(
 		'definitions'
 	]) {
 		const map = schema[key]
-		if (map && typeof map === 'object' && !Array.isArray(map))
-			for (const k of Object.keys(map))
-				collectRefinements(map[k], out, seen)
+		if (isObjVal(map) && !isArray(map))
+			for (const k of keysOf(map)) collectRefinements(map[k], out, seen)
 	}
 
 	for (const key of [
@@ -305,7 +319,7 @@ function collectRefinements(
 		'else'
 	]) {
 		const child = schema[key]
-		if (Array.isArray(child))
+		if (isArray(child))
 			for (const item of child) collectRefinements(item, out, seen)
 		else collectRefinements(child, out, seen)
 	}
@@ -315,14 +329,14 @@ function collectRefinements(
 
 // a name for a generated model, which an app's own model may already have
 function freeName(name: string, models: Record<string, unknown>) {
-	while (Object.hasOwn(models, name)) name += '@'
+	while (hasOwn(models, name)) name += '@'
 
 	return name
 }
 
 // a reference to a model, not a `t.Cyclic` that holds its own definitions
 const isModelRef = (node: any) =>
-	typeof node.$ref === 'string' && node.$defs === undefined
+	isStr(node.$ref) && node.$defs === undefined
 
 function collectReachableModels(
 	root: unknown,
@@ -331,13 +345,10 @@ function collectReachableModels(
 	const subset: Record<string, TSchema> = nullObject()
 	const seen = new WeakSet<object>()
 	const walk = (n: any) => {
-		if (!n || typeof n !== 'object' || n.$defs || seen.has(n)) return
+		if (!isObjVal(n) || seen.has(n)) return
 		seen.add(n)
-		if (
-			isModelRef(n) &&
-			Object.hasOwn(source, n.$ref) &&
-			!(n.$ref in subset)
-		)
+		if (isStr(n.$ref) && n.$defs) return
+		if (isModelRef(n) && hasOwn(source, n.$ref) && !(n.$ref in subset))
 			walk((subset[n.$ref] = snapshotSchema(source[n.$ref] as TSchema)))
 		for (const k in n) walk(n[k])
 	}
@@ -345,50 +356,63 @@ function collectReachableModels(
 	return subset
 }
 
-const keepOptional = (from: any, to: any) =>
-	'~optional' in from && !('~optional' in to)
-		? Object.defineProperty(
-				cloneNode(to, to),
-				'~optional',
-				Object.getOwnPropertyDescriptor(from, '~optional')!
-			)
-		: to
+const pointerKeys = new Set(['$ref', 'action', 'parameters', 'options'])
 
-// copies only what holds a replaced node, the caller's schema stays as it is
-function replaceNodes(
-	node: any,
-	replace: (node: any) => TSchema | undefined,
-	memo = new Map<object, any>()
-): any {
-	if (!node || typeof node !== 'object' || node.$defs) return node
+// what is written on a `t.Ref` or a waiting `t.Partial` applies to its model
+function carryOver(from: any, to: any) {
+	const keywords = keysOf(from).filter(
+		(key) =>
+			!pointerKeys.has(key) &&
+			!(key === 'type' && from.type === 'deferred')
+	)
+	const refine = from['~refine']
+	const outer = from['~codec']
+	const inner = to['~codec']
 
-	const known = memo.get(node)
-	if (known) return known
+	if (!keywords.length && !refine && !outer && !('~optional' in from))
+		return to
 
-	const replaced = replace(node)
-	if (replaced) return keepOptional(node, replaced)
+	const node = cloneNode(to, to) as any
+	const others: Record<string, unknown> = {}
+	for (const key of keywords) {
+		// cleaning a union reads its `type` as an object without fields
+		const narrowed =
+			key === 'type' && to.type === undefined
+				? undefined
+				: narrowKeyword(key, to[key], from[key])
 
-	let out = node
-	memo.set(node, node)
-
-	for (const key in node) {
-		const child = replaceNodes(node[key], replace, memo)
-		if (child === node[key]) continue
-
-		if (out === node)
-			out = Array.isArray(node) ? node.slice() : cloneNode(node, node)
-
-		out[key] = child
+		if (narrowed === undefined) others[key] = from[key]
+		else node[key] = narrowed
 	}
 
-	// a property whose model is optional is optional too
-	if (out !== node && Array.isArray(out.required) && out.properties)
-		out.required = out.required.filter(
-			(key: string) => !out.properties[key]?.['~optional']
+	const refinements = [...(to['~refine'] ?? []), ...(refine ?? [])]
+	// one node holds a keyword once, both the model's and this one apply
+	if (keysOf(others).length)
+		refinements.push({
+			check: (value: unknown) => Check(others as TSchema, value),
+			error: (value: unknown) =>
+				Errors(others as TSchema, value)[0]?.message
+		})
+
+	if ('~optional' in from) defineHidden(node, '~optional', from['~optional'])
+
+	if (refinements.length) defineHidden(node, '~refine', refinements)
+
+	if (outer)
+		defineHidden(
+			node,
+			'~codec',
+			inner
+				? {
+						decode: (value: unknown) =>
+							outer.decode(inner.decode(value)),
+						encode: (value: unknown) =>
+							inner.encode(outer.encode(value))
+					}
+				: outer
 		)
 
-	memo.set(node, out)
-	return out
+	return node
 }
 
 /**
@@ -426,18 +450,21 @@ function module(source: Record<string, TSchema>) {
 				identifier,
 				known,
 				...rest.map((part) =>
-					replaceNodes(part, (node) =>
-						isModelRef(node) && node.$ref !== identifier.name
-							? operand(node, path)
-							: undefined
-					)
+					replaceNodes(part, (node) => {
+						if (node.$defs) return node
+						if (!isModelRef(node) || node.$ref === identifier.name)
+							return
+
+						const known = operand(node, path)
+						return known && carryOver(node, known)
+					})
 				)
 			]
 		)
 	}
 
 	const operand = (node: any, path: string[]): any => {
-		if (Array.isArray(node)) {
+		if (isArray(node)) {
 			const members = node.map((member) => operand(member, path))
 
 			return members.includes(undefined) ? undefined : members
@@ -446,7 +473,7 @@ function module(source: Record<string, TSchema>) {
 		if (node['~kind'] === 'Deferred') return evaluate(node, path)
 
 		if (isModelRef(node))
-			return Object.hasOwn(source, node.$ref) && !path.includes(node.$ref)
+			return hasOwn(source, node.$ref) && !path.includes(node.$ref)
 				? operand(source[node.$ref], [...path, node.$ref])
 				: undefined
 
@@ -465,6 +492,7 @@ function module(source: Record<string, TSchema>) {
 	// each becomes a model of its own, which one inside itself can refer to
 	const names = new Map<unknown, string>()
 	const nameDeferred = (node: any) => {
+		if (node.$defs) return node
 		if (node['~kind'] !== 'Deferred') return
 
 		let name = names.get(node.parameters)
@@ -477,7 +505,7 @@ function module(source: Record<string, TSchema>) {
 			models[name] = replaceNodes(evaluated, nameDeferred)
 		}
 
-		return type.Ref(name)
+		return carryOver(node, type.Ref(name))
 	}
 
 	mutableTypes(() => {
@@ -487,50 +515,37 @@ function module(source: Record<string, TSchema>) {
 				model['~kind'] === 'Deferred' ? evaluate(model) : undefined
 
 			models[name] = replaceNodes(
-				evaluated ? keepOptional(model, evaluated) : model,
+				evaluated ? carryOver(model, evaluated) : model,
 				nameDeferred
 			)
 		}
 	})
 
+	const inlineModel = (node: any) => {
+		if (node.$defs) return node
+
+		const model = isModelRef(node) && resolveModel(node.$ref)
+		if (!model) return
+
+		// its keywords may refer to a model too
+		const { $ref, ...keywords } = node
+		copyNonEnumerable(node, keywords)
+
+		return carryOver(replaceNodes(keywords, inlineModel), model)
+	}
+
 	const resolveModel = (name: string): TSchema | undefined => {
-		if (resolved[name] || !Object.hasOwn(models, name))
-			return resolved[name]
+		if (resolved[name] || !hasOwn(models, name)) return resolved[name]
 
 		const reachable = collectReachableModels(models[name], models)
 
 		return (resolved[name] =
 			name in reachable
 				? mutableTypes(() => type.Cyclic(reachable, name))
-				: replaceNodes(models[name], (node) =>
-						isModelRef(node) ? resolveModel(node.$ref) : undefined
-					))
+				: replaceNodes(models[name], inlineModel))
 	}
 
 	return resolveModel
-}
-
-function opaqueCodecs(node: any, memo = new Map<object, any>()): any {
-	if (!node || typeof node !== 'object') return node
-	if (node['~codec']) return {}
-
-	let out = memo.get(node)
-	if (out) return out
-
-	memo.set(node, (out = node))
-
-	for (const key in node) {
-		const next = opaqueCodecs(node[key], memo)
-		if (next === node[key]) continue
-
-		if (out === node)
-			out = Array.isArray(node) ? node.slice() : cloneNode(node, node)
-
-		out[key] = next
-	}
-
-	memo.set(node, out)
-	return out
 }
 
 const LAZY_JIT_THRESHOLD = 16
@@ -539,18 +554,16 @@ export function schemaMayHaveAsyncRefine(
 	node: any,
 	seen: WeakSet<object> = new WeakSet()
 ) {
-	if (!node || typeof node !== 'object' || seen.has(node)) return false
+	if (!isObjVal(node) || seen.has(node)) return false
 	seen.add(node)
 
 	if (isAsyncPredicate(node['~refine'])) return true
 
-	for (const key of Object.keys(node)) {
+	for (const key of keysOf(node)) {
 		const value = node[key]
 		if (
 			isAsyncPredicate(value) ||
-			(value &&
-				typeof value === 'object' &&
-				schemaMayHaveAsyncRefine(value, seen))
+			(isObjVal(value) && schemaMayHaveAsyncRefine(value, seen))
 		)
 			return true
 	}
@@ -560,7 +573,7 @@ export function schemaMayHaveAsyncRefine(
 
 function warnMirrorFailure(schema: unknown, error: unknown) {
 	console.warn(
-		'Failed to create exactMirror. Please report the following to https://github.com/elysiajs/elysia/issues'
+		'Failed to create exactMirror (report at github.com/elysiajs/elysia/issues)'
 	)
 
 	let report: string
@@ -625,6 +638,7 @@ export class TypeBoxValidator<
 	#hasOptional = false
 	#cleanRedundant = false
 	#stripClean?: (value: unknown) => unknown
+	#sanitize?: (value: unknown, wire?: unknown) => unknown
 
 	// Lazy-JIT deferral state
 	#deferred = false
@@ -642,7 +656,7 @@ export class TypeBoxValidator<
 		const slot = options?.slot
 		const norm = options?.normalize
 		const sanitize = options?.sanitize
-		const escape = Array.isArray(sanitize)
+		const escape = isArray(sanitize)
 			? (value: string) => sanitize.reduce((v, fn) => fn(v), value)
 			: sanitize
 
@@ -665,6 +679,7 @@ export class TypeBoxValidator<
 						options.app?.['~programId']
 					)
 				: undefined
+		const hasFrozenCheck = !!(frozen?.c || frozen?.cm)
 
 		let schemaHasRef = false
 		if (name && options?.models) {
@@ -680,17 +695,14 @@ export class TypeBoxValidator<
 					for (
 						let source: any = snapshotSchema(models[modelName]);
 						source && source !== Object.prototype;
-						source = Object.getPrototypeOf(source)
+						source = getPrototypeOf(source)
 					)
-						for (const key of Object.getOwnPropertyNames(source))
-							if (key !== '$id' && !Object.hasOwn(value, key))
-								Object.defineProperty(
+						for (const key of ownNames(source))
+							if (key !== '$id' && !hasOwn(value, key))
+								defineProperty(
 									value,
 									key,
-									Object.getOwnPropertyDescriptor(
-										source,
-										key
-									)!
+									getOwnPropertyDescriptor(source, key)!
 								)
 
 					out[modelName] = value as TSchema
@@ -700,9 +712,9 @@ export class TypeBoxValidator<
 			}
 			schema = modelModule(name) as T
 			if (isIntersectable) schema = merge(schema)
-		} else if (options?.models && typeof name !== 'string') {
+		} else if (options?.models && !isStr(name)) {
 			const models =
-				!frozen || frozen.r === 1
+				!hasFrozenCheck || frozen!.r === 1
 					? collectReachableModels(
 							schema,
 							options.models as Record<string, TSchema>
@@ -716,12 +728,15 @@ export class TypeBoxValidator<
 			}
 		}
 
-		const isFrozen = !!(
-			aot &&
-			slot &&
-			norm !== 'typebox' &&
-			(frozen?.c || frozen?.cm)
-		)
+		if (!hasFrozenCheck || frozen!.r === 1) {
+			const models = ownModels(schema, 'own@')
+			if (models) {
+				schemaHasRef = true
+				schema = module(models)('own@') as T
+			}
+		}
+
+		const isFrozen = hasFrozenCheck && norm !== 'typebox'
 		if (isFrozen) {
 			this.isAsync = frozen!.a === 1
 			this.hasDefault = frozen!.d === 1
@@ -765,6 +780,10 @@ export class TypeBoxValidator<
 			if (deferrable) {
 				this.#deferred = true
 				this.isAsync = false
+
+				// interpreted, TypeBox checks every member at every level
+				if (isRecursiveUnion(this.schema))
+					this.#hits = LAZY_JIT_THRESHOLD
 			} else {
 				this.tb =
 					capturing && captureImpl
@@ -822,7 +841,7 @@ export class TypeBoxValidator<
 			const fromFrozen = def === frozen
 			const objectTemplate =
 				def.pod !== undefined
-					? (Object.freeze(def.pod) as Record<string, unknown>)
+					? (freeze(def.pod) as Record<string, unknown>)
 					: undefined
 			// Snapshot rather than a resettable flag: `verifyPreallocatableDefault`
 			// above already compiles and discards a merge source during AOT
@@ -866,24 +885,20 @@ export class TypeBoxValidator<
 		if (frozen?.ic)
 			reconstruct().reconstructInnerCodecs(frozen.ic, this.schema)
 
-		// TypeBox Clean, over the schema with each codec opaque (`opaqueCodecs`)
-		let typeboxSchema: TSchema | undefined
-		const typeboxClean = (value: unknown) => {
-			const cleaned = Clean(
-				(typeboxSchema ??= this.hasCodec
-					? opaqueCodecs(this.schema)
-					: this.schema),
-				value
-			)
+		if (escape && norm !== false)
+			this.#sanitize = (value, wire) =>
+				sanitizeValue([[this.schema, {}]], value, escape, wire)
 
-			return escape
-				? sanitizeValue([[this.schema, {}]], cleaned, escape)
-				: cleaned
+		const typeboxClean = (value: unknown, encodeContext = {}) => {
+			const cleaned = Clean(encodeContext, this.schema, value)
+
+			return this.#sanitize ? this.#sanitize(cleaned, value) : cleaned
 		}
 
 		const useMirror = norm !== false && norm !== 'typebox'
+		const isResp = !!slot?.startsWith('r')
 		const mirrorUnsafe =
-			norm !== false && needsTypeboxClean(this.schema, sanitize)
+			norm !== false && needsTypeboxClean(this.schema, sanitize, isResp)
 
 		const cloneClean = (v: unknown) => typeboxClean(structuredClone(v))
 		let resolveMirror: (() => (value: unknown) => unknown) | undefined
@@ -923,7 +938,7 @@ export class TypeBoxValidator<
 					warnedMissingMirror = true
 
 					console.warn(
-						"exact-mirror is unavailable, normalization degraded to TypeBox. Install exact-mirror, or bundle it statically with the AOT build plugin ('elysia/plugin/aot/<bundler>', e.g. /bun or /vite) to restore the fast path. Use normalize: 'typebox' to silence this."
+						"exact-mirror is unavailable, using TypeBox clean. Install exact-mirror, use AOT, or set normalize: 'typebox'."
 					)
 				}
 			}
@@ -1023,15 +1038,13 @@ export class TypeBoxValidator<
 			!this.#noValidate &&
 			useMirror
 		) {
-			const isResp = !!slot?.startsWith('r')
 			const dir = isResp ? 'encode' : 'decode'
 			const frozenMirror = isResp ? frozen?.em : frozen?.dm
-			const codecSchema = this.schema as TSchema
-			const codecFallback = (v: unknown) => {
-				const out = isResp
-					? Encode(codecSchema, v as any)
-					: DecodeUnsafe(nullObject(), codecSchema, v)
-				return this.Clean ? this.Clean(out) : out
+			const codecFallback = (value: unknown) => {
+				if (!isResp) return this.#decode(value)
+
+				const encoded = this.#encode(value)
+				return this.Clean ? this.Clean(encoded) : encoded
 			}
 
 			let mirror: ((value: unknown) => unknown) | undefined
@@ -1042,7 +1055,7 @@ export class TypeBoxValidator<
 						try {
 							run = reconstruct().instantiateFrozenDecodeMirror(
 								frozenMirror,
-								codecSchema,
+								this.schema,
 								sanitize,
 								dir
 							)
@@ -1055,7 +1068,7 @@ export class TypeBoxValidator<
 			} else {
 				if (aot && slot && capturing && captureImpl)
 					captureImpl.captureCodecMirror(
-						codecSchema,
+						this.schema,
 						aot,
 						slot,
 						sanitize,
@@ -1065,7 +1078,7 @@ export class TypeBoxValidator<
 				const createMirror = getExactMirror()
 				if (createMirror) {
 					const build = () =>
-						createMirror(codecSchema, {
+						createMirror(this.schema, {
 							Compile,
 							sanitize,
 							[dir]: true
@@ -1281,12 +1294,14 @@ export class TypeBoxValidator<
 				return out as any
 			}
 
-			// EncodeUnsafe writes to its value, the handler's own object
-			const out = this.#noValidate
-				? (EncodeUnsafe(nullObject(), this.schema, Clone(value)) as any)
-				: Encode(this.schema, value)
+			const encodeContext = nullObject() as {}
+			let out = this.#encode(value, encodeContext) as Static<T>
+			const errors = this.#noValidate
+				? undefined
+				: this.#validate(out, false)
+			if (errors) out = this.#strip(out, type, errors)
 
-			return this.Clean ? (this.Clean(out) as any) : out
+			return (this.Clean ? this.Clean(out, encodeContext) : out) as any
 		} catch (e) {
 			if (this.#noValidate)
 				return this.Clean ? (this.Clean(value) as any) : (value as any)
@@ -1307,7 +1322,7 @@ export class TypeBoxValidator<
 			this.schema
 		)
 		// what a codec threw is lost to an error hook otherwise
-		Object.defineProperty(error, 'cause', { value: e })
+		defineProperty(error, 'cause', { value: e })
 
 		throw error
 	}
@@ -1383,19 +1398,37 @@ export class TypeBoxValidator<
 		return NO_BYPASS
 	}
 
+	// EncodeUnsafe writes to its value, the handler's own object
+	#encode(value: unknown, encodeContext = nullObject() as {}) {
+		return EncodeUnsafe(encodeContext, this.schema, Clone(value))
+	}
+
+	// cleaned before, a decoded value has another shape than the schema
+	#decode(value: unknown) {
+		const cleaned = this.Clean ? Clean(this.schema, value) : value
+		const decoded = (DecodeUnsafe as Function)(
+			nullObject(),
+			this.schema,
+			this.#sanitize ? Clone(cleaned) : cleaned,
+			value
+		)
+
+		return this.#sanitize ? this.#sanitize(decoded, value) : decoded
+	}
+
 	#decodeAndClean(value: Static<T>, type?: string): Static<T> {
 		if (this.hasCodec)
 			try {
-				value = (
+				return (
 					this.#decodeMirror
 						? this.#decodeMirror(value)
-						: DecodeUnsafe(nullObject() as {}, this.schema, value)
+						: this.#decode(value)
 				) as Static<T>
 			} catch (e) {
 				this.#rethrow(e, value, type)
 			}
 
-		return this.Clean && !this.#decodeMirror && !this.#cleanRedundant
+		return this.Clean && !this.#cleanRedundant
 			? (this.Clean(value) as Static<T>)
 			: value
 	}

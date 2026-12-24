@@ -1,5 +1,6 @@
-import { nullObject } from '../utils'
+import { isArray, nullObject } from '../utils'
 import { ELYSIA_TYPES } from './constants'
+import { isObj } from './shared'
 
 const schemaBranches = ['anyOf', 'allOf', 'oneOf'] as const
 const anyOfOnly = ['anyOf'] as const
@@ -10,7 +11,7 @@ function walkSchemaBranches(
 	allBranches: boolean,
 	seen?: WeakSet<object>
 ): any {
-	if (!node || typeof node !== 'object' || seen?.has(node)) return
+	if (!isObj(node) || seen?.has(node)) return
 	if (seen) seen.add(node)
 
 	const hit = visit(node)
@@ -19,7 +20,7 @@ function walkSchemaBranches(
 	const keys = allBranches ? schemaBranches : anyOfOnly
 	for (const key of keys) {
 		const arr = node[key]
-		if (Array.isArray(arr)) {
+		if (isArray(arr)) {
 			seen ??= new WeakSet()
 			seen.add(node)
 			for (const x of arr) {
@@ -65,7 +66,7 @@ const queryParseChannelsCache = new WeakMap<object, QueryWalkState | null>()
 export function getQueryParseChannels(
 	querySchema: any
 ): QueryWalkState | undefined {
-	if (!querySchema || typeof querySchema !== 'object') return
+	if (!isObj(querySchema)) return
 
 	const cached = queryParseChannelsCache.get(querySchema)
 	if (cached !== undefined) return cached ?? undefined
@@ -128,7 +129,7 @@ const mediaKinds: Record<string, number> = /* @__PURE__ */ Object.assign(
 )
 
 export function schemaMediaKind(schema: any): number | undefined {
-	if (!schema || typeof schema !== 'object' || '~standard' in schema) return
+	if (!isObj(schema) || '~standard' in schema) return
 
 	const elyType = schema['~elyTyp']
 	if (elyType === ELYSIA_TYPES.File || elyType === ELYSIA_TYPES.Files)
@@ -139,7 +140,7 @@ export function schemaMediaKind(schema: any): number | undefined {
 	if (direct) return direct
 
 	const branches = schema.anyOf ?? schema.oneOf ?? schema.allOf
-	if (!Array.isArray(branches) || !branches.length) return
+	if (!isArray(branches) || !branches.length) return
 
 	let result: number | undefined
 	for (let i = 0; i < branches.length; i++) {

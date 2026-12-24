@@ -2,6 +2,17 @@ import type * as TypeBoxType from 'typebox/type'
 import type { Memory as MemoryNamespace } from 'typebox/system'
 
 import { syncRequire } from './sync-require'
+import {
+	create,
+	defineProperty,
+	getOwnPropertyDescriptor,
+	hasOwn,
+	isArray as isArr,
+	isFn,
+	isStr,
+	keys as keysOf
+} from '../utils'
+import { isObj, objValues, ownNames, setOwn } from './shared'
 
 const STRING_KEY = '^.*$'
 const NUMBER_KEY = '^-?(?:0|[1-9][0-9]*)(?:\\.[0-9]+)?$'
@@ -46,21 +57,6 @@ const PRIMITIVES = [
 	'Void'
 ]
 
-const isArr = Array.isArray
-const hasOwn = Object.hasOwn
-const keysOf = Object.keys
-const ownNames = Object.getOwnPropertyNames
-const setOwn = (obj: Record<string, any>, k: string, v: any) =>
-	k === '__proto__'
-		? Object.defineProperty(obj, k, {
-				value: v,
-				enumerable: true,
-				writable: true,
-				configurable: true
-			})
-		: (obj[k] = v)
-const isObj = (v: unknown): v is Record<string, any> =>
-	typeof v === 'object' && v !== null
 const isPlainObject = (s: any) =>
 	isObj(s) && s['~kind'] === 'Object' && isObj(s.properties)
 // a codec, refine, unsafe or Elysia marker changes what Evaluate keeps
@@ -76,11 +72,7 @@ const isRefine = (v: any): boolean =>
 	'~refine' in v &&
 	isArr(v['~refine']) &&
 	v['~refine'].every(
-		(r: any) =>
-			isObj(r) &&
-			!isArr(r) &&
-			typeof r.check === 'function' &&
-			typeof r.error === 'function'
+		(r: any) => isObj(r) && !isArr(r) && isFn(r.check) && isFn(r.error)
 	)
 const codecOf = (v: any) =>
 	isObj(v) &&
@@ -113,7 +105,7 @@ const loadFullType = (): typeof TypeBoxType => {
 	const full = tryLoadFullType()
 	if (full) return full
 	throw new Error(
-		"This TypeBox type builder isn't bundled in the lite type surface. Register full `typebox/type` via setupTypebox({ typebox: { type, system } }) or build with `aot(entry)`."
+		'TypeBox builder not in lite bundle; register full typebox via setupTypebox() or AOT.'
 	)
 }
 
@@ -186,7 +178,7 @@ function createLite(M: typeof MemoryNamespace): Record<string, any> {
 						: ''
 			if (!type) {
 				const err = new Error('Invalid Literal value')
-				Object.defineProperty(err, 'cause', {
+				defineProperty(err, 'cause', {
 					value: { value },
 					writable: false,
 					configurable: false,
@@ -256,12 +248,10 @@ function createLite(M: typeof MemoryNamespace): Record<string, any> {
 }
 
 function extractKeys(indexer: any): string[] | null {
-	if (isArr(indexer))
-		return indexer.every((k) => typeof k === 'string') ? indexer : null
+	if (isArr(indexer)) return indexer.every(isStr) ? indexer : null
 	if (!isObj(indexer)) return null
 	if (indexer['~kind'] === 'Literal')
-		return typeof indexer.const === 'string' ||
-			typeof indexer.const === 'number'
+		return isStr(indexer.const) || typeof indexer.const === 'number'
 			? [String(indexer.const)]
 			: null
 	if (indexer['~kind'] === 'Union' && isArr(indexer.anyOf)) {
@@ -313,12 +303,12 @@ function flattenUnion(types: any[], out: any[] = []): any[] {
 function childNodes(n: any): any[] {
 	const k = n['~kind']
 	if (k === 'Array') return [n.items]
-	if (k === 'Object' && isObj(n.properties)) return Object.values(n.properties)
+	if (k === 'Object' && isObj(n.properties)) return objValues(n.properties)
 	if (k === 'Union' && isArr(n.anyOf)) return n.anyOf
 	if (k === 'Intersect' && isArr(n.allOf)) return n.allOf
 	if (k === 'Tuple' && isArr(n.items)) return n.items
 	if (k === 'Record' && isObj(n.patternProperties))
-		return Object.values(n.patternProperties)
+		return objValues(n.patternProperties)
 	if (k === 'Function') return [...(n.parameters ?? []), n.returnType]
 	return []
 }
@@ -366,7 +356,7 @@ function collectCyclicDeps(
 
 const descOf = (source: object, key: PropertyKey) => ({
 	value: (source as any)[key],
-	enumerable: Reflect.getOwnPropertyDescriptor(source, key)!.enumerable,
+	enumerable: getOwnPropertyDescriptor(source, key)!.enumerable,
 	writable: true,
 	configurable: true
 })
@@ -537,8 +527,7 @@ export const typeNamespace = (
 			if (kind === 'String')
 				return makeRecord(
 					hasOwn(key, 'pattern') &&
-						(typeof key.pattern === 'string' ||
-							key.pattern instanceof RegExp)
+						(isStr(key.pattern) || key.pattern instanceof RegExp)
 						? key.pattern.toString()
 						: STRING_KEY,
 					value,
@@ -550,9 +539,7 @@ export const typeNamespace = (
 			if (kind === 'Literal') {
 				const c = key.const
 				return lite.Object(
-					typeof c === 'string' ||
-						typeof c === 'number' ||
-						typeof c === 'boolean'
+					isStr(c) || typeof c === 'number' || typeof c === 'boolean'
 						? { [String(c)]: value }
 						: {},
 					options
@@ -561,7 +548,7 @@ export const typeNamespace = (
 			if (kind === 'Enum' && isArr(key.enum)) {
 				const props: Record<string, any> = {}
 				for (const v of key.enum)
-					if (typeof v === 'string' || typeof v === 'number')
+					if (isStr(v) || typeof v === 'number')
 						setOwn(props, String(v), value)
 				return lite.Object(props, options)
 			}
@@ -578,10 +565,7 @@ export const typeNamespace = (
 				if (broad) return makeRecord(STRING_KEY, value, options)
 				const props: Record<string, any> = {}
 				for (const m of flat)
-					if (
-						typeof m.const === 'string' ||
-						typeof m.const === 'number'
-					)
+					if (isStr(m.const) || typeof m.const === 'number')
 						setOwn(props, String(m.const), value)
 				return lite.Object(props, options)
 			}
@@ -618,7 +602,7 @@ export const typeNamespace = (
 		Mapped: (...args: any[]) => fallback('Mapped', ...args)
 	}
 
-	return new Proxy(Object.create(null), {
+	return new Proxy(create(null), {
 		get(_, key) {
 			if (fullType && hasOwn(fullType, key)) return (fullType as any)[key]
 			if (hasOwn(lite, key)) return lite[key as any]

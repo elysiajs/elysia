@@ -39,17 +39,24 @@ export function setupTypebox(options?: {
 
 	const typebox = options?.typebox
 	if (typebox) {
+		const incomplete = (need: string, detail: string) =>
+			new Error(
+				`setupTypebox: ${need} must be provided together (${detail})`
+			)
+
 		if (!typebox.type !== !typebox.system)
-			throw new Error(
-				`setupTypebox({ typebox }) received an incomplete type-side namespace (only '${typebox.type ? 'type' : 'system'}' was set). 'type' and 'system' must be provided together.`
+			throw incomplete(
+				"'type' and 'system'",
+				`only '${typebox.type ? 'type' : 'system'}' set`
 			)
 
 		const missing = (['value', 'schema', 'compile'] as const).filter(
 			(key) => !typebox[key]
 		)
 		if (missing.length === 1 || missing.length === 2)
-			throw new Error(
-				`setupTypebox({ typebox }) received an incomplete value-side namespace (missing '${missing.join("', '")}'). 'value', 'schema', and 'compile' must be provided together.`
+			throw incomplete(
+				"'value', 'schema', 'compile'",
+				`missing '${missing.join("', '")}'`
 			)
 
 		// Type side first: the value side ensures the `Settings` default
