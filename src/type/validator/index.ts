@@ -335,8 +335,7 @@ function freeName(name: string, models: Record<string, unknown>) {
 }
 
 // a reference to a model, not a `t.Cyclic` that holds its own definitions
-const isModelRef = (node: any) =>
-	isStr(node.$ref) && node.$defs === undefined
+const isModelRef = (node: any) => isStr(node.$ref) && node.$defs === undefined
 
 function collectReachableModels(
 	root: unknown,
@@ -591,6 +590,104 @@ function warnMirrorFailure(schema: unknown, error: unknown) {
 let warnedMissingMirror = false
 const NO_BYPASS = Symbol()
 
+// Caches 1-arg sub-branch `Compile(branch)` calls made by `exact-mirror`
+// (mostly shared frozen Numeric/BooleanString/IntegerString coercion branches).
+let mirrorCompileCache: WeakMap<object, BaseTypeBoxValidator> | undefined
+
+function cachedMirrorCompile(schema: TSchema) {
+	if (schema && typeof schema === 'object') {
+		let compiled = mirrorCompileCache?.get(schema)
+		if (compiled) return compiled
+
+		compiled = Compile(schema)
+		dropCompiledSource(compiled)
+		;(mirrorCompileCache ??= new WeakMap()).set(schema, compiled)
+
+		return compiled
+	}
+	return Compile(schema)
+}
+
+export function clearMirrorCompileCache() {
+	mirrorCompileCache = undefined
+}
+
+function compileCustomErrorCheck(node: TSchema) {
+	const compiled = Compile(node)
+	dropCompiledSource(compiled)
+
+	return (v: unknown) => compiled.Check(v)
+}
+
+const makeSanitize =
+	(schema: TSchema, escape: (value: string) => string) =>
+	(value: unknown, wire?: unknown) =>
+		sanitizeValue([[schema, {}]], value, escape, wire)
+
+const makeTypeboxClean =
+	(schema: TSchema, sanitize?: (value: unknown, wire?: unknown) => unknown) =>
+	(value: unknown, encodeContext = {}) => {
+		const cleaned = Clean(encodeContext, schema, value)
+		return sanitize ? sanitize(cleaned, value) : cleaned
+	}
+
+const makeCloneClean =
+	(typeboxClean: (value: unknown, encodeContext?: {}) => unknown) =>
+	(v: unknown) =>
+		typeboxClean(structuredClone(v))
+
+function makeFrozenMirror(
+	m: any,
+	schema: TSchema,
+	sanitize: ValidatorOptions['sanitize']
+) {
+	let clean: ((value: unknown) => unknown) | undefined
+
+	return (value: unknown) => {
+		if (clean === undefined)
+			try {
+				clean = reconstruct().instantiateFrozenMirror(
+					m,
+					schema,
+					sanitize
+				)
+			} catch (error) {
+				if (sanitize) throw error
+
+				warnMirrorFailure(schema, error)
+				clean = (v) => v
+			}
+
+		return clean(value)
+	}
+}
+
+function makeFrozenCodecMirror(
+	frozenMirror: any,
+	schema: TSchema,
+	sanitize: ValidatorOptions['sanitize'],
+	dir: 'decode' | 'encode',
+	fallback: (value: unknown) => unknown
+) {
+	let run: ((value: unknown) => unknown) | undefined
+
+	return (value: unknown) => {
+		if (run === undefined)
+			try {
+				run = reconstruct().instantiateFrozenDecodeMirror(
+					frozenMirror,
+					schema,
+					sanitize,
+					dir
+				)
+			} catch {
+				run = fallback
+			}
+
+		return run(value)
+	}
+}
+
 interface DefaultFastPath {
 	/** `Default(schema, undefined)`; cloned when object-like. */
 	value: unknown
@@ -760,6 +857,8 @@ export class TypeBoxValidator<
 			this.schema = nonAdditionalProperties(this.schema as any) as T
 
 		const capturing = inAotBuild()
+		const isResp = !!slot?.startsWith('r')
+
 		let hasCustomError: boolean | undefined
 		if (!isFrozen) {
 			this.hasCodec = HasCodec(this.schema)
@@ -886,21 +985,18 @@ export class TypeBoxValidator<
 			reconstruct().reconstructInnerCodecs(frozen.ic, this.schema)
 
 		if (escape && norm !== false)
-			this.#sanitize = (value, wire) =>
-				sanitizeValue([[this.schema, {}]], value, escape, wire)
+			this.#sanitize = makeSanitize(this.schema as TSchema, escape)
 
-		const typeboxClean = (value: unknown, encodeContext = {}) => {
-			const cleaned = Clean(encodeContext, this.schema, value)
-
-			return this.#sanitize ? this.#sanitize(cleaned, value) : cleaned
-		}
+		const typeboxClean = makeTypeboxClean(
+			this.schema as TSchema,
+			this.#sanitize
+		)
 
 		const useMirror = norm !== false && norm !== 'typebox'
-		const isResp = !!slot?.startsWith('r')
 		const mirrorUnsafe =
 			norm !== false && needsTypeboxClean(this.schema, sanitize, isResp)
 
-		const cloneClean = (v: unknown) => typeboxClean(structuredClone(v))
+		const cloneClean = makeCloneClean(typeboxClean)
 		let resolveMirror: (() => (value: unknown) => unknown) | undefined
 
 		if (isFrozen && frozen!.cm) {
@@ -948,60 +1044,32 @@ export class TypeBoxValidator<
 				else if (norm === 'typebox' || mirrorUnsafe)
 					this.Clean = typeboxClean
 				else if (aot && slot && frozen?.m) {
-					const m = frozen.m
-					let clean: ((value: unknown) => unknown) | undefined
-
-					this.Clean = (value: unknown) => {
-						if (clean === undefined)
-							try {
-								clean = reconstruct().instantiateFrozenMirror(
-									m,
-									schema,
-									sanitize
-								)
-							} catch (error) {
-								if (sanitize) throw error
-
-								warnMirrorFailure(schema, error)
-								clean = (v) => v
-							}
-
-						return clean(value)
-					}
+					this.Clean = makeFrozenMirror(
+						frozen.m,
+						schema as TSchema,
+						sanitize
+					)
 				} else {
 					if (aot && slot && capturing && captureImpl)
 						captureImpl.captureMirror(schema, aot, slot, sanitize)
 
 					if (!createMirror) this.Clean = typeboxClean
+					else if (sanitize || capturing)
+						this.Clean = createMirror(schema, {
+							Compile: cachedMirrorCompile,
+							sanitize
+						}) as (value: unknown) => unknown
 					else {
-						const build = () =>
-							createMirror(schema, {
-								Compile,
-								sanitize
-							}) as (value: unknown) => unknown
-
-						if (sanitize || capturing) this.Clean = build()
-						else {
-							let fn: ((value: unknown) => unknown) | undefined
-							resolveMirror = () => {
-								if (!fn)
-									try {
-										fn = build()
-										this.Clean = fn
-										if (this.#stripClean)
-											this.#stripClean = fn
-									} catch (error) {
-										warnMirrorFailure(schema, error)
-										this.Clean = fn = typeboxClean
-										if (this.#stripClean)
-											this.#stripClean = cloneClean
-									}
-
-								return fn
-							}
-
-							this.Clean = (v) => resolveMirror!()(v)
-						}
+						resolveMirror = TypeBoxValidator.#makeLazyMirror(
+							this,
+							schema as TSchema,
+							createMirror,
+							sanitize,
+							typeboxClean,
+							cloneClean
+						)
+						this.Clean =
+							TypeBoxValidator.#callResolver(resolveMirror)
 					}
 				}
 			} catch (error) {
@@ -1023,10 +1091,11 @@ export class TypeBoxValidator<
 		// TypeBox Clean works in place: a rejected value must stay as it is
 		if (!this.#isForm && hasClosedObject(this.schema))
 			this.#stripClean = resolveMirror
-				? (v) => {
-						const fn = resolveMirror!()
-						return fn === typeboxClean ? cloneClean(v) : fn(v)
-					}
+				? TypeBoxValidator.#makeLazyStripClean(
+						resolveMirror,
+						typeboxClean,
+						cloneClean
+					)
 				: this.Clean === typeboxClean
 					? cloneClean
 					: this.Clean
@@ -1040,31 +1109,20 @@ export class TypeBoxValidator<
 		) {
 			const dir = isResp ? 'encode' : 'decode'
 			const frozenMirror = isResp ? frozen?.em : frozen?.dm
-			const codecFallback = (value: unknown) => {
-				if (!isResp) return this.#decode(value)
-
-				const encoded = this.#encode(value)
-				return this.Clean ? this.Clean(encoded) : encoded
-			}
+			const codecFallback = TypeBoxValidator.#makeCodecFallback(
+				this,
+				isResp
+			)
 
 			let mirror: ((value: unknown) => unknown) | undefined
 			if (aot && slot && frozenMirror) {
-				let run: ((value: unknown) => unknown) | undefined
-				mirror = (value: unknown) => {
-					if (run === undefined)
-						try {
-							run = reconstruct().instantiateFrozenDecodeMirror(
-								frozenMirror,
-								this.schema,
-								sanitize,
-								dir
-							)
-						} catch {
-							run = codecFallback
-						}
-
-					return run(value)
-				}
+				mirror = makeFrozenCodecMirror(
+					frozenMirror,
+					this.schema as TSchema,
+					sanitize,
+					dir,
+					codecFallback
+				)
 			} else {
 				if (aot && slot && capturing && captureImpl)
 					captureImpl.captureCodecMirror(
@@ -1077,30 +1135,22 @@ export class TypeBoxValidator<
 
 				const createMirror = getExactMirror()
 				if (createMirror) {
-					const build = () =>
-						createMirror(this.schema, {
-							Compile,
-							sanitize,
-							[dir]: true
-						}) as (value: unknown) => unknown
-
 					if (!isFrozen && !capturing && !sanitize)
-						mirror = (value: unknown) => {
-							let fn: (value: unknown) => unknown
-							try {
-								fn = build()
-							} catch {
-								fn = codecFallback
-							}
-
-							if (isResp) this.#encodeMirror = fn
-							else this.#decodeMirror = fn
-
-							return fn(value)
-						}
+						mirror = TypeBoxValidator.#makeLazyCodecMirror(
+							this,
+							this.schema as TSchema,
+							createMirror,
+							sanitize,
+							dir,
+							codecFallback
+						)
 					else
 						try {
-							mirror = build()
+							mirror = createMirror(this.schema, {
+								Compile: cachedMirrorCompile,
+								sanitize,
+								[dir]: true
+							}) as (value: unknown) => unknown
 						} catch {}
 				}
 			}
@@ -1113,16 +1163,91 @@ export class TypeBoxValidator<
 			this.#findCustomError = buildFindCustomError(
 				this.schema,
 				frozen,
-				(node) => {
-					const compiled = Compile(node)
-					dropCompiledSource(compiled)
-
-					return (v) => compiled.Check(v)
-				}
+				compileCustomErrorCheck
 			)
 
 		if (aot && slot && capturing && captureImpl)
 			captureImpl.captureBridgeFree(aot, slot, rawSchema)
+	}
+
+	static #makeLazyMirror(
+		self: TypeBoxValidator<any>,
+		schema: TSchema,
+		createMirror: any,
+		sanitize: ValidatorOptions['sanitize'],
+		typeboxClean: (value: unknown, encodeContext?: {}) => unknown,
+		cloneClean: (value: unknown) => unknown
+	) {
+		let fn: ((value: unknown) => unknown) | undefined
+		return () => {
+			if (!fn)
+				try {
+					fn = createMirror(schema, {
+						Compile: cachedMirrorCompile,
+						sanitize
+					}) as (value: unknown) => unknown
+					self.Clean = fn
+					if (self.#stripClean) self.#stripClean = fn
+				} catch (error) {
+					warnMirrorFailure(schema, error)
+					self.Clean = fn = typeboxClean
+					if (self.#stripClean) self.#stripClean = cloneClean
+				}
+
+			return fn
+		}
+	}
+
+	static #makeLazyCodecMirror(
+		self: TypeBoxValidator<any>,
+		schema: TSchema,
+		createMirror: any,
+		sanitize: ValidatorOptions['sanitize'],
+		dir: 'decode' | 'encode',
+		fallback: (value: unknown) => unknown
+	) {
+		let fn: ((value: unknown) => unknown) | undefined
+		return (value: unknown) => {
+			if (fn === undefined) {
+				try {
+					fn = createMirror(schema, {
+						Compile: cachedMirrorCompile,
+						sanitize,
+						[dir]: true
+					}) as (value: unknown) => unknown
+				} catch {
+					fn = fallback
+				}
+				if (dir === 'encode') self.#encodeMirror = fn
+				else self.#decodeMirror = fn
+			}
+
+			return fn(value)
+		}
+	}
+
+	static #callResolver(resolve: () => (value: unknown) => unknown) {
+		return (v: unknown) => resolve()(v)
+	}
+
+	static #makeLazyStripClean(
+		resolve: () => (value: unknown) => unknown,
+		typeboxClean: (value: unknown, encodeContext?: {}) => unknown,
+		cloneClean: (value: unknown) => unknown
+	) {
+		return (v: unknown) => {
+			const fn = resolve()
+			return fn === typeboxClean ? cloneClean(v) : fn(v)
+		}
+	}
+
+	static #makeCodecFallback(self: TypeBoxValidator<any>, isResp: boolean) {
+		return (value: unknown) => {
+			if (!isResp) return self.#decode(value)
+
+			const encoded = self.#encode(value)
+			return self.Clean ? self.Clean(encoded) : encoded
+		}
 	}
 
 	#error(
@@ -1461,6 +1586,33 @@ export class TypeBoxValidator<
 	}
 
 	FromSync(value: Static<T>, type?: string): Static<T> {
+		if (
+			this.reconstructedCheck &&
+			!this.hasDefault &&
+			!this.#hasOptional &&
+			!this.#isForm &&
+			!this.#noValidate &&
+			!this.#refinements &&
+			this.Check === TypeBoxValidator.prototype.Check
+		) {
+			if (!this.reconstructedCheck(value))
+				value = this.#strip(value, type, [])
+			if (this.hasCodec) {
+				try {
+					return (
+						this.#decodeMirror
+							? this.#decodeMirror(value)
+							: this.#decode(value)
+					) as Static<T>
+				} catch (e) {
+					this.#rethrow(e, value, type)
+				}
+			}
+			return this.Clean && !this.#cleanRedundant
+				? (this.Clean(value) as Static<T>)
+				: value
+		}
+
 		if (this.hasDefault) value = this.#applyDefault(value)
 
 		if (this.#hasOptional) {

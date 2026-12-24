@@ -837,6 +837,8 @@ export function compileHandler(
 		const inline = inlineBareRoute(handler as Function, adapter)
 		if (inline) {
 			inline['~light'] = true
+			inline['~noAbort'] = true
+			inline['~lean'] = true
 			return inline
 		}
 	}

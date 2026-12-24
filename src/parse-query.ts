@@ -1,5 +1,14 @@
 import decodeComponent from 'deuri'
-import { EmptyObject, isArray } from './utils'
+import { EmptyObject, create, isArray } from './utils'
+import { isBun } from './constants'
+
+const emptyProto = EmptyObject.prototype
+
+function appendMulti(result: Record<string, any>, k: string, v: string) {
+	const prev = result[k]
+	if (isArray(prev)) prev.push(v)
+	else result[k] = [prev, v]
+}
 
 // bit flags
 const KEY_HAS_PLUS = 1
@@ -34,7 +43,7 @@ function scanQuery(
 	array?: { [key: string]: 1 },
 	object?: { [key: string]: 1 }
 ) {
-	const result = new EmptyObject()
+	const result = isBun ? create(emptyProto) : new EmptyObject()
 
 	let flags = 0
 
@@ -113,12 +122,14 @@ export function parseQueryFromURL(
 	// a repeated key becomes an array, instead of keeping the last value
 	multi = false
 ): Record<string, string> {
-	if (startIndex === -1) return new EmptyObject()
+	if (startIndex === -1) return isBun ? create(emptyProto) : new EmptyObject()
 
-	if (array || object || multi)
+	if (array || object)
 		return scanQuery(input, startIndex, multi, array, object)
 
-	const result = new EmptyObject() as Record<string, string>
+	const result = (
+		isBun ? create(emptyProto) : new EmptyObject()
+	) as Record<string, string>
 
 	const end = input.length
 	let start = startIndex + 1
@@ -129,9 +140,17 @@ export function parseQueryFromURL(
 
 		// '&'
 		if (code === 38) {
-			if (equal !== -1)
-				result[input.slice(start, equal)] = input.slice(equal + 1, i)
-			else if (i > start) result[input.slice(start, i)] = ''
+			if (equal !== -1) {
+				const k = input.slice(start, equal)
+				const v = input.slice(equal + 1, i)
+				if (multi && result[k] !== undefined) appendMulti(result, k, v)
+				else result[k] = v
+			} else if (i > start) {
+				const k = input.slice(start, i)
+				if (multi && result[k] !== undefined)
+					appendMulti(result, k, '')
+				else result[k] = ''
+			}
 
 			start = i + 1
 			equal = -1
@@ -142,11 +161,19 @@ export function parseQueryFromURL(
 		}
 		// '%', '+'
 		else if (code === 37 || code === 43)
-			return scanQuery(input, startIndex, false)
+			return scanQuery(input, startIndex, multi)
 	}
 
-	if (equal !== -1) result[input.slice(start, equal)] = input.slice(equal + 1)
-	else if (end > start) result[input.slice(start)] = ''
+	if (equal !== -1) {
+		const k = input.slice(start, equal)
+		const v = input.slice(equal + 1)
+		if (multi && result[k] !== undefined) appendMulti(result, k, v)
+		else result[k] = v
+	} else if (end > start) {
+		const k = input.slice(start)
+		if (multi && result[k] !== undefined) appendMulti(result, k, '')
+		else result[k] = ''
+	}
 
 	return result
 }

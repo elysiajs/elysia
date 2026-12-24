@@ -120,6 +120,8 @@ export const needEncodeRegex = /[^A-Za-z0-9\-_.!~*'();,/?:@&=+$#]/
 
 export const PROBLEM_JSON = 'application/problem+json'
 export const defaultHeaders = '\0'
+export const defaultHeaderInit = Symbol('defaultHeaderInit')
+export const defaultSetMarker = Symbol('defaultSet')
 export const skipClone = new WeakSet<object>()
 export const origin: { request: Request | undefined } = {
 	request: undefined

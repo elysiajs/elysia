@@ -187,18 +187,20 @@ export function describeRoute(
 	}
 
 	let inference = infer(hook as Sucrose.LifeCycle)
-	const beforeError =
-		(inference.url || inference.request) && hook?.error
+	let beforeError =
+		(inference.url || inference.request || inference.set) && hook?.error
 			? infer({ ...(hook as Sucrose.LifeCycle), error: undefined })
 			: inference
 
 	// only `set` reaches the route: the rest is read before routing
 	if (
 		requestHooks &&
-		!inference.set &&
+		(!inference.set || !beforeError.set) &&
 		sucrose(undefined, { request: requestHooks }).set
-	)
-		inference = { ...inference, set: true }
+	) {
+		if (!inference.set) inference = { ...inference, set: true }
+		if (!beforeError.set) beforeError = { ...beforeError, set: true }
+	}
 
 	const parseLength = isArray(hook?.parse) ? hook.parse.length : 0
 	const parseFirst = isArray(hook?.parse) ? hook.parse[0] : hook?.parse
@@ -222,6 +224,12 @@ export function describeRoute(
 		headersValiIsAsync ||
 		paramsValiIsAsync ||
 		queryValiIsAsync ||
+		cookieValiIsAsync
+
+	const anySlotHardAsync =
+		(!!vali?.headers && vali.headers.isAsync !== false) ||
+		(!!vali?.params && vali.params.isAsync !== false) ||
+		(!!vali?.query && vali.query.isAsync !== false) ||
 		cookieValiIsAsync
 
 	const needsCookie = !!vali?.cookie || !!inference.cookie
@@ -344,7 +352,11 @@ export function describeRoute(
 		!responseValiAsync &&
 		!hasTrace &&
 		!beforeHandlePrefix?.length &&
-		!anySlotAsync &&
+		!anySlotHardAsync &&
+		(!anySlotAsync ||
+			(!hasResponseValidator &&
+				(!hasLifecycleHook ||
+					root['~config']?.abortSignal === false))) &&
 		!(
 			hook &&
 			(isAsyncLifecycle(hook.error) ||
@@ -363,15 +375,15 @@ export function describeRoute(
 
 	const writesSet =
 		inference.cookie ||
-		inference.set ||
+		beforeError.set ||
 		needsCookie ||
 		hasAfterResponse ||
-		hasErrorHook ||
 		hasTrace
 
 	const hasSetEffects = writesSet || hasResponseValidator
 	const canSetCookie =
 		writesSet ||
+		hasErrorHook ||
 		hasBeforeHandle ||
 		!!hook?.transform?.length ||
 		!!(hook as any)?.['~deriveEntries']?.length ||

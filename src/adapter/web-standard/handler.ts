@@ -13,7 +13,13 @@ import {
 
 import { isProduction } from '../../universal/is-production'
 import type { ElysiaFile } from '../../universal/file'
-import { defaultHeaders, isBun, isElysiaFile } from '../../constants'
+import {
+	defaultHeaderInit,
+	defaultHeaders,
+	defaultSetMarker,
+	isBun,
+	isElysiaFile
+} from '../../constants'
 import { Cookie } from '../../cookie/cookie'
 import {
 	dropBody,
@@ -107,23 +113,37 @@ function mapByTag(
 ): Response {
 	const activeSet = hasSet ? set : undefined
 
-	if (typeof response === 'string') {
-		if (!hasSet) return new Response(response, textHeaders)
+	const type = typeof response
+	if (type === 'string') {
+		if (!hasSet)
+			return isBun
+				? new Response(response as string)
+				: new Response(response as string, textHeaders)
+
 		if (!isBun && !hget(set!.headers, 'content-type'))
 			hput(materializeSetHeaders(set!), 'content-type', 'text/plain')
 
-		return new Response(response, set as ResponseInit)
+		return new Response(response as string, set as ResponseInit)
 	}
 
 	if (response == null)
-		return new Response(hasSet ? null : '', activeSet as ResponseInit)
+		return hasSet
+			? new Response(null, set as ResponseInit)
+			: new Response('')
 
-	if (typeof response === 'number' || typeof response === 'boolean')
-		return new Response(response + '', activeSet as ResponseInit)
+	if (type === 'number' || type === 'boolean')
+		return hasSet
+			? new Response(
+					(response as number | boolean) + '',
+					set as ResponseInit
+				)
+			: new Response((response as number | boolean) + '')
 
 	const proto = getPrototypeOf(response)
 	if (isPlainJSON(response, proto))
-		return Response.json(response, activeSet as ResponseInit)
+		return hasSet
+			? Response.json(response, set as ResponseInit)
+			: Response.json(response)
 
 	const ctor = proto?.constructor
 	switch (
@@ -210,6 +230,9 @@ function mapResponseWithSet(
 	request?: Request,
 	owned?: boolean
 ): Response {
+	if ((set as any)[defaultSetMarker])
+		set = { headers: set.headers, status: undefined, cookie: undefined }
+
 	handleSet(set)
 
 	// A body with a null-body status is a TypeError per the Fetch spec (Node,
@@ -271,6 +294,21 @@ function withStatus(
 	return mapResponseWithSet(body, set, request, owned)
 }
 
+function mapFast(response: unknown, init?: ResponseInit) {
+	if (typeof response === 'string')
+		return init !== undefined
+			? new Response(response, init)
+			: new Response(response)
+	if (
+		response !== null &&
+		typeof response === 'object' &&
+		isPlainJSON(response, getPrototypeOf(response))
+	)
+		return init !== undefined
+			? Response.json(response, init)
+			: Response.json(response)
+}
+
 export function mapResponse(
 	response: unknown,
 	set: Context['set'],
@@ -285,6 +323,23 @@ export function mapResponse(
 	}
 
 	const headers = set.headers
+	if (isBun && !set.cookie && (headers as any)[defaultHeaders] === headers) {
+		const status = set.status
+		const init = (headers as any)[defaultHeaderInit]
+		if (
+			init !== undefined &&
+			(status === undefined || typeof status === 'number')
+		) {
+			const res = mapFast(
+				response,
+				status === undefined ? init : { status, headers: init.headers }
+			)
+			if (res !== undefined) return res
+		}
+
+		return mapResponseWithSet(response, set, request, owned)
+	}
+
 	if (
 		set.status !== undefined ||
 		set.cookie ||
@@ -293,7 +348,10 @@ export function mapResponse(
 	)
 		return mapResponseWithSet(response, set, request, owned)
 
-	if (typeof response === 'string') return new Response(response, textHeaders)
+	if (typeof response === 'string')
+		return isBun
+			? new Response(response)
+			: new Response(response, textHeaders)
 
 	return mapByTag(response, set, request, owned, false)
 }
@@ -303,7 +361,10 @@ export function mapCompactResponse(
 	request?: Request,
 	owned?: boolean
 ): Response {
-	if (typeof response === 'string') return new Response(response, textHeaders)
+	if (typeof response === 'string')
+		return isBun
+			? new Response(response)
+			: new Response(response, textHeaders)
 
 	return mapByTag(response, undefined, request, owned, false)
 }

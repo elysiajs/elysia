@@ -16,6 +16,7 @@ import type { RouteCompileState } from './descriptor'
 
 import { ElysiaStatus, ParseError, isProduction } from '../../error'
 import {
+	defaultHeaderInit,
 	hasHeaderShorthand,
 	isBun,
 	StatusMap,
@@ -55,6 +56,7 @@ import {
 	type TraceReporter
 } from './utils'
 import {
+	fastPlainResponse,
 	materializeSetHeaders,
 	normalizeContentType,
 	observeStream,
@@ -95,7 +97,8 @@ import {
 	type CompactBeforeHandlePrefix
 } from '../../utils'
 
-import type { Context } from '../../context'
+import { defaultAdapter } from '../../adapter/constants'
+import { createContext, type Context } from '../../context'
 import type { Link } from './utils'
 import type {
 	BodyHandler,
@@ -119,25 +122,40 @@ const URL_MIME = 'application/x-www-form-urlencoded'
 
 const inAot = () => isAotBuildEnv() || inAotBuild()
 
+// Single expression arrow (no block locals) so JSC allocates 1 lexical scope
+// per route (see `test/memory/inline-handler-scope.test.ts`).
 const createInlineHandler = (
 	map: (value: unknown, ...rest: unknown[]) => unknown,
 	h: (context: Context) => unknown,
 	mode?: 0 | 1 | 2,
 	// a route that parses a body awaits a thenable even if it is an `Error`
-	settleFirst?: boolean
+	settleFirst?: boolean,
+	defaultSet?: Context['set'],
+	defaultInit?: ResponseInit,
+	inlineFast?: boolean
 ) =>
 	((c: Context) => {
 		if (mode === 2) materializeSetHeaders(c.set)
 		const r = h(c)
+		if (inlineFast) {
+			const fast = fastPlainResponse(r, defaultInit)
+			if (fast !== undefined) return fast
+		}
 		if (r instanceof Error && !(settleFirst && isThenable(r))) throw r
 		if (isThenable(r))
 			return Promise.resolve(r).then((v) =>
-				mode
-					? map(forwardError(v), c.set, c.request, true)
-					: map(forwardError(v), c.request, true)
+				defaultSet
+					? map(forwardError(v), defaultSet, c.request, true)
+					: mode
+						? map(forwardError(v), c.set, c.request, true)
+						: map(forwardError(v), c.request, true)
 			)
 
-		return mode ? map(r, c.set, c.request, true) : map(r, c.request, true)
+		return defaultSet
+			? map(r, defaultSet, c.request, true)
+			: mode
+				? map(r, c.set, c.request, true)
+				: map(r, c.request, true)
 	}) as CompiledHandler
 
 const createInputHandler = (
@@ -159,11 +177,12 @@ const createBodyHandler = (
 ) =>
 	(async (c: any) => {
 		try {
-			const type = normalizeContentType(
+			const raw =
 				(headers
 					? c.headers['content-type']
 					: c.request.headers.get('content-type')) || ''
-			)
+			const type =
+				raw === JSON_MIME ? JSON_MIME : normalizeContentType(raw)
 
 			if (type && hasRequestBody(c.request))
 				c.body = await (type === JSON_MIME || type.endsWith('+json')
@@ -201,7 +220,15 @@ export function inlineBareRoute(
 
 	const compact = adapter.response.compact
 	return compact
-		? createInlineHandler(compact as any, handler as any)
+		? createInlineHandler(
+				compact as any,
+				handler as any,
+				0,
+				false,
+				undefined,
+				undefined,
+				adapter.response === defaultAdapter.response
+			)
 		: undefined
 }
 
@@ -838,9 +865,12 @@ export function compileHandlerJit(
 		if (vali?.[slot]) {
 			link(vali, 'va')
 			const value = `va.${slot}.From(c.${slot},${fromArgs(slot, slotIsAsync)})`
-			code += plain(
-				`c.${slot}=${slotIsAsync ? awaitValue(value, arm) : value}\n`
-			)
+			code +=
+				slotIsAsync && typeof asyncMode === 'object'
+					? stageSite(value, `c.${slot}`, undefined, arm)
+					: plain(
+							`c.${slot}=${slotIsAsync ? awaitValue(value, arm) : value}\n`
+						)
 		}
 
 	const pickCookieParser = (
@@ -1491,8 +1521,10 @@ export function compileHandlerJit(
 	const isBare =
 		isHandleFunction && !isGeneratorHandler && !hasTrace && !inlineUnsafe
 
-	const withLight = (compiled: CompiledHandler) => {
+	const withLight = (compiled: CompiledHandler, lean?: boolean) => {
 		if (lightEligible) compiled['~light'] = true
+		if (!abortOn) compiled['~noAbort'] = true
+		if (lean) compiled['~lean'] = true
 
 		return compiled
 	}
@@ -1513,19 +1545,42 @@ export function compileHandlerJit(
 	if (isBare) {
 		const inline = inlineAlias.exec(alias)
 		if (inline && (!inline[5] || (!isAsync && !syncErrorHook))) {
+			const isDefaultAdapter = res === defaultAdapter.response
+			const defaultSet =
+				!inAot() &&
+				responseMode === 'default-headers' &&
+				isBun &&
+				isDefaultAdapter
+					? ((createContext(errorRoot) as any)['~defaultSet'] as
+							| Context['set']
+							| undefined)
+					: undefined
+
+			const defaultInit = defaultSet
+				? ((defaultSet.headers as any)[defaultHeaderInit] as
+						| ResponseInit
+						| undefined)
+				: undefined
+
 			let lane =
 				inline[4] === 'rc'
 					? createInlineHandler(
 							responseCompact!,
 							handler as any,
 							0,
-							!!inline[3]
+							!!inline[3],
+							undefined,
+							undefined,
+							isDefaultAdapter
 						)
 					: createInlineHandler(
 							responseMap as any,
 							handler as any,
 							inline[1] ? 2 : 1,
-							!!inline[3]
+							!!inline[3],
+							defaultSet,
+							defaultInit,
+							isDefaultAdapter && !!defaultInit
 						)
 
 			if (inline[3])
@@ -1534,7 +1589,8 @@ export function compileHandlerJit(
 			return withLight(
 				inline[2] || hasHeaders
 					? createInputHandler(lane, !!inline[2], hasHeaders)
-					: lane
+					: lane,
+				inline[4] === 'rc' || !!defaultSet
 			)
 		}
 	}
@@ -1546,17 +1602,19 @@ export function compileHandlerJit(
 	let factory = factoryCache.get(key)
 	if (
 		!factory ||
-		// how `new Function` prints, per spec
-		String(factory) !==
+		factory + '' !==
 			`function anonymous(h,${fullAlias}\n) {\nreturn ${code}\n}`
 	) {
 		if (factoryCache.size >= FACTORY_CACHE_LIMIT)
 			evictOldestHalf(factoryCache)
 
-		// eslint-disable-next-line sonarjs/code-eval -- AOT codegen is the architecture
+		// eslint-disable-next-line sonarjs/code-eval
 		factory = new Function('h', fullAlias, `return ${code}`)
 		factoryCache.set(key, factory)
 	}
 
-	return withLight(factory(handler, ...paramValues))
+	return withLight(
+		factory(handler, ...paramValues),
+		!hasSet && !hasCookieSign && !code.includes('c.set')
+	)
 }

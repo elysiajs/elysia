@@ -940,6 +940,10 @@ export type CompiledHandler = ((
 ) => MaybePromise<Response>) & {
 	/** nothing but an error hook can read `path` or `request` */
 	'~light'?: boolean
+	/** route has no abortable hooks; native lane may skip `origin.request` */
+	'~noAbort'?: boolean
+	/** route never reads `context.set` on the happy path; native lane may use `LeanContext` */
+	'~lean'?: boolean
 }
 
 export type InternalRoute = readonly [

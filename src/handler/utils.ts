@@ -166,7 +166,12 @@ export function registerDeriveDisposable(
 	value: unknown,
 	scan: any = context
 ) {
-	if (!isDisposable(value)) return
+	if (
+		value == null ||
+		(typeof value !== 'object' && typeof value !== 'function') ||
+		!isDisposable(value)
+	)
+		return
 	if (isSingleton(value as object)) return
 
 	for (const key in scan) if (scan[key] === value) return

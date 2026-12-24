@@ -4,7 +4,11 @@ import { hasValidator, inAotBuild } from '../compile/aot'
 import type { ValidatorOptions } from '../validator'
 import { deferCoercions } from './coerce'
 import { clearTypeboxCaches as clearSharedTypeboxCaches } from './shared'
-import { TypeBoxValidator, TypeBoxValidatorCache } from './validator'
+import {
+	clearMirrorCompileCache,
+	TypeBoxValidator,
+	TypeBoxValidatorCache
+} from './validator'
 
 let tbCache: TypeBoxValidatorCache | undefined
 let tbCaches = new WeakMap<object, TypeBoxValidatorCache>()
@@ -88,6 +92,7 @@ export function createTypeBoxValidator(
 export function clearTypeboxCaches() {
 	tbCache?.clear()
 	tbCaches = new WeakMap()
+	clearMirrorCompileCache()
 	clearSharedTypeboxCaches()
 	deferCoercions()
 }

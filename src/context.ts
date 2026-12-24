@@ -7,8 +7,10 @@ import {
 import {
 	EmptyObject,
 	assign,
+	create,
 	defineProperty,
 	freeze,
+	isArray,
 	isNotEmpty,
 	markSingletons,
 	nullObject,
@@ -19,7 +21,9 @@ import type { AnyElysia } from './base'
 import type { Server } from './universal/server'
 import {
 	dangerousKeys,
+	defaultHeaderInit,
 	defaultHeaders,
+	defaultSetMarker,
 	isBun,
 	type StatusMap
 } from './constants'
@@ -114,32 +118,104 @@ export function clearContextCache(app?: AnyElysia) {
 	else contextCache = new WeakMap()
 }
 
+const emptyProto = EmptyObject.prototype
+
 function buildEmptyContext(members: object, headers: object | null) {
-	const immutableHeaders = headers !== null && Object.isFrozen(headers)
+	const immutable = headers !== null && Object.isFrozen(headers)
+	const proto = create(Decorator.prototype)
+	assign(proto, decoratorMembers(members))
 
-	class Context extends Decorator {
-		declare params?: Record<string, string>
-		declare headers?: Record<string, string>
-		declare rid?: string
-		declare route?: string
-		declare trace?: any[]
-		declare '~sig'?: AbortSignal
-		// the status a response schema ran under, which a later hook can't rewrite
-		declare '~validated'?: number | string
+	const makeHeaders = immutable
+		? () => headers! as Record<string, string>
+		: headers === null
+			? isBun
+				? () => create(emptyProto)
+				: () => new EmptyObject()
+			: isBun
+				? () => assign(create(emptyProto), headers)
+				: () => assign(new EmptyObject(), headers)
 
-		constructor(request: Request) {
-			super(
-				request,
-				immutableHeaders
-					? (headers! as Record<string, string>)
-					: headers === null
-						? new EmptyObject()
-						: assign(new EmptyObject(), headers)
-			)
+	const makeSet = () => ({
+		headers: makeHeaders(),
+		status: undefined,
+		cookie: undefined
+	})
+
+	// Flat function constructors avoid derived-class `super()` overhead in
+	// Bun AOT; the never-taken `!request` branch reserves 8 inline slots so
+	// params/query/body/headers stay off the butterfly in JSC
+	function Context(this: any, request: Request) {
+		this.request = request
+		this.set = {
+			headers: immutable
+				? headers
+				: headers === null
+					? isBun
+						? create(emptyProto)
+						: new EmptyObject()
+					: assign(
+							isBun ? create(emptyProto) : new EmptyObject(),
+							headers
+						),
+			status: undefined,
+			cookie: undefined
 		}
+
+		this.server = this.path = this.qi = undefined
+		if (!request) this.params = this.query = this.body = undefined
 	}
 
-	assign(Context.prototype, decoratorMembers(members))
+	Context.prototype = proto
+	defineProperty(proto, 'constructor', {
+		value: Context,
+		writable: true,
+		configurable: true
+	})
+
+	const leanProto = create(proto)
+	defineProperty(leanProto, 'set', {
+		configurable: true,
+		enumerable: true,
+		get(this: any) {
+			const set = makeSet()
+			defineProperty(this, 'set', {
+				value: set,
+				writable: true,
+				enumerable: true,
+				configurable: true
+			})
+			return set
+		},
+		set(this: any, value: unknown) {
+			defineProperty(this, 'set', {
+				value,
+				writable: true,
+				enumerable: true,
+				configurable: true
+			})
+		}
+	})
+
+	function LeanContext(this: any, request: Request) {
+		this.request = request
+		this.server = this.path = this.qi = undefined
+
+		if (!request)
+			this.params = this.query = this.body = this.headers = undefined
+	}
+	LeanContext.prototype = leanProto
+
+	;(Context as any)['~lean'] = LeanContext
+	if (immutable) {
+		const defaultSet = {
+			headers: headers! as Record<string, string>,
+			status: undefined,
+			cookie: undefined
+		}
+		defineProperty(defaultSet, defaultSetMarker, { value: true })
+		;(Context as any)['~defaultSet'] = freeze(defaultSet)
+	}
+
 	return Context
 }
 
@@ -164,6 +240,18 @@ export function createContext(
 		(!adapter || adapter.response.supportsDefaultHeaderSink)
 	) {
 		defineProperty(headers, defaultHeaders, { value: headers })
+		try {
+			const prebaked = new Headers(headers as any)
+			const sc = headers['set-cookie']
+			if (isArray(sc)) {
+				prebaked.delete('set-cookie')
+				for (let i = 0; i < sc.length; i++)
+					prebaked.append('set-cookie', sc[i])
+			}
+			defineProperty(headers, defaultHeaderInit, {
+				value: { headers: prebaked }
+			})
+		} catch {}
 		freeze(headers)
 	}
 

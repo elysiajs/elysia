@@ -385,6 +385,7 @@ export function applyErrorStatus(context: Context, error: any) {
 	if (context.path === undefined && context.request?.url)
 		extractPath(context.request.url, context)
 
+	materializeSetHeaders(context.set)
 	if (error?.status) context.set.status = errorStatus(error.status)
 	else default500(context.set)
 }

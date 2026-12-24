@@ -32,11 +32,7 @@ import { handleSet, hput, materializeSetHeaders } from '../adapter/utils'
 import { InternalServerError, NotFound, PROBLEM_JSON } from '../error'
 
 import type { AppHook, CompiledHandler, MaybePromise } from '../types'
-import type {
-	WSAfterResponse,
-	WSMatcher,
-	WSUpgradeHandler
-} from '../ws/types'
+import type { WSAfterResponse, WSMatcher, WSUpgradeHandler } from '../ws/types'
 import type { TraceCapability } from '../trace'
 import type { Server } from '../universal/server'
 
@@ -807,6 +803,26 @@ const plainCodes = Uint8Array.from({ length: 128 }, (_, code) =>
 	/[\w\-.~!$&'()*+,;=:@]/.test(String.fromCharCode(code)) ? 1 : 0
 )
 
+function isPlainParam(value: string | undefined): value is string {
+	if (!value || value === '.' || value === '..') return false
+
+	for (let j = 0; j < value.length; j++)
+		if (!plainCodes[value.charCodeAt(j)]) return false
+
+	return true
+}
+
+function readTwoParams(request: Request, second: string, first: string) {
+	const { params } = request as any
+	const v2 = params[second]
+	if (!isPlainParam(v2)) return
+
+	const v1 = params[first]
+	if (!isPlainParam(v1)) return
+
+	return { [second]: v2, [first]: v1 }
+}
+
 function readParams(request: Request, names: string[]) {
 	const matched = (request as any).params
 	const params: Record<string, string> = {}
@@ -814,13 +830,68 @@ function readParams(request: Request, names: string[]) {
 	// last first, the key order of the JS router
 	for (let i = names.length - 1; i >= 0; i--) {
 		const value = matched[names[i]]
-		if (!value || value === '.' || value === '..') return
-		for (let j = 0; j < value.length; j++)
-			if (!plainCodes[value.charCodeAt(j)]) return
+		if (!isPlainParam(value)) return
+
 		params[names[i]] = value
 	}
 
 	return params
+}
+
+const catchNativeLane = (
+	result: PromiseLike<Response>,
+	finalize: NonNullable<AnyElysia['~finalizeError']>,
+	context: Context
+) => Promise.resolve(result).catch((error) => finalize(context, error))
+
+function laneFlags(handler: CompiledHandler | undefined) {
+	if (!handler || !Object.hasOwn(handler, '~light') || !handler['~light'])
+		return 0
+
+	return (
+		1 |
+		(Object.hasOwn(handler, '~noAbort') && handler['~noAbort'] ? 2 : 0) |
+		(Object.hasOwn(handler, '~lean') && handler['~lean'] ? 8 : 0)
+	)
+}
+
+function runAbortableLane(
+	handler: CompiledHandler,
+	context: Context,
+	request: Request,
+	finalize: NonNullable<AnyElysia['~finalizeError']>
+) {
+	origin.request = request
+	try {
+		const result = handler(context)
+
+		if (result instanceof Response || !isThenable(result)) return result
+		return catchNativeLane(result, finalize, context)
+	} catch (error) {
+		return finalize(context, error as Error)
+	} finally {
+		origin.request = undefined
+	}
+}
+
+function runLane(
+	handler: CompiledHandler,
+	context: Context,
+	request: Request,
+	flags: number,
+	finalize: NonNullable<AnyElysia['~finalizeError']>
+) {
+	if (!(flags & 2))
+		return runAbortableLane(handler, context, request, finalize)
+
+	try {
+		const result = handler(context)
+
+		if (result instanceof Response || !isThenable(result)) return result
+		return catchNativeLane(result, finalize, context)
+	} catch (error) {
+		return finalize(context, error as Error)
+	}
 }
 
 /**
@@ -832,6 +903,7 @@ export function createNativeLane(
 	fetch: (request: Request, server: unknown) => unknown
 ) {
 	const Context = createContext(app)
+	const LeanContext = ((Context as any)['~lean'] ?? Context) as typeof Context
 	const finalize = app['~finalizeError']!
 	const hasWS = !!app['~hasWS']
 	const adapter = frozenRootOf(app)['~config']?.adapter ?? defaultAdapter
@@ -845,47 +917,59 @@ export function createNativeLane(
 		// kept until `.compile()` replaces the table
 		let compiled: CompiledHandler[] | undefined
 		let handler: CompiledHandler | undefined
-		let light: boolean | undefined
+		let flags = 0
+		let Ctx = Context
+
+		if (!maybeWS && !length)
+			return (request: Request, server: unknown) => {
+				if (!flags || compiled !== app['compiled']) {
+					compiled = app['compiled']
+					handler = compiled?.[index]
+					flags = laneFlags(handler)
+					if (!flags) return fetch(request, server)
+					Ctx = flags & 8 ? LeanContext : Context
+				}
+
+				const context = new Ctx(request)
+				context.server = (server as Server) ?? null
+
+				return runLane(handler!, context, request, flags, finalize)
+			}
+
+		const p0 = length === 1 ? names[0] : undefined
+		const twoParams =
+			length === 2 && names[0] !== '__proto__' && names[1] !== '__proto__'
 
 		return (request: Request, server: unknown) => {
-			if (!light || compiled !== app['compiled']) {
+			if (!flags || compiled !== app['compiled']) {
 				compiled = app['compiled']
 				handler = compiled?.[index]
-				// own: a polluted prototype must not vouch for a guarded route
-				light =
-					handler &&
-					Object.hasOwn(handler, '~light') &&
-					handler['~light']
-				if (!light) return fetch(request, server)
+				flags = laneFlags(handler)
+				if (!flags) return fetch(request, server)
+				Ctx = flags & 8 ? LeanContext : Context
 			}
 
 			if (maybeWS && request.headers.has('upgrade'))
 				return fetch(request, server)
 
 			let params: Record<string, string> | undefined
-			if (length) {
+			if (p0 !== undefined) {
+				const matched = (request as any).params
+				if (!isPlainParam(matched[p0])) return fetch(request, server)
+				params = matched
+			} else if (twoParams) {
+				params = readTwoParams(request, names[1]!, names[0]!)
+				if (!params) return fetch(request, server)
+			} else if (length) {
 				params = readParams(request, names)
 				if (!params) return fetch(request, server)
 			}
 
-			const context = new Context(request)
+			const context = new Ctx(request)
 			context.server = (server as Server) ?? null
 			if (params) context.params = params as any
 
-			origin.request = request
-			try {
-				const result = handler!(context)
-
-				return isThenable(result)
-					? Promise.resolve(result).catch((error) =>
-							finalize(context, error)
-						)
-					: result
-			} catch (error) {
-				return finalize(context, error as Error)
-			} finally {
-				origin.request = undefined
-			}
+			return runLane(handler!, context, request, flags, finalize)
 		}
 	}
 }

@@ -256,10 +256,18 @@ export class StandardValidator extends Validator {
 	}
 
 	From(value: unknown, type?: string, allowAsync = this.isAsync): unknown {
-		const q = this.#call(value, allowAsync)
-		return q instanceof Promise
-			? q.then((r) => unwrapStandard(r, type, value))
-			: unwrapStandard(q, type, value)
+		const validate = this.#validate
+		const q = validate(value)
+
+		if (isThenable(q)) {
+			if (!allowAsync) throwAsync()
+			return Promise.resolve(q).then((r) => unwrapStandard(r, type, value))
+		}
+
+		if ((q as any).issues)
+			throw new ValidationError(type, value, (q as any).issues)
+
+		return (q as any).value
 	}
 }
 
