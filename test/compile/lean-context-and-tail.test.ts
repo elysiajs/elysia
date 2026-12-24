@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'bun:test'
-import { Elysia, status, t } from '../../src'
+import { Elysia, ParseError, status, t } from '../../src'
+import { defaultAdapter } from '../../src/adapter/constants'
+import { Compiled } from '../../src/compile/aot'
+import { replayHandler, routeShape } from '../../src/compile/handler/route-shape'
 
 const syncStandard = <T>(
 	fn: (v: unknown) => { value: T } | { issues: { message: string }[] }
@@ -174,6 +177,169 @@ describe('LeanContext, onError, default headers, and widened tail regressions', 
 			expect(await rSt.json()).toEqual({ created: true })
 		} finally {
 			await app.stop(true)
+		}
+	})
+
+	it('preserves ParseError, handler errors, and abort short-circuit on inline body and onError routes', async () => {
+		const controller = new AbortController()
+		let secondHookCalled = false
+		let handlerCalled = false
+
+		const app = new Elysia()
+			.onError(({ error }) => {
+				if ((error as Error).message === 'abort-in-err') {
+					controller.abort()
+					return undefined
+				}
+				if (error instanceof ParseError) return 'parse-caught'
+			})
+			.onError(({ error }) => {
+				secondHookCalled = true
+				return 'second:' + (error as Error).message
+			})
+			.post('/echo', ({ body }) => {
+				handlerCalled = true
+				if ((body as any)?.fail) throw new Error('handler-fail')
+				return body
+			})
+			.get('/abort-sync', () => {
+				controller.abort()
+				return 'should-not-send'
+			})
+			.get('/abort-err', () => {
+				throw new Error('abort-in-err')
+			})
+
+		// invalid JSON reaches ParseError (not swallowed)
+		const badJson = await app.handle(
+			new Request('http://e.ly/echo', {
+				method: 'POST',
+				headers: { 'content-type': 'application/json' },
+				body: '{bad'
+			})
+		)
+		expect(badJson.status).toBe(400)
+		expect(await badJson.text()).toBe('parse-caught')
+		expect(handlerCalled).toBe(false)
+
+		// valid JSON reaches handler, handler throw is NOT wrapped in ParseError
+		const handlerFail = await app.handle(
+			new Request('http://e.ly/echo', {
+				method: 'POST',
+				headers: { 'content-type': 'application/json' },
+				body: JSON.stringify({ fail: true })
+			})
+		)
+		expect(handlerFail.status).toBe(500)
+		expect(await handlerFail.text()).toBe('second:handler-fail')
+		expect(handlerCalled).toBe(true)
+
+		// self-abort in handler on inline onError route short-circuits like codegen
+		const syncAbort = await app.handle(
+			new Request('http://e.ly/abort-sync', {
+				signal: controller.signal
+			})
+		)
+		expect(syncAbort.status).toBe(200)
+		expect(await syncAbort.text()).toBe('')
+
+		// abort inside first onError hook stops the second onError hook
+		const controller2 = new AbortController()
+		secondHookCalled = false
+		const app2 = new Elysia()
+			.onError(() => {
+				controller2.abort()
+			})
+			.onError(() => {
+				secondHookCalled = true
+				return 'second'
+			})
+			.get('/err', () => {
+				throw new Error('boom')
+			})
+		const errAbort = await app2.handle(
+			new Request('http://e.ly/err', { signal: controller2.signal })
+		)
+		expect(secondHookCalled).toBe(false)
+		expect(errAbort.status).toBe(200)
+		expect(await errAbort.text()).toBe('')
+
+		// async onError stays on inline wrapErrorHandler (no AsyncFunction on happy path)
+		// and rejects in the hook are still masked to 500
+		const app3 = new Elysia({ precompile: true })
+			.onError(async ({ error }) => {
+				await Promise.resolve()
+				if ((error as Error).message === 'throw-hook')
+					throw new Error('hook-boom')
+				return 'async-caught:' + (error as Error).message
+			})
+			.get('/a', () => {
+				throw new Error('e1')
+			})
+			.get('/b', () => {
+				throw new Error('throw-hook')
+			})
+
+		expect(await (await app3.handle('http://e.ly/a')).text()).toBe(
+			'async-caught:e1'
+		)
+		expect((await app3.handle('http://e.ly/b')).status).toBe(500)
+		expect(app3['compiled']?.[0]?.constructor.name).toBe('Function')
+	})
+
+	it('stamps ~noAbort and ~lean on AOT-replayed handlers when eligible', () => {
+		const prev = Compiled.routeShape
+		Compiled.routeShape = routeShape
+		try {
+			const app = new Elysia().get('/ok', () => 'ok')
+			const handler = () => 'ok'
+			const shape = routeShape(undefined, handler, app as any)!
+			const stub = () => (() => new Response('ok')) as any
+
+			const compact = replayHandler(
+				{ k: shape, a: ['rt', 'fre', 'rc'], f: stub, l: true },
+				{} as any,
+				app as any,
+				'GET',
+				'/ok',
+				handler,
+				undefined,
+				defaultAdapter,
+				() => undefined,
+				() => {
+					throw new Error('unexpected live compile')
+				},
+				() => {}
+			)
+			expect(compact['~light']).toBe(true)
+			expect(compact['~noAbort']).toBe(true)
+			expect(compact['~lean']).toBe(true)
+
+			const abortableAndSigned = replayHandler(
+				{
+					k: shape,
+					a: ['rt', 'fre', 'emp', 'ea', 'rc', 'scv'],
+					f: stub,
+					l: true
+				},
+				{} as any,
+				app as any,
+				'GET',
+				'/ok',
+				handler,
+				undefined,
+				defaultAdapter,
+				() => undefined,
+				() => {
+					throw new Error('unexpected live compile')
+				},
+				() => {}
+			)
+			expect(abortableAndSigned['~light']).toBe(true)
+			expect(abortableAndSigned['~noAbort']).toBeUndefined()
+			expect(abortableAndSigned['~lean']).toBeUndefined()
+		} finally {
+			Compiled.routeShape = prev
 		}
 	})
 })

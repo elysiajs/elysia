@@ -23,7 +23,7 @@ import type { buildFindCustomError } from '../type/validator/custom-error'
 import type { checkFileTypes } from '../type/elysia/file-type'
 import type { ValidatorOptions } from '../validator'
 
-export const AOT_MANIFEST_FORMAT = 15
+export const AOT_MANIFEST_FORMAT = 16
 
 export interface AotFingerprint {
 	abi: string

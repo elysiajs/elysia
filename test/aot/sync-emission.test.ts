@@ -63,7 +63,15 @@ describe('synchronous route emission', () => {
 	})
 
 	it('sync GET + async error hook stays AsyncFunction', () => {
-		const app = new Elysia().onError(async () => {}).get('/', () => 'hi')
+		const app = new Elysia()
+			.onError(async () => {})
+			.get(
+				'/',
+				{
+					query: t.Object({ q: t.Optional(t.String()) })
+				},
+				() => 'hi'
+			)
 
 		expect(isAsync(app)).toBe(true)
 	})
@@ -312,9 +320,15 @@ describe('Promise rejection from synchronous handlers', () => {
 				set.status = 400
 				return (error as Error).message
 			})
-			.get('/', () => {
-				throw new Error('nope')
-			})
+			.get(
+				'/',
+				{
+					query: t.Object({ q: t.Optional(t.String()) })
+				},
+				() => {
+					throw new Error('nope')
+				}
+			)
 
 		expect(isAsync(app)).toBe(true)
 		const res = await app.handle('/')

@@ -93,6 +93,13 @@ export function replayHandler(
 
 	const compiled = reconstructed.f!(handler, ...params) as CompiledHandler
 	if (Object.hasOwn(reconstructed, 'l')) compiled['~light'] = reconstructed.l
+	if (!aliases.includes('ea')) compiled['~noAbort'] = true
+	if (
+		aliases.includes('rc') &&
+		!!adapter.response.compact &&
+		!aliases.includes('scv')
+	)
+		compiled['~lean'] = true
 
 	return compiled
 }

@@ -1,4 +1,4 @@
-import { getNotFound } from './utils'
+import { emptyResponse, getNotFound } from './utils'
 import { parseQueryFromURL } from '../parse-query'
 import {
 	NotFound,
@@ -409,7 +409,8 @@ export function createErrorHandler(
 	) => unknown,
 	allowUnsafe = false,
 	// no mapResponse hook: a declined plain 404 is the cached one
-	cachedNotFound = false
+	cachedNotFound = false,
+	abortOn = false
 ) {
 	const total = onErrors?.length ?? 0
 
@@ -465,6 +466,17 @@ export function createErrorHandler(
 			: signed(context, response)
 	}
 
+	const settleOrAbort = (
+		context: Context,
+		error: any,
+		result: unknown,
+		sign: Sign
+	) =>
+		abortOn &&
+		((context as any)['~sig'] ??= context.request.signal).aborted
+			? emptyResponse.clone()
+			: settle(context, error, result, sign)
+
 	const run = (
 		context: Context,
 		error: any,
@@ -472,21 +484,25 @@ export function createErrorHandler(
 		i: number
 	): unknown => {
 		for (; i < total; i++) {
+			if (abortOn && i > 0 && (context as any)['~sig']?.aborted) break
 			const result = onErrors![i](context as any)
 
-			if (isThenable(result))
-				// eslint-disable-next-line sonarjs/function-inside-loop -- continuation for the hook at index i
+			if (isThenable(result)) {
+				if (abortOn)
+					(context as any)['~sig'] ??= context.request.signal
+				const next = i + 1
 				return Promise.resolve(result).then((result) =>
 					result === undefined
-						? run(context, error, sign, i + 1)
-						: settle(context, error, result, sign)
+						? run(context, error, sign, next)
+						: settleOrAbort(context, error, result, sign)
 				)
+			}
 
 			if (result !== undefined)
-				return settle(context, error, result, sign)
+				return settleOrAbort(context, error, result, sign)
 		}
 
-		return settle(context, error, undefined, sign)
+		return settleOrAbort(context, error, undefined, sign)
 	}
 
 	return (

@@ -265,7 +265,7 @@
 	],
 	"dependencies": {
 		"deuri": "^3.0.0",
-		"memoirist": "1.2.4"
+		"memoirist": "1.2.5"
 	},
 	"devDependencies": {
 		"@eslint/js": "^10.0.1",

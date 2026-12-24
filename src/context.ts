@@ -144,7 +144,7 @@ function buildEmptyContext(members: object, headers: object | null) {
 	// Flat function constructors avoid derived-class `super()` overhead in
 	// Bun AOT; the never-taken `!request` branch reserves 8 inline slots so
 	// params/query/body/headers stay off the butterfly in JSC
-	function Context(this: any, request: Request) {
+	function Context(this: any, request: Request, server?: Server | null) {
 		this.request = request
 		this.set = {
 			headers: immutable
@@ -161,7 +161,8 @@ function buildEmptyContext(members: object, headers: object | null) {
 			cookie: undefined
 		}
 
-		this.server = this.path = this.qi = undefined
+		this.server = server
+		this.path = this.qi = undefined
 		if (!request) this.params = this.query = this.body = undefined
 	}
 
@@ -196,9 +197,10 @@ function buildEmptyContext(members: object, headers: object | null) {
 		}
 	})
 
-	function LeanContext(this: any, request: Request) {
+	function LeanContext(this: any, request: Request, server?: Server | null) {
 		this.request = request
-		this.server = this.path = this.qi = undefined
+		this.server = server
+		this.path = this.qi = undefined
 
 		if (!request)
 			this.params = this.query = this.body = this.headers = undefined
@@ -221,7 +223,7 @@ function buildEmptyContext(members: object, headers: object | null) {
 
 export function createContext(
 	app: AnyElysia
-): new (request: Request) => Context {
+): new (request: Request, server?: Server | null) => Context {
 	const cached = contextCache.get(app)
 	if (cached) return cached
 

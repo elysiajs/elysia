@@ -192,14 +192,25 @@ export function describeRoute(
 			? infer({ ...(hook as Sucrose.LifeCycle), error: undefined })
 			: inference
 
-	// only `set` reaches the route: the rest is read before routing
-	if (
-		requestHooks &&
-		(!inference.set || !beforeError.set) &&
-		sucrose(undefined, { request: requestHooks }).set
-	) {
-		if (!inference.set) inference = { ...inference, set: true }
-		if (!beforeError.set) beforeError = { ...beforeError, set: true }
+	// `set` reaches the route; `url`/`afterResponse`/`request` decide `~light`
+	// so the Bun native lane only skips `request.url` when `onRequest` does too
+	if (requestHooks) {
+		const req = sucrose(undefined, { request: requestHooks })
+		if (req.set) {
+			if (!inference.set) inference = { ...inference, set: true }
+			if (!beforeError.set) beforeError = { ...beforeError, set: true }
+		}
+		if (
+			(req.url && !beforeError.url) ||
+			(req.afterResponse && !beforeError.afterResponse) ||
+			(req.request && !beforeError.request)
+		)
+			beforeError = {
+				...beforeError,
+				url: beforeError.url || req.url,
+				afterResponse: beforeError.afterResponse || req.afterResponse,
+				request: beforeError.request || req.request
+			}
 	}
 
 	const parseLength = isArray(hook?.parse) ? hook.parse.length : 0

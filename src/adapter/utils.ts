@@ -34,32 +34,6 @@ const setCookie = 'set-cookie' as const
 const contentTypeHeader = 'content-type' as const
 const octetStream = 'application/octet-stream' as const
 
-const textPlainInit = isBun
-	? undefined
-	: ({ headers: { 'content-type': 'text/plain' } } as const)
-
-// Fast Response construction for string, plain object, or plain array before
-// the thenable/fallback path. Uses 1-arg constructors on Bun when init is
-// omitted (2-arg `undefined` pays ~180 ns under Bun AOT).
-export function fastPlainResponse(r: unknown, init?: ResponseInit) {
-	if (typeof r === 'string')
-		return init !== undefined
-			? new Response(r, init)
-			: isBun
-				? new Response(r)
-				: new Response(r, textPlainInit)
-	if (r !== null && typeof r === 'object') {
-		const p = getPrototypeOf(r)
-		if (
-			(p === Object.prototype &&
-				typeof (r as any).then !== 'function' &&
-				typeof (r as any).next !== 'function') ||
-			(p === Array.prototype && typeof (r as any).then !== 'function')
-		)
-			return init !== undefined ? Response.json(r, init) : Response.json(r)
-	}
-}
-
 // header names are case-insensitive: the spelling a handler already used for `k`
 export function headerKey(h: Record<string, unknown>, k: string) {
 	if (h[k] === undefined)

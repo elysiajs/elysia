@@ -84,7 +84,7 @@ function createListenedContext(app: AnyElysia) {
 
 	if (!listeners.length) return Context
 
-	return function (request: Request) {
+	return function (request: Request, server?: Server | null) {
 		const context = new Context(request)
 
 		for (let i = 0; i < listeners.length; i++)
@@ -94,6 +94,7 @@ function createListenedContext(app: AnyElysia) {
 				console.error(error)
 			}
 
+		context.server = server ?? null
 		return context
 	} as unknown as typeof Context
 }
@@ -392,9 +393,19 @@ function scheduleAfterResponse(
 	})
 }
 
+type NativeRequestRunner = (
+	context: Context,
+	request: Request,
+	handler: CompiledHandler,
+	params?: Record<string, string>
+) => MaybePromise<Response>
+
+const nativeRequestRunners = new WeakMap<AnyElysia, NativeRequestRunner>()
+
 export function createFetchHandler(
 	app: AnyElysia
 ): (request: Request) => MaybePromise<Response> {
+	nativeRequestRunners.delete(app)
 	const cfg = app['~config']
 	const map = app['~map']! ?? nullObject()
 	const router = app['~router']!
@@ -563,7 +574,9 @@ export function createFetchHandler(
 							abortSignal
 						)
 					: plainMap) as any,
-				allowUnsafe
+				allowUnsafe,
+				false,
+				abortSignal && !!route.error?.length
 			)
 			;(routeHandlers ??= new WeakMap()).set(route, handle)
 		}
@@ -685,6 +698,12 @@ export function createFetchHandler(
 		const onRequests = requestHooks!
 
 		const respond = (context: Context, result: unknown) => {
+			// the native lane leaves both to the route, which never runs
+			if (context.path === undefined) {
+				extractPath(context.request.url, context)
+				materializeSetHeaders(context.set)
+			}
+
 			const response = mapEarly(result, context.set, context) as
 				| Response
 				| PromiseLike<Response>
@@ -706,7 +725,9 @@ export function createFetchHandler(
 		const run = (
 			context: Context,
 			request: Request,
-			i: number
+			i: number,
+			next?: CompiledHandler,
+			params?: Record<string, string>
 		): MaybePromise<Response> => {
 			let routed = false
 			try {
@@ -716,7 +737,7 @@ export function createFetchHandler(
 					// a pending hook is awaited even when the request aborted, so
 					// its rejection reaches `fail` instead of going unhandled
 					if (isThenable(result))
-						return resume(context, request, i, result)
+						return resume(context, request, i, result, next, params)
 
 					if (armedAbort(context)) return empty()
 
@@ -725,7 +746,14 @@ export function createFetchHandler(
 				}
 
 				routed = true
-				return route(context, request)
+				if (!next) return route(context, request)
+				if (params) context.params = params as any
+				return dispatchResult(
+					next(context),
+					context,
+					handleRouteError,
+					routeAfterResponse
+				)
 			} catch (error) {
 				return (routed ? failRoute : fail)(context, error as Error)
 			}
@@ -735,7 +763,9 @@ export function createFetchHandler(
 			context: Context,
 			request: Request,
 			i: number,
-			pending: PromiseLike<unknown>
+			pending: PromiseLike<unknown>,
+			next?: CompiledHandler,
+			params?: Record<string, string>
 		) => {
 			if (abortSignal) (context as any)['~sig'] ??= request.signal
 
@@ -744,7 +774,7 @@ export function createFetchHandler(
 					if (armedAbort(context)) return empty()
 
 					if (result === undefined)
-						return run(context, request, i + 1)
+						return run(context, request, i + 1, next, params)
 
 					try {
 						return respond(context, forwardEarly(result))
@@ -756,17 +786,20 @@ export function createFetchHandler(
 			)
 		}
 
+		nativeRequestRunners.set(app, (context, request, next, params) =>
+			run(context, request, 0, next, params)
+		)
+
 		return (
 			request: Request,
 			server?: Server | null
 		): MaybePromise<Response> => {
-			const context = new Context(request)
+			const context = new Context(request, server ?? null)
 			materializeSetHeaders(context.set)
+
 			if (armEager(request, context)) return empty()
 
 			extractPath(request.url, context)
-			context.server = server ?? null
-
 			return run(context, request, 0)
 		}
 	}
@@ -775,10 +808,9 @@ export function createFetchHandler(
 		request: Request,
 		server?: Server | null
 	): MaybePromise<Response> => {
-		const context = new Context(request)
+		const context = new Context(request, server ?? null)
 
 		extractPath(request.url, context)
-		context.server = server ?? null
 
 		try {
 			return findRoute(
@@ -812,30 +844,13 @@ function isPlainParam(value: string | undefined): value is string {
 	return true
 }
 
-function readTwoParams(request: Request, second: string, first: string) {
-	const { params } = request as any
-	const v2 = params[second]
-	if (!isPlainParam(v2)) return
-
-	const v1 = params[first]
-	if (!isPlainParam(v1)) return
-
-	return { [second]: v2, [first]: v1 }
-}
-
 function readParams(request: Request, names: string[]) {
 	const matched = (request as any).params
-	const params: Record<string, string> = {}
 
-	// last first, the key order of the JS router
-	for (let i = names.length - 1; i >= 0; i--) {
-		const value = matched[names[i]]
-		if (!isPlainParam(value)) return
+	for (let i = 0; i < names.length; i++)
+		if (!isPlainParam(matched[names[i]])) return
 
-		params[names[i]] = value
-	}
-
-	return params
+	return matched
 }
 
 const catchNativeLane = (
@@ -874,26 +889,6 @@ function runAbortableLane(
 	}
 }
 
-function runLane(
-	handler: CompiledHandler,
-	context: Context,
-	request: Request,
-	flags: number,
-	finalize: NonNullable<AnyElysia['~finalizeError']>
-) {
-	if (!(flags & 2))
-		return runAbortableLane(handler, context, request, finalize)
-
-	try {
-		const result = handler(context)
-
-		if (result instanceof Response || !isThenable(result)) return result
-		return catchNativeLane(result, finalize, context)
-	} catch (error) {
-		return finalize(context, error as Error)
-	}
-}
-
 /**
  * `fetch` for a route Bun's router already matched: no routing and no read of
  * `request.url`, the slowest part. Anything but the plain case goes to `fetch`
@@ -905,6 +900,7 @@ export function createNativeLane(
 	const Context = createContext(app)
 	const LeanContext = ((Context as any)['~lean'] ?? Context) as typeof Context
 	const finalize = app['~finalizeError']!
+	const runRequest = nativeRequestRunners.get(app)
 	const hasWS = !!app['~hasWS']
 	const adapter = frozenRootOf(app)['~config']?.adapter ?? defaultAdapter
 	// a custom parser may read `path`, which a lane leaves unset
@@ -918,27 +914,45 @@ export function createNativeLane(
 		let compiled: CompiledHandler[] | undefined
 		let handler: CompiledHandler | undefined
 		let flags = 0
-		let Ctx = Context
 
-		if (!maybeWS && !length)
+		if (!maybeWS && !length && !runRequest)
 			return (request: Request, server: unknown) => {
 				if (!flags || compiled !== app['compiled']) {
 					compiled = app['compiled']
 					handler = compiled?.[index]
 					flags = laneFlags(handler)
 					if (!flags) return fetch(request, server)
-					Ctx = flags & 8 ? LeanContext : Context
 				}
 
-				const context = new Ctx(request)
-				context.server = (server as Server) ?? null
+				const context =
+					flags & 8
+						? new LeanContext(
+								request,
+								(server as Server) ?? null
+							)
+						: new Context(request, (server as Server) ?? null)
 
-				return runLane(handler!, context, request, flags, finalize)
+				if (!(flags & 2))
+					return runAbortableLane(
+						handler!,
+						context,
+						request,
+						finalize
+					)
+
+				try {
+					const result = handler!(context)
+
+					if (result instanceof Response || !isThenable(result))
+						return result
+					return catchNativeLane(result, finalize, context)
+				} catch (error) {
+					return finalize(context, error as Error)
+				}
 			}
 
-		const p0 = length === 1 ? names[0] : undefined
-		const twoParams =
-			length === 2 && names[0] !== '__proto__' && names[1] !== '__proto__'
+		const p0 = length === 1 || length === 2 ? names[0] : undefined
+		const p1 = length === 2 ? names[1] : undefined
 
 		return (request: Request, server: unknown) => {
 			if (!flags || compiled !== app['compiled']) {
@@ -946,7 +960,6 @@ export function createNativeLane(
 				handler = compiled?.[index]
 				flags = laneFlags(handler)
 				if (!flags) return fetch(request, server)
-				Ctx = flags & 8 ? LeanContext : Context
 			}
 
 			if (maybeWS && request.headers.has('upgrade'))
@@ -955,21 +968,46 @@ export function createNativeLane(
 			let params: Record<string, string> | undefined
 			if (p0 !== undefined) {
 				const matched = (request as any).params
-				if (!isPlainParam(matched[p0])) return fetch(request, server)
+				if (
+					!isPlainParam(matched[p0]) ||
+					(p1 !== undefined && !isPlainParam(matched[p1]))
+				)
+					return fetch(request, server)
 				params = matched
-			} else if (twoParams) {
-				params = readTwoParams(request, names[1]!, names[0]!)
-				if (!params) return fetch(request, server)
 			} else if (length) {
 				params = readParams(request, names)
 				if (!params) return fetch(request, server)
 			}
 
-			const context = new Ctx(request)
-			context.server = (server as Server) ?? null
+			const context =
+				flags & 8
+					? new LeanContext(request, (server as Server) ?? null)
+					: new Context(request, (server as Server) ?? null)
+
+			if (runRequest) {
+				if (!(flags & 8)) materializeSetHeaders(context.set)
+				origin.request = request
+				try {
+					return runRequest(context, request, handler!, params)
+				} finally {
+					origin.request = undefined
+				}
+			}
+
 			if (params) context.params = params as any
 
-			return runLane(handler!, context, request, flags, finalize)
+			if (!(flags & 2))
+				return runAbortableLane(handler!, context, request, finalize)
+
+			try {
+				const result = handler!(context)
+
+				if (result instanceof Response || !isThenable(result))
+					return result
+				return catchNativeLane(result, finalize, context)
+			} catch (error) {
+				return finalize(context, error as Error)
+			}
 		}
 	}
 }

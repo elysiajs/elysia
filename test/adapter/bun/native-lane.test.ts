@@ -1077,6 +1077,18 @@ describe('native lane: stands down', () => {
 					.onAfterResponse(() => {})
 			)
 		).toBe(false)
+		expect(light(create().onRequest(() => {}))).toBe(true)
+		expect(
+			light(create().onRequest(({ request }) => void request))
+		).toBe(true)
+		expect(light(create().onRequest(({ path }) => void path))).toBe(false)
+		expect(
+			light(
+				create()
+					.onRequest(({ request }) => void request)
+					.onAfterResponse(() => {})
+			)
+		).toBe(false)
 		expect(
 			light(
 				create()
@@ -1086,11 +1098,11 @@ describe('native lane: stands down', () => {
 		).toBe(false)
 	})
 
-	it('for a fetch-level hook, trace or wrap', () => {
+	it('for a trace or wrap, while keeping onRequest on the function lane', () => {
 		const app = () => new Elysia().get('/a/:id', () => 'a')
 
 		expect(nativeRoutes(app())).toBeDefined()
-		expect(nativeRoutes(app().onRequest(() => {}))).toBeUndefined()
+		expect(nativeRoutes(app().onRequest(() => {}))).toBeDefined()
 		expect(nativeRoutes(app().wrap((fetch) => fetch))).toBeUndefined()
 		expect(
 			nativeRoutes(
@@ -1253,6 +1265,90 @@ describe('native lane: stands down', () => {
 		}
 	})
 
+	it('matches the JS lane with onRequest (pass-through, set, early return, async, throw, params)', async () => {
+		const seenParams: unknown[] = []
+		const same = await lanes((config) =>
+			new Elysia(config)
+				.headers({ 'x-default': '1' })
+				.onRequest(async ({ request, set, status }) => {
+					const mode = request.headers.get('x-mode')
+					if (mode === 'async') await Bun.sleep(1)
+					if (mode === 'set') set.headers['x-req'] = 'added'
+					if (mode === 'early') return status(401, 'blocked')
+					if (mode === 'throw') throw new Error('req-boom')
+				})
+				.onRequest((context: any) => {
+					// params must still be unset during onRequest
+					seenParams.push(context.params)
+				})
+				.get('/ok/:id', ({ params, query }) => ({
+					id: params.id,
+					q: query.q
+				}))
+				.get('/static', 'lit')
+		)
+
+		expect(await same('/ok/42?q=hi')).toContain('{"id":"42","q":"hi"}')
+		expect(await same('/ok/42?q=hi', 'GET', 'x-mode: async\r\n')).toContain(
+			'{"id":"42","q":"hi"}'
+		)
+		const withSet = await same('/ok/42', 'GET', 'x-mode: set\r\n')
+		expect(withSet.toLowerCase()).toContain('x-default: 1')
+		expect(withSet.toLowerCase()).toContain('x-req: added')
+		expect(await same('/ok/42', 'GET', 'x-mode: early\r\n')).toContain(
+			'401'
+		)
+		expect(await same('/ok/42', 'GET', 'x-mode: throw\r\n')).toContain(
+			'500'
+		)
+		expect(await same('/static')).toEndWith('\nlit')
+		expect(await same('/missing')).toContain('404')
+		// percent-encoded param falls back cleanly without double-running onRequest
+		expect(await same('/ok/a%20b')).toContain('"id":"a b"')
+		expect(seenParams.every((p) => p === undefined)).toBe(true)
+	})
+
+	// the lane leaves `path` unread and default headers frozen for the route,
+	// hooks added after it only run for the early answer
+	it('matches the JS lane when onRequest answers before hooks added after the route', async () => {
+		const seen: unknown[] = []
+		const same = await lanes((config) =>
+			new Elysia(config)
+				.headers({ 'x-default': '1' })
+				.onRequest(({ request }) => {
+					if (request.headers.has('x-early')) return 'early'
+				})
+				.get('/a/:id', () => 'a')
+				.mapResponse(({ path, set }) => {
+					set.headers['x-mapped'] = path
+				})
+				.onAfterResponse(({ path }) => void seen.push(path))
+		)
+
+		expect(await same('/a/1')).toEndWith('\na')
+
+		const early = await same('/a/1?q=1', 'GET', 'x-early: 1\r\n')
+		expect(early).toEndWith('\nearly')
+		expect(early.toLowerCase()).toContain('x-default: 1')
+		expect(early.toLowerCase()).toContain('x-mapped: /a/1')
+
+		await Bun.sleep(1)
+		// twice on each lane
+		expect(seen).toEqual(['/a/1', '/a/1', '/a/1', '/a/1'])
+	})
+
+	it('for an onRequest guard on `path` added after the route', async () => {
+		const get = await lanes((config) =>
+			new Elysia(config)
+				.get('/admin', () => 'secret')
+				.onRequest(({ path, status }: any) => {
+					if (path === '/admin') return status(401, 'denied')
+				})
+		)
+
+		expect(await get('/admin')).toEndWith('denied')
+	})
+
 	// `bun --hot` reuses the server: without `routes`, a removed one still answers
 	it('a server without native routes says so', async () => {
 		const serveOf = Bun.serve
@@ -1263,7 +1359,9 @@ describe('native lane: stands down', () => {
 		}) as any
 
 		try {
-			await serve(new Elysia().onRequest(() => {}).get('/', () => 'a'))
+			await serve(
+				new Elysia({ systemRouter: false }).get('/', () => 'a')
+			)
 		} finally {
 			Bun.serve = serveOf
 		}

@@ -1587,6 +1587,31 @@ describe('AOT replay of a route that differs from the build', () => {
 
 		expect(() => row.runtime().compile()).toThrow('Mismatch fingerprint')
 	})
+
+	// format 15 set `l` without looking at an `onRequest` added after the
+	// route: replayed on the native lane, a guard on `path` reads undefined
+	it('rejects a manifest whose `l` ignores an onRequest guard', async () => {
+		const guarded = () =>
+			new Elysia()
+				.get('/admin', secret)
+				.onRequest(({ path }: any) =>
+					path === '/admin' ? deny() : undefined
+				) as App
+		const { source } = await capture(guarded)
+		const registration = evalRegistration(source)
+		const [version] = registration.fingerprint.abi.split(':')
+		const route = registration.handlers!.GET!['/admin'] as { l?: true }
+		expect(route.l).toBeUndefined()
+
+		Compiled.clear()
+		route.l = true
+		Compiled.register({
+			...registration,
+			fingerprint: { abi: `${version}:15` }
+		})
+
+		expect(() => guarded().compile()).toThrow('Mismatch fingerprint')
+	})
 })
 
 describe('AOT replay of a WebSocket route that differs from the build', () => {

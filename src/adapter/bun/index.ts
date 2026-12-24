@@ -266,20 +266,21 @@ export function collectNativeRoutes(
 	const length = table.length
 	if (!length) return
 
+	let nativeEligible = false
 	let promoteResponses = false
 	if (promote) {
 		const frozenRoot = frozenRootOf(app)
 		const fetchLevelHook = flattenChain(frozenRoot['~hookChain'])
 
-		promoteResponses =
+		nativeEligible =
 			app['~config']?.nativeStaticResponse !== false &&
-			!fetchLevelHook?.request?.length &&
 			!fetchLevelHook?.trace?.length &&
 			!frozenRoot['~ext']?.hoc?.length
+		promoteResponses = nativeEligible && !fetchLevelHook?.request?.length
 	}
 
 	const lane =
-		promoteResponses &&
+		nativeEligible &&
 		functions &&
 		app['~config']?.systemRouter !== false &&
 		handoff &&
