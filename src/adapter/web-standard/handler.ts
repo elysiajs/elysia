@@ -210,7 +210,16 @@ function mapResponseWithSet(
 	request?: Request,
 	owned?: boolean
 ): Response {
-	handleSet(set)
+	// A body that produces its value later (generator, stream, promise) may
+	// still write `set.headers` while it runs: `handleSet` turns an array of
+	// set-cookie values into a `Headers` instance, which silently drops
+	// later property writes, so wait until the value has been produced
+	if (
+		typeof (response as any)?.next !== 'function' &&
+		!(response instanceof ReadableStream) &&
+		!isThenable(response)
+	)
+		handleSet(set)
 
 	// A body with a null-body status is a TypeError per the Fetch spec (Node,
 	// Deno, workerd); only Bun accepts it. Serve what the status allows
