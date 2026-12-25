@@ -59,6 +59,7 @@ Breaking Change:
 - AOT: `compileToSource` / `captureArtifacts` drop the `register` option and always emit the self-registering manifest (the `export const validators` / `handlers` / `groups` / `groupOf` / default-export form is gone)
 - AOT: remove `CompiledProgramRegistration.bf` and the `Compiled.reconstruct` getter (the setter stays)
 - AOT manifest format is now 16: an artifact built before this change is rejected at startup with `[elysia-aot] Mismatch fingerprint`, which now names the version and format of both sides; rebuild it
+- Bun: `listen()` and `config.serve` only take the options `@types/bun` types and throw on any other, so an option new in Bun needs an Elysia update. The untyped ones Bun also reads no longer pass: move `cert`, `key` and other TLS options into `tls`, use `hostname` for `host` and `routes` for `static`
 - remove `ElysiaConfig.handler` (`handler.standardHostname` was ignored; the path is taken from the request URL)
 - `.mount()` no longer takes a `{ detail }` argument; a mounted route is always `detail: { hide: true }`
 - remove the `NonResolvableMacroKey` type
@@ -241,6 +242,7 @@ Improvement:
 - AOT: a string format is looked up when the validator is built: an app that never registers it answers `500` instead of accepting any string
 - importing `setFileTypeDetector` or `fileType` no longer brings TypeBox into an AOT bundle (about 80 KB less minified)
 - Bun: `listen()` registers function routes in `Bun.serve` `routes`, as 1.x did, so Bun's router matches them and the JavaScript router is skipped. Some keep the JavaScript router and answer the same: a route whose handler or hooks, error hooks aside, read `path`, use `defer`, pass the whole context on, or read `request` when the route has an `afterResponse` hook; `*` and optional params; a partial param (`/v-:id`), and with it every `:param` route of the app if its method has others; `.all()`, custom methods and paths beyond plain ASCII; an app whose adapter has its own `parse`; a param value that decodes to more than plain URL characters; a WebSocket upgrade; an app with `onRequest`, `trace` or `wrap`, with its own `routes` in `listen()`, or with more than 64 children under one path. `app.server.reload({ fetch })` no longer replaces these routes, pass `routes: {}` with it. `systemRouter: false` turns it off, `nativeStaticResponse: false` does so for static responses too. On these routes `request.url` is empty when first read after the response, eg. in a timer or a promise nobody awaits
+- Bun: an `aot()` app built with `bun compile --trim --disallow-code-generation-from-strings` leaves out Bun's bundler and interpreter: about 54 MB to 37 MB
 - a route without a hook, schema or cookie that reads `query`, `headers` or a default-parsed `body` runs prewritten code instead of `new Function`
 
 Bug fix:

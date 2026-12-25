@@ -778,8 +778,8 @@ const captureGet = (loc: {
 
 export const isAotBuildEnv = () => !!env.ELYSIA_AOT_BUILD
 
-export function captureHandler(v: CapturedHandler) {
-	if (inAotBuild()) captureImpl!.handler(v)
+export function captureHandler(v: CapturedHandler, bare?: BareRoute) {
+	if (inAotBuild()) captureImpl!.handler(v, bare)
 }
 
 /**
@@ -811,10 +811,13 @@ export const Capture = {
 	isAotBuildEnv: isAotBuildEnv
 } as const
 
+/** A route without hooks of its own: how it reads headers and maps a value */
+export type BareRoute = [headers: string, map: (value: string) => string]
+
 // build-only capture logic
 export interface CaptureImpl {
 	/** `Capture.handler` once `inAotBuild()` holds */
-	handler(v: CapturedHandler): void
+	handler(v: CapturedHandler, bare?: BareRoute): void
 
 	/** `Capture.set` once `inAotBuild()` holds */
 	set(

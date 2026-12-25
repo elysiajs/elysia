@@ -14,6 +14,7 @@ import {
 	returnedErrorClasses
 } from './utils'
 
+import { getHandler, isResponseParam } from '../compile/aot'
 import { createContext, type Context } from '../context'
 import { origin } from '../constants'
 import { createErrorHandler, maskedResponse, signFailed } from './error'
@@ -34,6 +35,7 @@ import { InternalServerError, NotFound, PROBLEM_JSON } from '../error'
 import type { AppHook, CompiledHandler, MaybePromise } from '../types'
 import type { WSAfterResponse, WSMatcher, WSUpgradeHandler } from '../ws/types'
 import type { TraceCapability } from '../trace'
+import type { RouteTable } from '../route-table'
 import type { Server } from '../universal/server'
 
 // Default 404 that still emits `Elysia.headers` defaults / hook-set headers + cookies.
@@ -156,13 +158,19 @@ const catchError =
 	(error: Error) =>
 		finalizeError(context, handleError, afterResponse, error)
 
+const hasFlag = (
+	handler: CompiledHandler | undefined,
+	flag: '~light' | '~noAbort' | '~lean' | '~settled'
+) => !!handler && Object.hasOwn(handler, flag) && !!handler[flag]
+
 function dispatchResult(
 	result: unknown,
 	context: Context,
 	handleError: ErrorHandler,
-	afterResponse: ((context: Context, status?: number) => void) | undefined
+	afterResponse: ((context: Context, status?: number) => void) | undefined,
+	handler?: CompiledHandler
 ): MaybePromise<Response> {
-	return isThenable(result)
+	return isThenable(result) && !hasFlag(handler, '~settled')
 		? (Promise.resolve(result).catch(
 				catchError(context, handleError, afterResponse)
 			) as Promise<Response>)
@@ -256,14 +264,7 @@ function findRoute(
 		}
 	} else handler = methodMap?.[context.path] || map['*']?.[path]
 
-	let result: unknown
-	if (handler)
-		result =
-			// a number is a lazy route's encoded index, see `~map`
-			typeof handler === 'number'
-				? app['~dispatch'](~handler, context)
-				: handler(context)
-	else {
+	if (!handler) {
 		const found = router?.find(method, path) ?? router?.find('*', path)
 		if (!found) return onNotFound(context)
 
@@ -271,13 +272,24 @@ function findRoute(
 			path.indexOf('%') === -1 ? found.params : decodeParams(found.params)
 
 		const store = found.store
-		result =
-			typeof store === 'number'
-				? app['~dispatch'](store, context)
-				: store(context)
+		handler = typeof store === 'number' ? ~store : store
 	}
 
-	return dispatchResult(result, context, handleError, afterResponse)
+	// a number is a lazy route's encoded index, see `~map`
+	return typeof handler === 'number'
+		? dispatchResult(
+				app['~dispatch'](~handler, context),
+				context,
+				handleError,
+				afterResponse
+			)
+		: dispatchResult(
+				handler!(context),
+				context,
+				handleError,
+				afterResponse,
+				handler
+			)
 }
 
 type BaseMapResponse = (
@@ -752,7 +764,8 @@ export function createFetchHandler(
 					next(context),
 					context,
 					handleRouteError,
-					routeAfterResponse
+					routeAfterResponse,
+					next
 				)
 			} catch (error) {
 				return (routed ? failRoute : fail)(context, error as Error)
@@ -860,27 +873,27 @@ const catchNativeLane = (
 ) => Promise.resolve(result).catch((error) => finalize(context, error))
 
 function laneFlags(handler: CompiledHandler | undefined) {
-	if (!handler || !Object.hasOwn(handler, '~light') || !handler['~light'])
-		return 0
-
-	return (
-		1 |
-		(Object.hasOwn(handler, '~noAbort') && handler['~noAbort'] ? 2 : 0) |
-		(Object.hasOwn(handler, '~lean') && handler['~lean'] ? 8 : 0)
-	)
+	return hasFlag(handler, '~light')
+		? 1 |
+				(hasFlag(handler, '~noAbort') ? 2 : 0) |
+				(hasFlag(handler, '~lean') ? 8 : 0) |
+				(hasFlag(handler, '~settled') ? 16 : 0)
+		: 0
 }
 
 function runAbortableLane(
 	handler: CompiledHandler,
 	context: Context,
 	request: Request,
-	finalize: NonNullable<AnyElysia['~finalizeError']>
+	finalize: NonNullable<AnyElysia['~finalizeError']>,
+	settled?: boolean
 ) {
 	origin.request = request
 	try {
 		const result = handler(context)
 
-		if (result instanceof Response || !isThenable(result)) return result
+		if (settled || result instanceof Response || !isThenable(result))
+			return result
 		return catchNativeLane(result, finalize, context)
 	} catch (error) {
 		return finalize(context, error as Error)
@@ -895,7 +908,8 @@ function runAbortableLane(
  */
 export function createNativeLane(
 	app: AnyElysia,
-	fetch: (request: Request, server: unknown) => unknown
+	fetch: (request: Request, server: unknown) => unknown,
+	table: RouteTable
 ) {
 	const Context = createContext(app)
 	const LeanContext = ((Context as any)['~lean'] ?? Context) as typeof Context
@@ -910,46 +924,67 @@ export function createNativeLane(
 		const maybeWS = hasWS && method === 'GET'
 		const { length } = names
 
+		if (!maybeWS && !runRequest && length < 2) {
+			// an AOT route without a validator is cheap to build up front
+			const frozen = getHandler(
+				app['~programId'],
+				method,
+				table.path[index]
+			)
+			if (
+				frozen?.l &&
+				!frozen.a?.some(
+					(name) => name === 'va' || isResponseParam(name)
+				)
+			)
+				try {
+					app.handler(index, true, undefined, table)
+				} catch {}
+
+			// a ready handler is final: `.compile()` reloads the server
+			const ready = app['compiled']![index]
+			const flags = laneFlags(ready)
+			if ((flags & 25) === 25) {
+				const run =
+					flags & 2
+						? ready
+						: (context: Context) =>
+								runAbortableLane(
+									ready,
+									context,
+									context.request,
+									finalize,
+									true
+								)
+
+				const p0 = names[0]
+				return p0 === undefined
+					? (request: Request, server: unknown) =>
+							run(
+								new LeanContext(
+									request,
+									(server as Server) ?? null
+								)
+							)
+					: (request: Request, server: unknown) => {
+							const { params } = request as any
+							if (!isPlainParam(params[p0]))
+								return fetch(request, server)
+
+							const context = new LeanContext(
+								request,
+								(server as Server) ?? null
+							)
+							context.params = params
+							return run(context)
+						}
+			}
+		}
+
 		// kept until `.compile()` replaces the table
 		let compiled: CompiledHandler[] | undefined
 		let handler: CompiledHandler | undefined
 		let flags = 0
-
-		if (!maybeWS && !length && !runRequest)
-			return (request: Request, server: unknown) => {
-				if (!flags || compiled !== app['compiled']) {
-					compiled = app['compiled']
-					handler = compiled?.[index]
-					flags = laneFlags(handler)
-					if (!flags) return fetch(request, server)
-				}
-
-				const context =
-					flags & 8
-						? new LeanContext(
-								request,
-								(server as Server) ?? null
-							)
-						: new Context(request, (server as Server) ?? null)
-
-				if (!(flags & 2))
-					return runAbortableLane(
-						handler!,
-						context,
-						request,
-						finalize
-					)
-
-				try {
-					const result = handler!(context)
-
-					if (result instanceof Response || !isThenable(result))
-						return result
-					return catchNativeLane(result, finalize, context)
-				} catch (error) {
-					return finalize(context, error as Error)
-				}
-			}
 
 		const p0 = length === 1 || length === 2 ? names[0] : undefined
 		const p1 = length === 2 ? names[1] : undefined
@@ -997,12 +1032,22 @@ export function createNativeLane(
 			if (params) context.params = params as any
 
 			if (!(flags & 2))
-				return runAbortableLane(handler!, context, request, finalize)
+				return runAbortableLane(
+					handler!,
+					context,
+					request,
+					finalize,
+					!!(flags & 16)
+				)
 
 			try {
 				const result = handler!(context)
 
-				if (result instanceof Response || !isThenable(result))
+				if (
+					flags & 16 ||
+					result instanceof Response ||
+					!isThenable(result)
+				)
 					return result
 				return catchNativeLane(result, finalize, context)
 			} catch (error) {

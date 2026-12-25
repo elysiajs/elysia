@@ -366,6 +366,14 @@ export function mapCompactResponse(
 			? new Response(response)
 			: new Response(response, textHeaders)
 
+	if (
+		response !== null &&
+		typeof response === 'object' &&
+		getPrototypeOf(response) === Object.prototype &&
+		typeof (response as any).next !== 'function'
+	)
+		return Response.json(response)
+
 	return mapByTag(response, undefined, request, owned, false)
 }
 

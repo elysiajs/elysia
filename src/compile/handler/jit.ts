@@ -91,6 +91,7 @@ import {
 	evictOldestHalf,
 	fnv1a,
 	isCompactBeforeHandleOnly,
+	isAsyncLifecycle,
 	isThenable,
 	requestId,
 	type ChainNode,
@@ -191,77 +192,124 @@ const createInputHandler = (
 		return next(c)
 	}) as CompiledHandler
 
+const settleNext = (
+	next: CompiledHandler,
+	c: any,
+	rt: AnyElysia,
+	fre: ReturnType<typeof finalizeRouteErrorOf>,
+	abortOn: boolean,
+	armOnPromise: boolean
+) => {
+	try {
+		const r = next(c)
+
+		if (r instanceof Response || !isThenable(r))
+			return abortOn && c['~sig']?.aborted ? emptyResponse.clone() : r
+		if (abortOn && armOnPromise) c['~sig'] ??= c.request.signal
+
+		return Promise.resolve(r).then(
+			abortOn
+				? (v) => (c['~sig']?.aborted ? emptyResponse.clone() : v)
+				: undefined,
+			(e) => fre(rt, c, e)
+		)
+	} catch (e) {
+		return fre(rt, c, e)
+	}
+}
+
 function createBodyHandler(
 	next: CompiledHandler,
 	parse: ElysiaAdapter['parse'],
+	query: boolean,
 	headers: boolean,
-	abortOn: boolean
+	abortOn: boolean,
+	rt: AnyElysia,
+	fre: ReturnType<typeof finalizeRouteErrorOf>,
+	armOnPromise: boolean
 ) {
 	const defaultJson = parse === defaultAdapter.parse
 
 	return ((c: any) => {
-		const req = c.request
-		let raw: string
-		let hdrs: Headers | undefined
+		if (abortOn && armEntryAbort(c)) return emptyResponse.clone()
 
-		if (headers) raw = c.headers['content-type'] || ''
-		else {
-			const h = req.headers
-			hdrs = h
-			raw = h.get('content-type') || ''
-		}
+		try {
+			const req = c.request
+			if (query) c.query = parseQueryFromURL(req.url, c.qi)
 
-		if (raw) {
-			const type =
-				raw === JSON_MIME ? JSON_MIME : normalizeContentType(raw)
+			let raw: string
+			let hdrs: Headers | undefined
+			if (headers) {
+				const h = req.headers.toJSON()
+				c.headers = h
+				raw = h['content-type'] || ''
+			} else {
+				const h = req.headers
+				hdrs = h
+				raw = h.get('content-type') || ''
+			}
 
-			if (type) {
-				const h = hdrs ?? req.headers
-				const cl = h.get('content-length')
-				if (
-					cl !== null
-						? cl !== '0'
-						: h.get('transfer-encoding') !== null ||
-							req.body != null
-				) {
-					let parsed: unknown
-					try {
-						parsed =
-							type === JSON_MIME || type.endsWith('+json')
-								? defaultJson
-									? req.json()
-									: parse.json(c)
-								: parse.default(c, type)
-					} catch (error) {
-						throw new ParseError(error as Error)
+			if (raw) {
+				const type =
+					raw === JSON_MIME ? JSON_MIME : normalizeContentType(raw)
+
+				if (type) {
+					const h = hdrs ?? req.headers
+					const cl = h.get('content-length')
+					if (
+						cl !== null
+							? cl !== '0'
+							: h.get('transfer-encoding') !== null ||
+								req.body != null
+					) {
+						let parsed: unknown
+						try {
+							parsed =
+								type === JSON_MIME || type.endsWith('+json')
+									? defaultJson
+										? req.json()
+										: parse.json(c)
+									: parse.default(c, type)
+						} catch (error) {
+							return fre(rt, c, new ParseError(error as Error))
+						}
+
+						const isNative = parsed instanceof Promise
+						if (isNative || isThenable(parsed)) {
+							if (abortOn) c['~sig'] ??= req.signal
+
+							return (
+								isNative
+									? (parsed as Promise<unknown>)
+									: Promise.resolve(parsed)
+							).then(
+								(body) => {
+									if (abortOn && c['~sig']?.aborted)
+										return emptyResponse.clone()
+									c.body = body
+									return settleNext(
+										next,
+										c,
+										rt,
+										fre,
+										abortOn,
+										armOnPromise
+									)
+								},
+								(error) =>
+									fre(rt, c, new ParseError(error as Error))
+							)
+						}
+
+						c.body = parsed
 					}
-
-					if (isThenable(parsed)) {
-						if (abortOn) c['~sig'] ??= req.signal
-
-						return (
-							parsed instanceof Promise
-								? parsed
-								: Promise.resolve(parsed)
-						).then(
-							(body) => {
-								if (abortOn && c['~sig']?.aborted)
-									return emptyResponse.clone()
-								c.body = body
-								return next(c)
-							},
-							(error) => {
-								throw new ParseError(error as Error)
-							}
-						)
-					}
-
-					c.body = parsed
 				}
 			}
-		}
 
-		return next(c)
+			return settleNext(next, c, rt, fre, abortOn, armOnPromise)
+		} catch (error) {
+			return fre(rt, c, error)
+		}
 	}) as CompiledHandler
 }
 
@@ -272,25 +320,17 @@ const wrapErrorHandler = (
 	abortOn: boolean,
 	armOnPromise: boolean
 ) =>
-	((c: any) => {
-		if (abortOn && armEntryAbort(c)) return emptyResponse.clone()
-
-		try {
-			const r = next(c)
-
-			if (r instanceof Response || !isThenable(r))
-				return abortOn && c['~sig']?.aborted ? emptyResponse.clone() : r
-			if (abortOn && armOnPromise) c['~sig'] ??= c.request.signal
-
-			return Promise.resolve(r).then(
-				(v) =>
-					abortOn && c['~sig']?.aborted ? emptyResponse.clone() : v,
-				(e) => fre(rt, c, e)
-			)
-		} catch (e) {
-			return fre(rt, c, e)
-		}
-	}) as CompiledHandler
+	((c: any) =>
+		abortOn && armEntryAbort(c)
+			? emptyResponse.clone()
+			: settleNext(
+					next,
+					c,
+					rt,
+					fre,
+					abortOn,
+					armOnPromise
+				)) as CompiledHandler
 
 const isBareArrow = /^(?:async\s*)?\(\s*\)\s*=>/
 const isSucroseOpaque = /arguments|eval|\[native code\]/
@@ -712,6 +752,8 @@ export function compileHandlerJit(
 		syncAfterResponse
 	} = state.descriptor
 
+	const asyncErrorHook = syncErrorHook && isAsyncLifecycle(hook?.error)
+
 	const hasStaticAfterResponse = !!hook?.afterResponse?.length
 
 	const hasDeriveDispose = !!(hook as { '~deriveEntries'?: unknown[] })?.[
@@ -740,10 +782,8 @@ export function compileHandlerJit(
 	const plain = (code: string) => tailPlain(asyncMode, code)
 
 	const seenKeys = new Set<string>(['rt', 'fre'])
-	const paramValues: unknown[] = [
-		errorRoot,
-		finalizeRouteErrorOf(hook as any)
-	]
+	const fre = finalizeRouteErrorOf(hook as any)
+	const paramValues: unknown[] = [errorRoot, fre]
 
 	const aliasKeys: string[] = []
 	function link(v: unknown, key: string) {
@@ -894,21 +934,21 @@ export function compileHandlerJit(
 		link(parseQueryFromURL, 'pq')
 	}
 
+	let headerExpr = ''
 	if (hasHeaders) {
 		const h = 'c.request.headers'
 		const toJson = `${h}.toJSON`
 		const fromEntries = `Object.fromEntries(${h})`
 		const headerShorthand = captureHeaderShorthand
 
-		code += plain(
-			`c.headers=${
-				headerShorthand === undefined && inAotBuild()
-					? `${toJson}?.()??${fromEntries}`
-					: (headerShorthand ?? hasHeaderShorthand)
-						? `${toJson}()`
-						: fromEntries
-			}\n`
-		)
+		headerExpr =
+			headerShorthand === undefined && inAotBuild()
+				? `${toJson}?.()??${fromEntries}`
+				: (headerShorthand ?? hasHeaderShorthand)
+					? `${toJson}()`
+					: fromEntries
+
+		code += plain(`c.headers=${headerExpr}\n`)
 
 		if (!hasHeaderShorthand) inlineUnsafe = true
 	}
@@ -1438,8 +1478,9 @@ export function compileHandlerJit(
 			const finalMap = settleSign
 				? `(${isThen('_r')}?_sgt(c,_r,(_r)=>${mapped}):(${signPrefix.trim()},${mapped}))`
 				: signMap(mapped)
+			const liveErr = hasStl ? ',_stl,_sv' : ''
 			const onMapReject = syncErrorHook
-				? `(_e)=>_ce(_e,c)`
+				? `(_e)=>_ce(_e,c${liveErr})`
 				: dedupSchedule
 					? `(_e)=>{${freThenSchedule('_e')}}`
 					: `(_e)=>fre(rt,c,_e)`
@@ -1452,8 +1493,8 @@ export function compileHandlerJit(
 					`return _m\n`
 			else if (isAsync)
 				code += deferSchedule
-					? `const _m=await ${finalMap}\n${schedule}return _m\n`
-					: `return await ${finalMap}\n`
+					? `let _m=${finalMap}\nif(!(_m instanceof Response)&&${isThen('_m')})_m=await _m\n${schedule}return _m\n`
+					: `const _m=${finalMap}\nreturn _m instanceof Response||!${isThen('_m')}?_m:await _m\n`
 			else {
 				code += `const _m=${finalMap}\n`
 				code += deferSchedule
@@ -1530,7 +1571,7 @@ export function compileHandlerJit(
 				`let _r\n` +
 				mapError(
 					hook!.error!,
-					asyncMode,
+					asyncErrorHook ? true : asyncMode,
 					arm,
 					settle('_r'),
 					abortChainGuard(),
@@ -1548,8 +1589,12 @@ export function compileHandlerJit(
 		const syncFirst = typeof asyncMode === 'object' && !asyncMode.async
 
 		if (syncErrorHook || syncFirst) {
-			const live = syncFirst ? (asyncMode as TailMode).live : ''
-			factoryHelpers += `function _ce(e,c${live}){${abortOn ? 'let _as\n' : ''}try{\n${body}}${hookThrew}`
+			const live = syncFirst
+				? (asyncMode as TailMode).live
+				: hasStl
+					? ',_stl,_sv'
+					: ''
+			factoryHelpers += `${asyncErrorHook ? 'async ' : ''}function _ce(e,c${live}){${abortOn ? 'let _as\n' : ''}try{\n${body}}${hookThrew}`
 			code += `}catch(e){return _ce(e,c${live})}\n`
 		} else code += `}catch(e){try{\n${body}}${hookThrew}`
 	} else code += `}catch(e){${freThenSchedule('e')}}\n`
@@ -1626,24 +1671,34 @@ export function compileHandlerJit(
 	const isBare =
 		isHandleFunction && !isGeneratorHandler && !hasTrace && !inlineUnsafe
 
-	const withLight = (compiled: CompiledHandler, lean?: boolean) => {
+	const withLight = (
+		compiled: CompiledHandler,
+		lean?: boolean,
+		settled?: boolean
+	) => {
 		if (lightEligible) compiled['~light'] = true
 		if (!abortOn) compiled['~noAbort'] = true
 		if (lean) compiled['~lean'] = true
+		// a custom mapper may reject after the route's own catch
+		if (settled && adapter.response === defaultAdapter.response)
+			compiled['~settled'] = true
 
 		return compiled
 	}
 
 	const fullAlias = alias ? `rt,fre,${alias}` : 'rt,fre'
-	captureHandler({
-		method,
-		path,
-		alias: fullAlias,
-		code,
-		k: shape,
-		light: lightEligible,
-		setCookie: canSetCookie
-	})
+	captureHandler(
+		{
+			method,
+			path,
+			alias: fullAlias,
+			code,
+			k: shape,
+			light: lightEligible,
+			setCookie: canSetCookie
+		},
+		isBare && !hasCookieSign ? [headerExpr, mapValue] : undefined
+	)
 	onEmit?.(code)
 	if (vali) vali.response = undefined
 
@@ -1697,21 +1752,31 @@ export function compileHandlerJit(
 				lane = createBodyHandler(
 					lane,
 					adapter.parse,
+					!!inline[3],
 					hasHeaders,
-					!!inline[1]
-				)
-			if (inline[3] || hasHeaders)
-				lane = createInputHandler(lane, !!inline[3], hasHeaders)
-			if (inline[7])
-				lane = wrapErrorHandler(
-					lane,
-					errorRoot,
-					finalizeRouteErrorOf(hook as any),
 					!!inline[1],
+					errorRoot,
+					fre,
 					isAsync
 				)
+			else {
+				if (inline[3] || hasHeaders)
+					lane = createInputHandler(lane, !!inline[3], hasHeaders)
+				if (inline[7])
+					lane = wrapErrorHandler(
+						lane,
+						errorRoot,
+						fre,
+						!!inline[1],
+						isAsync
+					)
+			}
 
-			return withLight(lane, inline[5] === 'rc' || !!defaultSet)
+			return withLight(
+				lane,
+				inline[5] === 'rc' || !!defaultSet,
+				!!(inline[4] || inline[7])
+			)
 		}
 	}
 
@@ -1735,6 +1800,7 @@ export function compileHandlerJit(
 
 	return withLight(
 		factory(handler, ...paramValues),
-		!hasSet && !hasCookieSign && !code.includes('c.set')
+		!hasSet && !hasCookieSign && !code.includes('c.set'),
+		!hasTrace && !abortOn
 	)
 }

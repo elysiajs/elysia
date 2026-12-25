@@ -9,6 +9,7 @@ import assertNullBodyStatus from '../assert-null-body-status.cjs'
 import assertReturnedFunction from '../assert-returned-function.cjs'
 import assertDefaultHeaders from '../assert-default-headers.cjs'
 import assertCleanResponse from '../assert-clean-response.cjs'
+import assertSignedCookie from '../assert-signed-cookie.cjs'
 import assertBundledValueOps from '../assert-bundled-value-ops.cjs'
 import assertFormFile from '../assert-form-file.cjs'
 import assertBodyCancel from '../assert-body-cancel.cjs'
@@ -39,6 +40,7 @@ await assertNullBodyStatus(Elysia, status, 'ESM')
 await assertReturnedFunction(Elysia, 'ESM')
 await assertDefaultHeaders(Elysia, 'ESM')
 await assertCleanResponse(Elysia, t, 'ESM')
+await assertSignedCookie(Elysia, 'ESM')
 await assertBundledValueOps()
 
 const app = new Elysia().get(

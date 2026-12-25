@@ -944,6 +944,8 @@ export type CompiledHandler = ((
 	'~noAbort'?: boolean
 	/** route never reads `context.set` on the happy path; native lane may use `LeanContext` */
 	'~lean'?: boolean
+	/** async rejections already settle through `~finalizeError`; callers may skip `.catch()` */
+	'~settled'?: boolean
 }
 
 export type InternalRoute = readonly [

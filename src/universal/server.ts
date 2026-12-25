@@ -37,6 +37,7 @@ export type Serve =
 	Equal<BunServe.Options<unknown>, unknown> extends false
 		? BunServe.Options<unknown>
 		: ServeOptions
+
 export type Server =
 	Equal<BunServer<unknown>, unknown> extends false
 		? BunServer<unknown>

@@ -32,6 +32,7 @@ import { preloadTypebox } from '../../type/bridge'
 import type { AnyElysia } from '../../base'
 import type { BunHTMLBundlelike, GracefulHandler } from '../../types'
 import type { WebSocketHandler, WSCapability, WSOptions } from '../../ws/types'
+import type { Serve } from '../../universal'
 
 const SKIP_PROMOTION = '[Elysia] Native static promotion was skipped:'
 
@@ -286,7 +287,7 @@ export function collectNativeRoutes(
 		handoff &&
 		app['compiled'] &&
 		!app['~hasTrace']
-			? createNativeLane(app, handoff)
+			? createNativeLane(app, handoff, table)
 			: undefined
 
 	const { method: methods, path: paths, handler: handlers, flags } = table
@@ -531,15 +532,40 @@ export const BunAdapter = {
 			: undefined
 		if (wsSession?.initial) serve.websocket = wsSession.initial
 
-		const server = (app.server = Bun.serve({
-			...serve,
-			...(serve.routes || serve.error || htmlRoutes
-				? { error: unavailableFetch }
-				: undefined),
+		// Bun --trim must be statically analyzable to work (spread doesn't work)
+		const bunOptions = {
+			port: serve.port,
+			hostname: serve.hostname,
+			unix: serve.unix,
+			id: serve.id,
+			development: serve.development,
+			idleTimeout: serve.idleTimeout,
+			maxRequestBodySize: serve.maxRequestBodySize,
+			reusePort: serve.reusePort,
+			ipv6Only: serve.ipv6Only,
+			http1: serve.http1,
+			http2: serve.http2,
+			http3: serve.http3,
+			websocket: serve.websocket,
+			tls: serve.tls,
+			fetch: serve.fetch,
+			error:
+				serve.routes || serve.error || htmlRoutes
+					? unavailableFetch
+					: undefined,
 			routes: htmlRoutes ?? {}
-		}))
+		} satisfies Record<keyof Serve, unknown>
+
+		for (const key in serve)
+			if (key in bunOptions === false)
+				throw new Error(
+					`[Elysia] Unknown Bun.serve option "${key}" in listen() or config.serve. TLS options go in "tls". If it is new in Bun, update Elysia`
+				)
+
+		const server = (app.server = Bun.serve(bunOptions))
 
 		let live: ((request: Request, server: unknown) => unknown) | undefined
+
 		// the build's limits differ from the ones a parked upgrade would keep
 		let wsDrifted = false
 		let shutdownAttempt: Promise<void> | undefined
@@ -563,10 +589,12 @@ export const BunAdapter = {
 
 		let startupFailure: { error: unknown } | undefined
 		let forceRequested = false
+
 		const force = deferred()
 		// only a caller's stop(true) gives up on setups, a failure rollback
 		// still waits for every started setup
 		const abandon = deferred()
+
 		// 0 = running, 1 = gracefully stopped, 2 = force stopped
 		let stopState = 0
 		let abandoned = false
@@ -633,6 +661,7 @@ export const BunAdapter = {
 			let socketsSettled = await (wsSession
 				? wsSession.settle(errors)
 				: true)
+
 			// Let a publishing callback unwind and claim force rollback.
 			await Promise.resolve()
 
@@ -777,6 +806,7 @@ export const BunAdapter = {
 						const release = () => {
 							delete ext.stop
 							delete ext.cleanupEpoch
+							delete ext.reload
 							if (
 								createdExt &&
 								app['~ext'] === ext &&
@@ -818,6 +848,58 @@ export const BunAdapter = {
 		}
 		ext.stop = stop
 
+		// serves the app's current build
+		const serveApp = () => {
+			const fetch = app.fetch
+			if (!hasUserRoutes) delete serve.routes
+			try {
+				const routes = collectNativeRoutes(
+					app as AnyElysia,
+					handoff,
+					true,
+					hasUserRoutes ? undefined : 'all'
+				)
+				if (routes) serve.routes = routes
+			} catch (error) {
+				console.warn(SKIP_PROMOTION, error)
+			}
+
+			// Bun is single-threaded: `finally` clears `origin.request` on
+			// synchronous return, keeping the slot live only for the prologue
+			live = serve.fetch = (request: Request, srv: unknown) => {
+				origin.request = request
+				try {
+					return (fetch as any)(request, srv)
+				} finally {
+					origin.request = undefined
+				}
+			}
+			published = true
+
+			try {
+				server.reload(serve)
+			} catch (error) {
+				if (!serve.routes) throw error
+
+				delete serve.routes
+				console.warn(SKIP_PROMOTION, error)
+
+				try {
+					server.reload(serve)
+				} catch (fallbackError) {
+					console.error(
+						'[Elysia] Failed to reload Bun server:',
+						fallbackError
+					)
+					throw fallbackError
+				}
+			}
+		}
+
+		ext.reload = () => {
+			if (published && app.server === server) serveApp()
+		}
+
 		const stale = () =>
 			app.server !== server && (requestReady.resolve(), true)
 
@@ -825,18 +907,7 @@ export const BunAdapter = {
 			if (stale()) return
 
 			try {
-				const fetch = app.fetch
-				try {
-					const routes = collectNativeRoutes(
-						app as AnyElysia,
-						handoff,
-						true,
-						hasUserRoutes ? undefined : 'all'
-					)
-					if (routes) serve.routes = routes
-				} catch (error) {
-					console.warn(SKIP_PROMOTION, error)
-				}
+				void app.fetch
 
 				if (app['~hasWS']) {
 					const resolved = resolvedWsOf(app as AnyElysia)
@@ -858,36 +929,7 @@ export const BunAdapter = {
 					if (ws.websocket) serve.websocket = ws.websocket
 				}
 
-				// Bun is single-threaded: `finally` clears `origin.request` on
-				// synchronous return, keeping the slot live only for the prologue
-				live = serve.fetch = (request: Request, srv: unknown) => {
-					origin.request = request
-					try {
-						return (fetch as any)(request, srv)
-					} finally {
-						origin.request = undefined
-					}
-				}
-				published = true
-
-				try {
-					server.reload(serve)
-				} catch (error) {
-					if (!serve.routes) throw error
-
-					delete serve.routes
-					console.warn(SKIP_PROMOTION, error)
-
-					try {
-						server.reload(serve)
-					} catch (fallbackError) {
-						console.error(
-							'[Elysia] Failed to reload Bun server:',
-							fallbackError
-						)
-						throw fallbackError
-					}
-				}
+				serveApp()
 
 				if (callback) callback(server)
 			} catch (error) {

@@ -46,7 +46,10 @@ const OBJ_TAG = '[object Object]'
 
 export const assignOwn = <T extends object>(target: T, source: any): T =>
 	source != null && hasOwn(source, '__proto__')
-		? Object.defineProperties(target, Object.getOwnPropertyDescriptors(source))
+		? Object.defineProperties(
+				target,
+				Object.getOwnPropertyDescriptors(source)
+			)
 		: assign(target, source)
 
 export const isRecordLike = (v: unknown): v is Record<string, unknown> =>
@@ -754,8 +757,7 @@ export function flattenChain(
 						const existing = (result as any)[key]
 						if (existing)
 							for (const item of list(v)) existing.push(item)
-						else
-							(result as any)[key] = isArray(v) ? v.slice() : [v]
+						else (result as any)[key] = isArray(v) ? v.slice() : [v]
 					} else if (schemaProperties.has(key)) {
 						// a propagated `plugin` hook is the parent's own
 						const rank =
@@ -936,9 +938,7 @@ export const ELYSIA_TO_FORM_DATA = Symbol.for('elysia.toFormData')
 export const ELYSIA_FORM_PROTOTYPE: object = /* @__PURE__ */ (() => {
 	class ElysiaForm {
 		[ELYSIA_TO_FORM_DATA]() {
-			return formToFormData(
-				this as unknown as Record<keyof any, unknown>
-			)
+			return formToFormData(this as unknown as Record<keyof any, unknown>)
 		}
 	}
 	Object.defineProperty(ElysiaForm, 'name', { value: 'ElysiaForm' })
@@ -955,8 +955,7 @@ function appendFormField(formData: FormData, key: string, value: unknown) {
 	if (value === undefined || value === null) return
 
 	if (value instanceof Blob) formData.append(key, value)
-	else if (isElysiaFile(value))
-		formData.append(key, value.value as Blob)
+	else if (isElysiaFile(value)) formData.append(key, value.value as Blob)
 	else if (typeof value === 'object')
 		formData.append(key, JSON.stringify(value))
 	else formData.append(key, '' + value)
@@ -986,10 +985,7 @@ function readFormFiles(form: Record<string, unknown>) {
 
 		if (isElysiaFile(field))
 			pending.push(field.read().then((file) => (form[key] = file)))
-		else if (
-			isArray(field) &&
-			field.some((value) => isElysiaFile(value))
-		)
+		else if (isArray(field) && field.some((value) => isElysiaFile(value)))
 			pending.push(
 				Promise.all(
 					field.map((value) =>
@@ -1032,8 +1028,6 @@ export const form = <const T extends Record<keyof any, unknown>>(
 
 export const macroType = <L extends MacroTypeLambda>() =>
 	undefined as L | undefined
-
-
 
 export const getLoosePath = (path: string) =>
 	path.charCodeAt(path.length - 1) === 47 ? path.slice(0, -1) : path + '/'
@@ -1142,6 +1136,9 @@ export const textEncoder = /* @__PURE__ */ new TextEncoder()
 // only allocate when need
 let _nodeCrypto: any
 export function getNodeCrypto() {
+	// Bun's `--trim` can't follow `isBun` once bundled (+19 MB)
+	if (typeof Bun !== 'undefined') return
+
 	try {
 		_nodeCrypto ??= (globalThis.process as any)?.getBuiltinModule?.(
 			'node:crypto'
@@ -1377,8 +1374,7 @@ export const createErrorEventHandler = (fn: EventFn<'error'>, error: Error) => {
 
 	// the wrapper reads `error`, which every context has
 	const declared = getOwnPropertyDescriptor(fn, '~inference')
-	if (declared && 'value' in declared)
-		handler['~inference'] = declared.value
+	if (declared && 'value' in declared) handler['~inference'] = declared.value
 
 	return handler
 }
@@ -1529,7 +1525,8 @@ export function joinPath(base: string, path: string) {
 			: base + path
 }
 
-export const requestId = () => (isBun ? Bun.randomUUIDv7() : crypto.randomUUID())
+export const requestId = () =>
+	isBun ? Bun.randomUUIDv7() : crypto.randomUUID()
 
 /**
  * Offset of the first byte after `://`, so the authority is never scanned as

@@ -16,6 +16,7 @@ const assertNullBodyStatus = require('../assert-null-body-status.cjs')
 const assertReturnedFunction = require('../assert-returned-function.cjs')
 const assertDefaultHeaders = require('../assert-default-headers.cjs')
 const assertCleanResponse = require('../assert-clean-response.cjs')
+const assertSignedCookie = require('../assert-signed-cookie.cjs')
 const assertFormFile = require('../assert-form-file.cjs')
 const assertBodyCancel = require('../assert-body-cancel.cjs')
 const { mkdtemp, readFile, rm, writeFile } = require('node:fs/promises')
@@ -47,6 +48,7 @@ const main = async () => {
 	await assertReturnedFunction(Elysia, 'CommonJS')
 	await assertDefaultHeaders(Elysia, 'CommonJS')
 	await assertCleanResponse(Elysia, t, 'CommonJS')
+	await assertSignedCookie(Elysia, 'CommonJS')
 	const response = await app.handle(new Request('http://localhost'))
 
 	if ((await response.text()) !== 'Node.js') {

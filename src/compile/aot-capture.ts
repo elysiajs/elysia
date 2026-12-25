@@ -9,6 +9,7 @@ import {
 	captureImpl,
 	CompilerState,
 	setCaptureImpl,
+	type BareRoute,
 	type CaptureImpl,
 	type CapturedHandler,
 	type CapturedValidator,
@@ -518,10 +519,14 @@ export function restoreCompiled(snapshot: CompiledSnapshot) {
 	CompilerState.registry = snapshot
 }
 
-function captureHandler(v: CapturedHandler) {
+function captureHandler(v: CapturedHandler, bare?: BareRoute) {
 	const session = CompilerState.session
 	if (!session) return
-	;(session.handlerCapture ??= new Map()).set(`${v.method}\0${v.path}`, v)
+	// the same object: a WebSocket route sets `cookie` on it later
+	;(session.handlerCapture ??= new Map()).set(
+		`${v.method}\0${v.path}`,
+		Object.assign(v, bare && emitBareBody(v.alias, ...bare))
+	)
 }
 
 function captureSet(
@@ -538,6 +543,102 @@ function captureSet(
 	if (!e) capture.set(k, (e = { method, path, slot }))
 
 	Object.assign(e, partial)
+}
+
+const aotBareBodyAlias =
+	/^rt,fre,(emp,ea,)?(msh,)?(pq,)?nc,hb,pj,pd,pe,(rc,rm|rc|rm)(,er,aes)?$/
+
+/** The same route as a plain function that settles its promises with `.then()` */
+function emitBareBody(
+	alias: string,
+	headerExpr: string,
+	mapExpr: (value: string) => string
+) {
+	const m = aotBareBodyAlias.exec(alias)
+	if (!m || (m[1] && !m[5])) return
+
+	const abortOn = !!m[1]
+	const hasMsh = !!m[2]
+	const hasQuery = !!m[3]
+	const mapGroup = m[4]!
+	const abortCheck = abortOn ? "if(c['~sig']?.aborted)return emp.clone()\n" : ''
+	const mapReturn = (expr: string, arm: boolean) => {
+		const mapped = mapExpr(expr)
+		const syncRet = abortOn ? "c['~sig']?.aborted?emp.clone():_m" : '_m'
+		const onFulfill = abortOn
+			? "(_x)=>c['~sig']?.aborted?emp.clone():_x"
+			: 'undefined'
+		return (
+			`const _m=${mapped}\n` +
+			`if(_m instanceof Response||typeof _m?.then!=='function')return ${syncRet}\n` +
+			(arm && abortOn ? "c['~sig']??=c.request.signal\n" : '') +
+			`return Promise.resolve(_m).then(${onFulfill},(_e)=>fre(rt,c,_e))\n`
+		)
+	}
+
+	const code =
+		'(function(){\n' +
+		'function _fin(c){\n' +
+		'try{\n' +
+		(hasMsh ? 'msh(c.set)\n' : '') +
+		'const _r=h(c)\n' +
+		"if(_r instanceof Error&&typeof _r?.then!=='function')throw _r\n" +
+		"if(typeof _r?.then==='function'){\n" +
+		(abortOn ? "c['~sig']??=c.request.signal\n" : '') +
+		'return Promise.resolve(_r).then((_v)=>{\n' +
+		abortCheck +
+		'if(_v instanceof Error)return fre(rt,c,_v)\n' +
+		'try{\n' +
+		mapReturn('_v', false) +
+		'}catch(_e){return fre(rt,c,_e)}\n' +
+		'},(_e)=>fre(rt,c,_e))\n' +
+		'}\n' +
+		mapReturn('_r', true) +
+		'}catch(_e){return fre(rt,c,_e)}\n' +
+		'}\n' +
+		'return function route(c){\n' +
+		(abortOn ? 'if(ea(c))return emp.clone()\n' : '') +
+		'try{\n' +
+		'const _req=c.request\n' +
+		(hasQuery ? 'c.query=pq(_req.url,c.qi)\n' : '') +
+		(headerExpr
+			? `c.headers=${headerExpr}\nconst _ct=c.headers['content-type']||''\n`
+			: "const _rh=_req.headers,_ct=_rh.get('content-type')||''\n") +
+		'if(_ct){\n' +
+		"const _ce=_ct==='application/json'?'application/json':nc(_ct)\n" +
+		'if(_ce){\n' +
+		(headerExpr ? 'const _rh=_req.headers\n' : '') +
+		"const _cl=_rh.get('content-length')\n" +
+		"if(_cl!==null?_cl!=='0':_rh.get('transfer-encoding')!==null||_req.body!=null){\n" +
+		'let _p\n' +
+		"try{_p=(_ce==='application/json'||_ce.endsWith('+json'))?pj(c):pd(c,_ce)}catch(_e){return fre(rt,c,new pe(_e))}\n" +
+		"if(_p instanceof Promise||typeof _p?.then==='function'){\n" +
+		(abortOn ? "c['~sig']??=_req.signal\n" : '') +
+		'return (_p instanceof Promise?_p:Promise.resolve(_p)).then((_b)=>{\n' +
+		abortCheck +
+		'c.body=_b\n' +
+		'return _fin(c)\n' +
+		'},(_e)=>fre(rt,c,new pe(_e)))\n' +
+		'}\n' +
+		'c.body=_p\n' +
+		'}\n' +
+		'}\n' +
+		'}\n' +
+		'return _fin(c)\n' +
+		'}catch(_e){return fre(rt,c,_e)}\n' +
+		'}\n' +
+		'})()'
+
+	return {
+		alias:
+			'rt,fre,' +
+			(abortOn ? 'emp,ea,' : '') +
+			(hasMsh ? 'msh,' : '') +
+			(hasQuery ? 'pq,' : '') +
+			'nc,pj,pd,pe,' +
+			mapGroup,
+		code
+	}
 }
 
 setCaptureImpl({

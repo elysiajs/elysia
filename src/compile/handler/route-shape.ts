@@ -95,6 +95,13 @@ export function replayHandler(
 	if (Object.hasOwn(reconstructed, 'l')) compiled['~light'] = reconstructed.l
 	if (!aliases.includes('ea')) compiled['~noAbort'] = true
 	if (
+		adapter.response === defaultAdapter.response &&
+		!aliases.includes('tr') &&
+		(!aliases.includes('ea') || compiled.constructor.name === 'Function')
+	)
+		compiled['~settled'] = true
+
+	if (
 		aliases.includes('rc') &&
 		!!adapter.response.compact &&
 		!aliases.includes('scv')

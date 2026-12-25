@@ -1,8 +1,20 @@
 import { describe, expect, it } from 'bun:test'
 import { Elysia, ParseError, status, t } from '../../src'
+import { collectNativeRoutes } from '../../src/adapter/bun'
 import { defaultAdapter } from '../../src/adapter/constants'
-import { Compiled } from '../../src/compile/aot'
+import { WebStandardAdapter } from '../../src/adapter/web-standard'
+import { Compiled, createAotFingerprint } from '../../src/compile/aot'
+import {
+	endHandlerCapture,
+	endValidatorCapture
+} from '../../src/compile/aot-capture'
 import { replayHandler, routeShape } from '../../src/compile/handler/route-shape'
+import { Validator } from '../../src/validator'
+import {
+	materialise,
+	materialiseHandlers,
+	registerManifest
+} from '../aot/_manifest'
 
 const syncStandard = <T>(
 	fn: (v: unknown) => { value: T } | { issues: { message: string }[] }
@@ -314,12 +326,14 @@ describe('LeanContext, onError, default headers, and widened tail regressions', 
 			expect(compact['~light']).toBe(true)
 			expect(compact['~noAbort']).toBe(true)
 			expect(compact['~lean']).toBe(true)
+			expect(compact['~settled']).toBe(true)
 
+			const asyncStub = () => (async () => new Response('ok')) as any
 			const abortableAndSigned = replayHandler(
 				{
 					k: shape,
 					a: ['rt', 'fre', 'emp', 'ea', 'rc', 'scv'],
-					f: stub,
+					f: asyncStub,
 					l: true
 				},
 				{} as any,
@@ -338,8 +352,636 @@ describe('LeanContext, onError, default headers, and widened tail regressions', 
 			expect(abortableAndSigned['~light']).toBe(true)
 			expect(abortableAndSigned['~noAbort']).toBeUndefined()
 			expect(abortableAndSigned['~lean']).toBeUndefined()
+			expect(abortableAndSigned['~settled']).toBeUndefined()
+
+			const abortableSync = replayHandler(
+				{
+					k: shape,
+					a: ['rt', 'fre', 'emp', 'ea', 'rc'],
+					f: stub,
+					l: true
+				},
+				{} as any,
+				app as any,
+				'POST',
+				'/ok',
+				handler,
+				undefined,
+				defaultAdapter,
+				() => undefined,
+				() => {
+					throw new Error('unexpected live compile')
+				},
+				() => {}
+			)
+			expect(abortableSync['~noAbort']).toBeUndefined()
+			expect(abortableSync['~settled']).toBe(true)
+
+			const settledAsync = replayHandler(
+				{ k: shape, a: ['rt', 'fre', 'rc'], f: asyncStub, l: true },
+				{} as any,
+				app as any,
+				'POST',
+				'/ok',
+				handler,
+				undefined,
+				defaultAdapter,
+				() => undefined,
+				() => {
+					throw new Error('unexpected live compile')
+				},
+				() => {}
+			)
+			expect(settledAsync['~settled']).toBe(true)
 		} finally {
 			Compiled.routeShape = prev
+		}
+	})
+
+	it('settles bare POST JSON ParseError, sync/async handler throws, and empty-body rejections on native lane', async () => {
+		const app = new Elysia()
+			.post('/sync', ({ body, query }: any) => {
+				if (body?.fail) throw new Error('sync-boom')
+				return { name: body?.name, q: query?.q }
+			})
+			.post('/async', async ({ body }: any) => {
+				await Promise.resolve()
+				if (body?.fail) throw new Error('async-boom')
+				if (!body) throw new Error('empty-boom')
+				return { ok: true, name: body.name }
+			})
+			.listen({ port: 0, hostname: '127.0.0.1' })
+
+		try {
+			const base = `http://127.0.0.1:${app.server!.port}`
+
+			const ok = await fetch(`${base}/sync?q=1`, {
+				method: 'POST',
+				headers: { 'content-type': 'application/json' },
+				body: JSON.stringify({ name: 'Ada' })
+			})
+			expect(ok.status).toBe(200)
+			expect(await ok.json()).toEqual({ name: 'Ada', q: '1' })
+			expect((app['compiled']?.[0] as any)?.['~settled']).toBe(true)
+
+			const badJson = await fetch(`${base}/sync`, {
+				method: 'POST',
+				headers: { 'content-type': 'application/json' },
+				body: '{bad'
+			})
+			expect(badJson.status).toBe(400)
+
+			const syncFail = await fetch(`${base}/sync`, {
+				method: 'POST',
+				headers: { 'content-type': 'application/json' },
+				body: JSON.stringify({ fail: true })
+			})
+			expect(syncFail.status).toBe(500)
+
+			const asyncFail = await fetch(`${base}/async`, {
+				method: 'POST',
+				headers: { 'content-type': 'application/json' },
+				body: JSON.stringify({ fail: true })
+			})
+			expect(asyncFail.status).toBe(500)
+			expect((app['compiled']?.[1] as any)?.['~settled']).toBe(true)
+
+			const emptyFail = await fetch(`${base}/async`, {
+				method: 'POST'
+			})
+			expect(emptyFail.status).toBe(500)
+		} finally {
+			await app.stop(true)
+		}
+	})
+
+	it('keeps codegen happy path sync while hoisting async _ce for async onError hooks', async () => {
+		const app = new Elysia({ precompile: true })
+			.onError(async ({ error, set }) => {
+				await Promise.resolve()
+				if ((error as Error).message === 'hook-fail')
+					throw new Error('masked-boom')
+				set.status = 418
+				return 'async-ce:' + (error as Error).message
+			})
+			.get(
+				'/sync',
+				{ query: t.Object({ mode: t.Optional(t.String()) }) },
+				({ query }) => {
+					if (query.mode === 'throw') throw new Error('sync-err')
+					if (query.mode === 'reject')
+						return Promise.reject(new Error('rej-err')) as any
+					if (query.mode === 'hook-fail') throw new Error('hook-fail')
+					return { ok: true }
+				}
+			)
+
+		const ok = await app.handle('/sync')
+		expect(ok.status).toBe(200)
+		expect(await ok.json()).toEqual({ ok: true })
+		expect(app['compiled']?.[0]?.constructor.name).toBe('Function')
+
+		const syncErr = await app.handle('/sync?mode=throw')
+		expect(syncErr.status).toBe(418)
+		expect(await syncErr.text()).toBe('async-ce:sync-err')
+
+		const rejErr = await app.handle('/sync?mode=reject')
+		expect(rejErr.status).toBe(418)
+		expect(await rejErr.text()).toBe('async-ce:rej-err')
+
+		const hookFail = await app.handle('/sync?mode=hook-fail')
+		expect(hookFail.status).toBe(500)
+	})
+
+	it('emits direct .then() plain Function for AOT bare POST routes with full error, abort, query, headers, and set parity', async () => {
+		const prevEnv = process.env.ELYSIA_AOT_BUILD
+		let errHandlerHits = 0
+		const makeApp = () =>
+			new Elysia()
+				.post('/bare', ({ body }: any) => {
+					if (body?.mode === 'throw') throw new Error('sync-throw')
+					if (body?.mode === 'return-err')
+						return new Error('returned-err')
+					if (body?.mode === 'thenable-err') {
+						const err: any = new Error('thenable-err')
+						err.then = (resolve: (v: unknown) => void) =>
+							resolve({ settled: true })
+						return err
+					}
+					if (body?.mode === 'async-ok')
+						return Promise.resolve({ async: body.name })
+					if (body?.mode === 'async-err')
+						return Promise.reject(new Error('async-reject'))
+					return { ok: true, body: body ?? null }
+				})
+				.post(
+					'/full',
+					({ body, query, headers, set }: any) => {
+						set.headers['x-echo'] = headers['x-in'] ?? 'none'
+						return { q: query.q, body }
+					}
+				)
+
+		const makeErrApp = () =>
+			new Elysia()
+				.onError(async ({ error, set }) => {
+					await Promise.resolve()
+					set.status = error instanceof ParseError ? 400 : 418
+					return `err:${error.constructor.name}:${(error as Error).message}`
+				})
+				.post('/err', ({ body }: any) => {
+					errHandlerHits++
+					if (body?.fail) throw new Error('route-fail')
+					return { ok: true, name: body?.name }
+				})
+
+		try {
+			process.env.ELYSIA_AOT_BUILD = '1'
+			endHandlerCapture()
+			endValidatorCapture()
+			;(makeApp() as any).compile()
+			const bareHandlers = endHandlerCapture()
+			endValidatorCapture()
+
+			const barePost = bareHandlers.find((h) => h.path === '/bare')!
+			expect(barePost.code).not.toContain('async function route')
+			expect(barePost.alias.split(',')).not.toContain('hb')
+			expect(barePost.alias.split(',')).toContain('rc')
+
+			delete process.env.ELYSIA_AOT_BUILD
+			Compiled.clear()
+			Validator.clear()
+			registerManifest({ handlers: materialiseHandlers(bareHandlers) })
+
+			const replayed = makeApp()
+			;(replayed as any).compile()
+			const compiledBare = replayed['compiled']![0]!
+			expect(compiledBare.constructor.name).toBe('Function')
+			expect(compiledBare['~light']).toBe(true)
+			expect(compiledBare['~noAbort']).toBe(true)
+			expect(compiledBare['~lean']).toBe(true)
+			expect(compiledBare['~settled']).toBe(true)
+
+			const ok = await replayed.handle('/bare', {
+				method: 'POST',
+				headers: { 'content-type': 'application/json' },
+				body: JSON.stringify({ name: 'Ada' })
+			})
+			expect(ok.status).toBe(200)
+			expect(await ok.json()).toEqual({ ok: true, body: { name: 'Ada' } })
+
+			const charset = await replayed.handle('/bare', {
+				method: 'POST',
+				headers: {
+					'content-type': 'application/problem+json; charset=utf-8'
+				},
+				body: JSON.stringify({ n: 7 })
+			})
+			expect(charset.status).toBe(200)
+			expect(await charset.json()).toEqual({ ok: true, body: { n: 7 } })
+
+			const textRes = await replayed.handle('/bare', {
+				method: 'POST',
+				headers: { 'content-type': 'text/plain' },
+				body: 'hello'
+			})
+			expect(textRes.status).toBe(200)
+			expect(await textRes.json()).toEqual({ ok: true, body: 'hello' })
+
+			const empty = await replayed.handle('/bare', {
+				method: 'POST',
+				headers: {
+					'content-type': 'application/json',
+					'content-length': '0'
+				}
+			})
+			expect(empty.status).toBe(200)
+			expect(await empty.json()).toEqual({ ok: true, body: null })
+
+			const badJson = await replayed.handle('/bare', {
+				method: 'POST',
+				headers: { 'content-type': 'application/json' },
+				body: '{bad'
+			})
+			expect(badJson.status).toBe(400)
+
+			const syncThrow = await replayed.handle('/bare', {
+				method: 'POST',
+				headers: { 'content-type': 'application/json' },
+				body: JSON.stringify({ mode: 'throw' })
+			})
+			expect(syncThrow.status).toBe(500)
+
+			const retErr = await replayed.handle('/bare', {
+				method: 'POST',
+				headers: { 'content-type': 'application/json' },
+				body: JSON.stringify({ mode: 'return-err' })
+			})
+			expect(retErr.status).toBe(500)
+
+			const thenableErr = await replayed.handle('/bare', {
+				method: 'POST',
+				headers: { 'content-type': 'application/json' },
+				body: JSON.stringify({ mode: 'thenable-err' })
+			})
+			expect(thenableErr.status).toBe(200)
+			expect(await thenableErr.json()).toEqual({ settled: true })
+
+			const asyncOk = await replayed.handle('/bare', {
+				method: 'POST',
+				headers: { 'content-type': 'application/json' },
+				body: JSON.stringify({ mode: 'async-ok', name: 'Grace' })
+			})
+			expect(asyncOk.status).toBe(200)
+			expect(await asyncOk.json()).toEqual({ async: 'Grace' })
+
+			const asyncErr = await replayed.handle('/bare', {
+				method: 'POST',
+				headers: { 'content-type': 'application/json' },
+				body: JSON.stringify({ mode: 'async-err' })
+			})
+			expect(asyncErr.status).toBe(500)
+
+			const full = await replayed.handle('/full?q=42', {
+				method: 'POST',
+				headers: {
+					'content-type': 'application/json',
+					'x-in': 'abc'
+				},
+				body: JSON.stringify({ ok: 1 })
+			})
+			expect(full.status).toBe(200)
+			expect(full.headers.get('x-echo')).toBe('abc')
+			expect(await full.json()).toEqual({ q: '42', body: { ok: 1 } })
+
+			// Bare POST with async onError: plain Function, ~settled, abort short-circuit
+			process.env.ELYSIA_AOT_BUILD = '1'
+			Compiled.clear()
+			Validator.clear()
+			endHandlerCapture()
+			endValidatorCapture()
+			;(makeErrApp() as any).compile()
+			const errHandlers = endHandlerCapture()
+			endValidatorCapture()
+
+			const errPost = errHandlers.find((h) => h.path === '/err')!
+			expect(errPost.code).not.toContain('async function route')
+			expect(errPost.alias.split(',')).not.toContain('hb')
+			expect(errPost.alias.split(',')).not.toContain('er')
+			expect(errPost.alias.split(',')).not.toContain('aes')
+			expect(errPost.alias.split(',')).toContain('ea')
+
+			delete process.env.ELYSIA_AOT_BUILD
+			Compiled.clear()
+			Validator.clear()
+			registerManifest({ handlers: materialiseHandlers(errHandlers) })
+
+			const replayedErr = makeErrApp()
+			;(replayedErr as any).compile()
+			const compiledErr = replayedErr['compiled']![0]!
+			expect(compiledErr.constructor.name).toBe('Function')
+			expect(compiledErr['~noAbort']).toBeUndefined()
+			expect(compiledErr['~settled']).toBe(true)
+
+			const errOk = await replayedErr.handle('/err', {
+				method: 'POST',
+				headers: { 'content-type': 'application/json' },
+				body: JSON.stringify({ name: 'Ada' })
+			})
+			expect(errOk.status).toBe(200)
+			expect(await errOk.json()).toEqual({ ok: true, name: 'Ada' })
+
+			const errParse = await replayedErr.handle('/err', {
+				method: 'POST',
+				headers: { 'content-type': 'application/json' },
+				body: '{bad'
+			})
+			expect(errParse.status).toBe(400)
+			expect(await errParse.text()).toContain('err:ParseError:')
+
+			const errThrow = await replayedErr.handle('/err', {
+				method: 'POST',
+				headers: { 'content-type': 'application/json' },
+				body: JSON.stringify({ fail: true })
+			})
+			expect(errThrow.status).toBe(418)
+			expect(await errThrow.text()).toBe('err:Error:route-fail')
+
+			const hitsBeforeAbort = errHandlerHits
+			const ac = new AbortController()
+			ac.abort()
+			const aborted = await replayedErr.handle(
+				new Request('http://e.ly/err', {
+					method: 'POST',
+					headers: { 'content-type': 'application/json' },
+					body: JSON.stringify({ name: 'Never' }),
+					signal: ac.signal
+				})
+			)
+			expect(aborted.status).toBe(200)
+			expect(await aborted.text()).toBe('')
+			expect(errHandlerHits).toBe(hitsBeforeAbort)
+		} finally {
+			if (prevEnv === undefined) delete process.env.ELYSIA_AOT_BUILD
+			else process.env.ELYSIA_AOT_BUILD = prevEnv
+			Compiled.clear()
+			Validator.clear()
+		}
+	})
+
+	it('uses direct native-lane closures for AOT listen() without triggering lazy validator groups and reloads on compile()', async () => {
+		const prevEnv = process.env.ELYSIA_AOT_BUILD
+		let phase = 'v1'
+		const makeApp = () =>
+			new Elysia()
+				.macro({
+					swap: {
+						handler: () => {
+							// read when the route is built, so only a rebuild changes it
+							const built = phase
+							return () => built
+						}
+					}
+				} as any)
+				.get('/plaintext', () => 'Hello, World!')
+				.get('/users/:id', ({ params, query }) => ({
+					id: params.id,
+					name: query.name
+				}))
+				.post('/users', ({ body }: any) => ({
+					ok: true,
+					name: body.name
+				}))
+				.get(
+					'/validated',
+					{ query: t.Object({ q: t.String() }) },
+					({ query }) => query.q
+				)
+				.get('/swap', { swap: true } as any, () => 'unused')
+
+		try {
+			process.env.ELYSIA_AOT_BUILD = '1'
+			endHandlerCapture()
+			endValidatorCapture()
+			;(makeApp() as any).compile()
+			const handlers = endHandlerCapture()
+			const validators = endValidatorCapture()
+
+			delete process.env.ELYSIA_AOT_BUILD
+			Compiled.clear()
+			Validator.clear()
+
+			let lazyGroupCalls = 0
+			const matVals = materialise(validators)
+			Compiled.register({
+				fingerprint: createAotFingerprint(),
+				handlers: materialiseHandlers(handlers),
+				lazyGroups: [
+					() => {
+						lazyGroupCalls++
+						return matVals
+					}
+				],
+				lazyGroupOf: { GET: { '/validated': 0 } }
+			} as any)
+
+			const app = makeApp().listen({ port: 0, hostname: '127.0.0.1' })
+			try {
+				// wait for publish() microtask to finish
+				const base = `http://127.0.0.1:${app.server!.port}`
+				const pt = await fetch(`${base}/plaintext`)
+				expect(await pt.text()).toBe('Hello, World!')
+
+				// validator-free light routes were eagerly replayed; lazy validator group was NOT
+				expect((app as any)['compiled']?.[0]).toBeDefined()
+				expect((app as any)['compiled']?.[1]).toBeDefined()
+				expect((app as any)['compiled']?.[2]).toBeDefined()
+				expect((app as any)['compiled']?.[3]).toBeUndefined()
+				expect(lazyGroupCalls).toBe(0)
+
+				// direct native-lane closures omit compiled-table & flags checks
+				const directRoutes = collectNativeRoutes(
+					app as any,
+					app.fetch as any,
+					true,
+					'all'
+				)!
+				expect(
+					(directRoutes['/plaintext']!.GET as Function).toString()
+				).not.toContain('compiled')
+				expect(
+					(directRoutes['/users/:id']!.GET as Function).toString()
+				).not.toContain('compiled')
+
+				const paramOk = await fetch(`${base}/users/42?name=ada`)
+				expect(await paramOk.json()).toEqual({ id: '42', name: 'ada' })
+
+				const paramEncoded = await fetch(`${base}/users/a%2Fb?name=ada`)
+				expect(await paramEncoded.json()).toEqual({
+					id: 'a%2Fb',
+					name: 'ada'
+				})
+
+				const postOk = await fetch(`${base}/users`, {
+					method: 'POST',
+					headers: { 'content-type': 'application/json' },
+					body: JSON.stringify({ name: 'Ada' })
+				})
+				expect(await postOk.json()).toEqual({ ok: true, name: 'Ada' })
+
+				// lazy validator group still materializes on first request
+				const valOk = await fetch(`${base}/validated?q=hi`)
+				expect(await valOk.text()).toBe('hi')
+				expect(lazyGroupCalls).toBe(1)
+
+				// app.compile() reloads live server routes
+				expect(await (await fetch(`${base}/swap`)).text()).toBe('v1')
+				phase = 'v2'
+				app.compile()
+				expect(await (await fetch(`${base}/swap`)).text()).toBe('v2')
+			} finally {
+				await app.stop(true)
+			}
+		} finally {
+			if (prevEnv === undefined) delete process.env.ELYSIA_AOT_BUILD
+			else process.env.ELYSIA_AOT_BUILD = prevEnv
+			Compiled.clear()
+			Validator.clear()
+		}
+	})
+
+	// a custom mapper runs after the route's own catch, so `~settled` must not
+	// drop the outer one: `app.handle` rejected
+	it.each(['jit', 'aot'])(
+		'answers 500 when a custom mapper returns a rejecting Response (%s)',
+		async (lane) => {
+			const map = () =>
+				Object.assign(new Response('ok'), {
+					then(_: unknown, reject: (error: Error) => void) {
+						reject(new Error('map rejected'))
+					}
+				})
+			const makeApp = () =>
+				new Elysia({
+					precompile: true,
+					adapter: {
+						...WebStandardAdapter,
+						response: {
+							...WebStandardAdapter.response,
+							map,
+							compact: map
+						}
+					} as any
+				})
+					.get('/async', async () => 'ok')
+					.post('/bare', ({ body }) => body)
+					.post(
+						'/schema',
+						{ body: t.Object({ a: t.Number() }) },
+						({ body }) => body
+					)
+
+			const prevEnv = process.env.ELYSIA_AOT_BUILD
+			try {
+				if (lane === 'aot') {
+					process.env.ELYSIA_AOT_BUILD = '1'
+					endHandlerCapture()
+					endValidatorCapture()
+					;(makeApp() as any).compile()
+					const handlers = endHandlerCapture()
+					const validators = materialise(endValidatorCapture())
+
+					delete process.env.ELYSIA_AOT_BUILD
+					Compiled.clear()
+					Validator.clear()
+					registerManifest({
+						handlers: materialiseHandlers(handlers),
+						validators
+					})
+				}
+
+				const app = makeApp()
+				const post = {
+					method: 'POST',
+					headers: { 'content-type': 'application/json' },
+					body: '{"a":1}'
+				}
+
+				expect((await app.handle('/async')).status).toBe(500)
+				expect((await app.handle('/bare', post)).status).toBe(500)
+				expect((await app.handle('/schema', post)).status).toBe(500)
+			} finally {
+				if (prevEnv === undefined) delete process.env.ELYSIA_AOT_BUILD
+				else process.env.ELYSIA_AOT_BUILD = prevEnv
+				Compiled.clear()
+				Validator.clear()
+			}
+		}
+	)
+
+	it('runs the next onError when an async one answers nothing', async () => {
+		const app = new Elysia({ precompile: true })
+			.onError(async () => {})
+			.onError(() => 'second')
+			// a hook of its own keeps the route on the generated error path
+			.onBeforeHandle(() => {})
+			.get('/', () => {
+				throw new Error('boom')
+			})
+
+		const response = await app.handle('/')
+		expect(response.status).toBe(500)
+		expect(await response.text()).toBe('second')
+	})
+
+	it('serves a precompiled app directly and swaps routes on compile()', async () => {
+		let phase = 'v1'
+		const app = new Elysia({ precompile: true })
+			.macro({
+				swap: {
+					handler: () => {
+						// read when the route is built, so only a rebuild changes it
+						const built = phase
+						return () => built
+					}
+				}
+			} as any)
+			.onError(({ error }) => 'caught:' + (error as Error).message)
+			.get('/swap', { swap: true } as any, () => 'unused')
+			.get('/users/:id', ({ params }) => params.id)
+			.get('/throw', () => {
+				throw new Error('boom')
+			})
+			.listen({ port: 0, hostname: '127.0.0.1' })
+
+		try {
+			const text = async (path: string) =>
+				(
+					await fetch(`http://127.0.0.1:${app.server!.port}${path}`)
+				).text()
+
+			expect(await text('/swap')).toBe('v1')
+			expect(await text('/users/42')).toBe('42')
+			// an encoded param leaves the direct lane for the full one
+			expect(await text('/users/a%2Fb')).toBe('a%2Fb')
+			expect(await text('/throw')).toBe('caught:boom')
+
+			const routes = collectNativeRoutes(
+				app as any,
+				app.fetch as any,
+				true,
+				'all'
+			)!
+			// a closure that never reads the table again needs the reload below
+			expect(
+				(routes['/users/:id']!.GET as Function).toString()
+			).not.toContain('compiled')
+
+			phase = 'v2'
+			app.compile()
+			expect(await text('/swap')).toBe('v2')
+		} finally {
+			await app.stop(true)
 		}
 	})
 })

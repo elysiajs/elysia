@@ -306,7 +306,9 @@ export function describeRoute(
 		(hasAfterHandle ||
 			hasMapResponse ||
 			hasResponseValidator ||
-			lifecycleMayReturnPromise(hook?.error))
+			(isAsyncLifecycle(hook?.error)
+				? hasTrace || hasAfterResponse
+				: lifecycleMayReturnPromise(hook?.error)))
 
 	const afterResponseForcesAsync =
 		(hasStaticAfterResponse && isAsyncLifecycle(hook?.afterResponse)) ||

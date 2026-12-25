@@ -648,6 +648,7 @@ export class Elysia<
 			closeActiveConnections?: boolean,
 			failure?: { error: unknown }
 		) => Promise<void>
+		reload?: () => void
 		capability?: {
 			trace?: { provider: TraceCapability }
 			ws?: { provider: WSCapability; options?: WSOptionsEntry[] }
@@ -7770,6 +7771,7 @@ export class Elysia<
 		this.#invalidateRouter()
 
 		void this.fetch
+		this['~ext']?.reload?.()
 
 		return this
 	}
