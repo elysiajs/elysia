@@ -1,14 +1,18 @@
-import { describe, expect, it } from 'bun:test'
+import { describe, expect, it, spyOn } from 'bun:test'
 import { Elysia, ParseError, status, t } from '../../src'
 import { collectNativeRoutes } from '../../src/adapter/bun'
 import { defaultAdapter } from '../../src/adapter/constants'
 import { WebStandardAdapter } from '../../src/adapter/web-standard'
+import { createContext } from '../../src/context'
 import { Compiled, createAotFingerprint } from '../../src/compile/aot'
 import {
 	endHandlerCapture,
 	endValidatorCapture
 } from '../../src/compile/aot-capture'
-import { replayHandler, routeShape } from '../../src/compile/handler/route-shape'
+import {
+	replayHandler,
+	routeShape
+} from '../../src/compile/handler/route-shape'
 import { Validator } from '../../src/validator'
 import {
 	materialise,
@@ -326,7 +330,6 @@ describe('LeanContext, onError, default headers, and widened tail regressions', 
 			expect(compact['~light']).toBe(true)
 			expect(compact['~noAbort']).toBe(true)
 			expect(compact['~lean']).toBe(true)
-			expect(compact['~settled']).toBe(true)
 
 			const asyncStub = () => (async () => new Response('ok')) as any
 			const abortableAndSigned = replayHandler(
@@ -352,51 +355,141 @@ describe('LeanContext, onError, default headers, and widened tail regressions', 
 			expect(abortableAndSigned['~light']).toBe(true)
 			expect(abortableAndSigned['~noAbort']).toBeUndefined()
 			expect(abortableAndSigned['~lean']).toBeUndefined()
-			expect(abortableAndSigned['~settled']).toBeUndefined()
-
-			const abortableSync = replayHandler(
-				{
-					k: shape,
-					a: ['rt', 'fre', 'emp', 'ea', 'rc'],
-					f: stub,
-					l: true
-				},
-				{} as any,
-				app as any,
-				'POST',
-				'/ok',
-				handler,
-				undefined,
-				defaultAdapter,
-				() => undefined,
-				() => {
-					throw new Error('unexpected live compile')
-				},
-				() => {}
-			)
-			expect(abortableSync['~noAbort']).toBeUndefined()
-			expect(abortableSync['~settled']).toBe(true)
-
-			const settledAsync = replayHandler(
-				{ k: shape, a: ['rt', 'fre', 'rc'], f: asyncStub, l: true },
-				{} as any,
-				app as any,
-				'POST',
-				'/ok',
-				handler,
-				undefined,
-				defaultAdapter,
-				() => undefined,
-				() => {
-					throw new Error('unexpected live compile')
-				},
-				() => {}
-			)
-			expect(settledAsync['~settled']).toBe(true)
 		} finally {
 			Compiled.routeShape = prev
 		}
 	})
+
+	// the native lane calls a `~settled` handler with no `try` and no `.catch()`:
+	// an error that escapes one reaches Bun instead of the app's error handling
+	it.each(['jit', 'aot'])(
+		'answers every failure of a ~settled route (%s)',
+		async (lane) => {
+			const boom = (): any => {
+				throw new Error('boom')
+			}
+			const reject = async (): Promise<any> => {
+				await Promise.resolve()
+				throw new Error('boom')
+			}
+
+			const handlers: Record<string, (context: any) => unknown> = {
+				throws: boom,
+				rejects: reject,
+				'returns-rejection': () => Promise.reject(new Error('boom')),
+				'then-getter': () => ({
+					get then() {
+						return boom()
+					}
+				}),
+				'to-json': () => ({ toJSON: boom }),
+				'bad-status': ({ set }) => {
+					set.status = 9999
+					return 'ok'
+				}
+			}
+			const hooks: Record<string, object> = {
+				bare: {},
+				before: { beforeHandle() {} },
+				'before-throws': { beforeHandle: boom },
+				'before-rejects': { beforeHandle: reject },
+				'map-rejects': { mapResponse: reject },
+				'parse-throws': { parse: boom },
+				'parse-rejects': { parse: reject },
+				error: { error: () => 'caught' },
+				'error-throws': { error: boom },
+				'error-rejects': { error: reject }
+			}
+
+			const makeApp = () => {
+				const app: any = new Elysia({ precompile: true })
+				for (const hook in hooks)
+					for (const name in handlers)
+						app.get(
+							`/${hook}/${name}`,
+							hooks[hook],
+							handlers[name]
+						).post(`/${hook}/${name}`, hooks[hook], handlers[name])
+
+				return app
+			}
+
+			const logged = spyOn(console, 'error').mockImplementation(() => {})
+			const prevEnv = process.env.ELYSIA_AOT_BUILD
+			try {
+				if (lane === 'aot') {
+					process.env.ELYSIA_AOT_BUILD = '1'
+					endHandlerCapture()
+					endValidatorCapture()
+					makeApp().compile()
+					const captured = endHandlerCapture()
+					endValidatorCapture()
+
+					delete process.env.ELYSIA_AOT_BUILD
+					Compiled.clear()
+					Validator.clear()
+					registerManifest({
+						handlers: materialiseHandlers(captured)
+					})
+				}
+
+				const app = makeApp()
+				app.compile()
+
+				const Context = createContext(app) as any
+				const unstamped: string[] = []
+				const escaped: string[] = []
+
+				for (const [i, { method, path }] of app.routes.entries()) {
+					const handler = app.compiled[i]
+					if (!handler['~settled'])
+						unstamped.push(`${method} ${path}`)
+
+					for (const abort of [false, true]) {
+						const controller = new AbortController()
+						const context = new (
+							handler['~lean'] ? Context['~lean'] : Context
+						)(
+							new Request(`http://e.ly${path}`, {
+								method,
+								signal: controller.signal,
+								headers: { 'content-type': 'application/json' },
+								body: method === 'POST' ? '{}' : undefined
+							}),
+							null
+						)
+
+						try {
+							const response = handler(context)
+							if (abort) controller.abort()
+							expect(await response).toBeInstanceOf(Response)
+						} catch {
+							escaped.push(`${method} ${path}`)
+						}
+					}
+				}
+
+				// only a live bare route has no catch of its own: a hook that can
+				// abort is no reason to lose the flag, in either lane
+				expect(unstamped).toEqual(
+					lane === 'jit'
+						? Object.keys(handlers).flatMap((name) => [
+								`GET /bare/${name}`,
+								`POST /bare/${name}`
+							])
+						: []
+				)
+				// the unstamped ones do let errors out, so this can see an escape
+				expect([...new Set(escaped)]).toEqual(unstamped)
+			} finally {
+				logged.mockRestore()
+				if (prevEnv === undefined) delete process.env.ELYSIA_AOT_BUILD
+				else process.env.ELYSIA_AOT_BUILD = prevEnv
+				Compiled.clear()
+				Validator.clear()
+			}
+		}
+	)
 
 	it('settles bare POST JSON ParseError, sync/async handler throws, and empty-body rejections on native lane', async () => {
 		const app = new Elysia()
@@ -514,13 +607,10 @@ describe('LeanContext, onError, default headers, and widened tail regressions', 
 						return Promise.reject(new Error('async-reject'))
 					return { ok: true, body: body ?? null }
 				})
-				.post(
-					'/full',
-					({ body, query, headers, set }: any) => {
-						set.headers['x-echo'] = headers['x-in'] ?? 'none'
-						return { q: query.q, body }
-					}
-				)
+				.post('/full', ({ body, query, headers, set }: any) => {
+					set.headers['x-echo'] = headers['x-in'] ?? 'none'
+					return { q: query.q, body }
+				})
 
 		const makeErrApp = () =>
 			new Elysia()

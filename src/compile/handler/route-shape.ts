@@ -96,8 +96,7 @@ export function replayHandler(
 	if (!aliases.includes('ea')) compiled['~noAbort'] = true
 	if (
 		adapter.response === defaultAdapter.response &&
-		!aliases.includes('tr') &&
-		(!aliases.includes('ea') || compiled.constructor.name === 'Function')
+		!aliases.includes('tr')
 	)
 		compiled['~settled'] = true
 
