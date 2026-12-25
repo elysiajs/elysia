@@ -10,6 +10,7 @@ import {
 	Decode,
 	Check,
 	Errors,
+	IsMultipleOf,
 	injectTypebox,
 	warmTypebox,
 	preloadTypebox,
@@ -91,6 +92,7 @@ export function setupTypebox(options?: {
 		Ref,
 		Check,
 		Errors,
+		IsMultipleOf,
 		warmTypebox,
 		preloadTypebox
 	})

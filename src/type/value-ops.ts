@@ -7,6 +7,7 @@ import {
 	Resolve,
 	Stack
 } from 'typebox/schema'
+import { Guard } from 'typebox/guard'
 import { Memory, Settings } from 'typebox/system'
 
 import type { Compile as CompileType } from 'typebox/compile'
@@ -55,6 +56,7 @@ import { isScalar, schemaSome } from './validator/clean-safe'
 import { loadTypeNamespace } from './typebox-type'
 
 export { Build, NextStack, SchemaCompile, Stack }
+export const IsMultipleOf = Guard.IsMultipleOf
 export const ResolveRef = Resolve.Ref
 
 // ------------------------------------------------------------------

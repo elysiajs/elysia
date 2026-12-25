@@ -14,7 +14,8 @@ const fromOps = (
 		Resolve: { Ref: ops.ResolveRef },
 		Stack: ops.Stack
 	},
-	compile: { Compile: ops.Compile }
+	compile: { Compile: ops.Compile },
+	guard: { IsMultipleOf: ops.IsMultipleOf }
 })
 
 /* eslint-disable @typescript-eslint/no-require-imports -- lazy load bundlers can follow */

@@ -186,6 +186,9 @@ const cases: [
 	// TypeBox's float tolerance, as a JSON body number gets it
 	['/fraction?n=0.3', undefined, 200, '0.3'],
 	['/fraction?n=0.35', undefined, 422, 'must be multiple of 0.1'],
+	// a negative dividend is a multiple too: -0.3 of 0.1, as in a body
+	['/fraction?n=-0.3', undefined, 200, '-0.3'],
+	['/fraction?n=-0.35', undefined, 422, 'must be multiple of 0.1'],
 	// whichever of minimum/maximum TypeBox reports first (its order changed
 	// in 1.3.33), the coerced lane reports the same one
 	['/contradiction?n=5', undefined, 422, contradiction],
@@ -212,6 +215,7 @@ const cases: [
 	// the uncoerced reference every coerced lane above must match
 	['/body', json({ n: 5 }), 422, 'must be >= 10'],
 	['/body/fraction', json({ n: 0.3 }), 200, '0.3'],
+	['/body/fraction', json({ n: -0.3 }), 200, '-0.3'],
 	['/body/contradiction', json({ n: 5 }), 422, contradiction],
 	// a user's own union is not a coercion: TypeBox's first error stays first
 	['/body/user-union', json({ v: 'abc' }), 422, 'must be number']
@@ -315,6 +319,51 @@ for (const mode of ['lazy', 'eager', 'frozen'])
 				}
 			} finally {
 				replayed.mockRestore()
+				warn.mockRestore()
+			}
+		})
+
+		it('judges near-multiples like the installed TypeBox', async () => {
+			// the coerced lane delegates to TypeBox's Guard.IsMultipleOf, so
+			// a near-multiple is accepted or refused exactly as a JSON
+			// number is under whichever TypeBox version is installed
+			// (1.00000000001 flipped from accepted to refused in 1.4.9)
+			const warn = spyOn(console, 'warn').mockImplementation(() => {})
+
+			try {
+				const app = buildMode(mode, () =>
+					new Elysia()
+						.get(
+							'/q',
+							{
+								query: t.Object({
+									n: t.Numeric({ multipleOf: 1 })
+								})
+							},
+							({ query }) => query.n
+						)
+						.post(
+							'/b',
+							{
+								body: t.Object({
+									n: t.Numeric({ multipleOf: 1 })
+								})
+							},
+							({ body }) => body.n
+						)
+				)
+
+				for (const n of [1.00000000001, 99.99999999999, 2, -3]) {
+					const query = await app.handle(
+						new Request(`http://localhost/q?n=${n}`)
+					)
+					const body = await app.handle(
+						new Request('http://localhost/b', json({ n }))
+					)
+
+					expect([n, query.status]).toEqual([n, body.status])
+				}
+			} finally {
 				warn.mockRestore()
 			}
 		})
