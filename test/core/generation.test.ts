@@ -196,8 +196,10 @@ describe('sealed generation immutability', () => {
 
 		const listening = new Elysia().get('/', () => 'ok')
 		try {
-			listening.listen(0)
-			await (listening as any).modules
+			// sealed once TypeBox has loaded, which `modules` does not wait for
+			await new Promise<void>((resolve) => {
+				listening.listen(0, () => resolve())
+			})
 			expect(() => listening.decorate('d', 1)).toThrow(
 				'after the app was sealed'
 			)

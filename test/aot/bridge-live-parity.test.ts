@@ -66,8 +66,11 @@ describe('statically wired TypeBox bridge', () => {
 			any
 		>
 
-		// force the lazy load so the seam holds the real builders
-		typeOps.Ref('#/x')
+		// a lazy load would pick our lite builders
+		typeOps.injectTypeboxType({
+			type: await import('typebox/type'),
+			system: require('../../src/type/typebox-system-lite')
+		})
 
 		for (const member of DEFERRED_TYPE) {
 			expect(live[member]).toBe(typeOps[member])

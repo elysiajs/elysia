@@ -110,6 +110,23 @@ describe('Response Headers', () => {
 		await expect(res.text()).resolves.toBe('x')
 	})
 
+	it('sends status, statusText and headers of set with a text', async () => {
+		const app = new Elysia().get('/', ({ set }) => {
+			set.status = 201
+			;(set as ResponseInit).statusText = 'Created Custom'
+			set.headers['x-extra'] = '1'
+
+			return 'Hi'
+		})
+
+		const res = await app.handle('/')
+
+		expect(res.status).toBe(201)
+		expect(res.statusText).toBe('Created Custom')
+		expect(res.headers.get('x-extra')).toBe('1')
+		await expect(res.text()).resolves.toBe('Hi')
+	})
+
 	it('add status to Response', async () => {
 		const app = new Elysia().get('/', ({ set }) => {
 			set.status = 401

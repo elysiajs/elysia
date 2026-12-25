@@ -451,17 +451,17 @@ describe('WebSocket connection', () => {
 	})
 
 	it('call ping/pong', async () => {
-		let pinged = false
-		let ponged = false
+		const pinged = Promise.withResolvers<void>()
+		const ponged = Promise.withResolvers<void>()
 
 		const app = new Elysia()
 			.use(websocket())
 			.ws('/', {
 				ping() {
-					pinged = true
+					pinged.resolve()
 				},
 				pong() {
-					ponged = true
+					ponged.resolve()
 				},
 				async message(ws) {}
 			})
@@ -485,10 +485,8 @@ describe('WebSocket connection', () => {
 			)
 		})
 
-		await Bun.sleep(3)
-
-		expect(pinged).toBe(true)
-		expect(ponged).toBe(true)
+		// a hook that never runs fails this by timeout
+		await Promise.all([pinged.promise, ponged.promise])
 	})
 })
 

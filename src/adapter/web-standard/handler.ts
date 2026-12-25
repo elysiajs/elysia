@@ -123,7 +123,12 @@ function mapByTag(
 		if (!isBun && !hget(set!.headers, 'content-type'))
 			hput(materializeSetHeaders(set!), 'content-type', 'text/plain')
 
-		return new Response(response as string, set as ResponseInit)
+		// a literal here costs no allocation under Bun AOT
+		return new Response(response as string, {
+			status: set!.status as number,
+			statusText: (set as ResponseInit).statusText,
+			headers: set!.headers as any
+		})
 	}
 
 	if (response == null)

@@ -1,6 +1,7 @@
 import { describe, it, expect, afterEach } from 'bun:test'
 import { env } from '../../src/universal'
 import { Capture, inAotBuild } from '../../src/compile/aot'
+import '../../src/compile/aot-capture'
 
 describe('isAotBuildEnv predicate', () => {
 	const original = env.ELYSIA_AOT_BUILD
