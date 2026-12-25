@@ -640,6 +640,14 @@ function mapStaticValue(
 	return mapped
 }
 
+/**
+ * For static resources eg. image, html files
+ * Required for Bun SPA/Fullstack dev server
+ *
+ * @see https://bun.com/docs/bundler/html-static
+ * @see https://bun.com/docs/bundler/fullstack
+ * @returns
+ */
 export function buildNativeStaticResponse(
 	route: InternalRoute,
 	root: AnyElysia
