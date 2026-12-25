@@ -344,10 +344,13 @@ const inlineAlias =
  * directly, no compiled pipeline. Capture emits the pipeline instead, so a
  * replayed route never needs this module
  *
- * Not a "Hello World" fast path: `({ params }) => params.id` is declined here
- * and still gets the same `createInlineHandler` closure and flags from the JIT.
- * It only skips sucrose and codegen at startup: with 1,000 bare routes, ~8us
- * and ~0.7KB each
+ * @example
+ * ```js
+ * app.get(({ params: { id } }) => id)
+ * ```
+ *
+ * would be pass to `createInlineHandler` closure and flags from the JIT.
+ * It's only here to skips sucrose and codegen at startup.
  */
 export function inlineBareRoute(
 	handler: Function,

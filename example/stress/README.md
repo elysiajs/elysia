@@ -1,7 +1,8 @@
 # Stress benchmarks
 
-These scripts are synthetic diagnostics, not product workloads. Run them from
-the repository root with Bun 1.3 or newer and the existing dependencies:
+These scripts are synthetic diagnostics, not product workloads.
+
+These exists simply to measure parts of the framework and to assert that they scale correctly. They are not intended to be used as a performance benchmark for your application. They are not representative of real-world workloads.
 
 ```bash
 bun run bench -- --out trace/stress-results.json
