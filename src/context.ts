@@ -141,9 +141,7 @@ function buildEmptyContext(members: object, headers: object | null) {
 		cookie: undefined
 	})
 
-	// Flat function constructors avoid derived-class `super()` overhead in
-	// Bun AOT; the never-taken `!request` branch reserves 8 inline slots so
-	// params/query/body/headers stay off the butterfly in JSC
+	// Flat function ctor avoid derived class `super()` overhead in Bun AOT
 	function Context(this: any, request: Request, server?: Server | null) {
 		this.request = request
 		this.set = {
@@ -163,7 +161,11 @@ function buildEmptyContext(members: object, headers: object | null) {
 
 		this.server = server
 		this.path = this.qi = undefined
-		if (!request) this.params = this.query = this.body = undefined
+
+		// ! Don't reserve slots for later fields with a never-taken branch:
+		// ~0.6 us a request in a compiled binary without `aot()`
+		// ! This would be slower!!
+		// if (!request) this.params = this.query = this.body = undefined
 	}
 
 	Context.prototype = proto
@@ -201,9 +203,6 @@ function buildEmptyContext(members: object, headers: object | null) {
 		this.request = request
 		this.server = server
 		this.path = this.qi = undefined
-
-		if (!request)
-			this.params = this.query = this.body = this.headers = undefined
 	}
 	LeanContext.prototype = leanProto
 
