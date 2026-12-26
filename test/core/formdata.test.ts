@@ -167,6 +167,143 @@ describe('Form Data', () => {
 	})
 })
 
+describe('Form Data nested key validation', () => {
+	const formOf = (...entries: [string, string][]) => {
+		const form = new FormData()
+		for (const [key, value] of entries) form.append(key, value)
+		return form
+	}
+
+	it('keeps malformed nested-looking names as literal keys', () => {
+		const malformed = [
+			'[currency]',
+			'currency.',
+			'["currency"]',
+			'[currency',
+			'user.name.',
+			'user.[name]',
+			'user[name',
+			"user['name'x",
+			'user[name]age',
+			'tags[].',
+			'a[0abc]'
+		]
+
+		for (const key of malformed) {
+			expect(formDataToObject(formOf([key, 'value']))).toEqual({
+				[key]: 'value'
+			})
+		}
+	})
+
+	it('does not let malformed aliases overwrite valid fields in either order', () => {
+		for (const entries of [
+			[
+				['currency', 'RUB'],
+				['[currency]', 'USD']
+			],
+			[
+				['[currency]', 'USD'],
+				['currency', 'RUB']
+			],
+			[
+				['currency', 'RUB'],
+				['currency.', 'USD']
+			],
+			[
+				['currency.', 'USD'],
+				['currency', 'RUB']
+			]
+		] as [string, string][][]) {
+			expect(formDataToObject(formOf(...entries))).toEqual({
+				currency: 'RUB',
+				...(entries.some(([key]) => key === '[currency]')
+					? { '[currency]': 'USD' }
+					: { 'currency.': 'USD' })
+			})
+		}
+	})
+
+	it('preserves valid nested and bracketed field names', () => {
+		expect(
+			formDataToObject(
+				formOf(
+					['user.name', 'bob'],
+					['user[email]', 'bob@example.com'],
+					["user['role']", 'admin'],
+					['items[0]', 'first'],
+					['items[1]', 'second'],
+					['user.tags[]', 'one'],
+					['user.tags[]foo', 'two'],
+					['user[]foo.name', 'three']
+				)
+			)
+		).toEqual({
+			user: {
+				name: 'bob',
+				email: 'bob@example.com',
+				role: 'admin',
+				'tags[]': 'one',
+				'tags[]foo': 'two'
+			},
+			'user[]foo': {
+				name: 'three'
+			},
+			items: ['first', 'second']
+		})
+	})
+
+	it('does not allow malformed multipart aliases to satisfy a schema', async () => {
+		const schema = {
+			body: t.Object(
+				{ currency: t.String() },
+				{ additionalProperties: false }
+			)
+		}
+		const defaultApp = new Elysia().post('/', schema, ({ body }) => body)
+		const strictApp = new Elysia({ normalize: false }).post(
+			'/',
+			schema,
+			({ body }) => body
+		)
+
+		const send = (
+			handle: (request: Request) => Promise<Response>,
+			entries: [string, string][]
+		) => {
+			const form = formOf(...entries)
+			return handle(
+				new Request('http://localhost/', {
+					method: 'POST',
+					body: form
+				})
+			)
+		}
+
+		const defaultWithAlias = await send(
+			defaultApp.handle.bind(defaultApp),
+			[
+				['currency', 'RUB'],
+				['[currency]', 'USD']
+			]
+		)
+		expect(defaultWithAlias.status).toBe(200)
+		expect(await defaultWithAlias.json()).toEqual({ currency: 'RUB' })
+
+		const defaultAliasOnly = await send(
+			defaultApp.handle.bind(defaultApp),
+			[['[currency]', 'USD']]
+		)
+		expect(defaultAliasOnly.status).toBe(422)
+
+		const strictWithAlias = await send(strictApp.handle.bind(strictApp), [
+			['currency', 'RUB'],
+			['currency.', 'USD']
+		])
+		expect(strictWithAlias.status).toBe(422)
+	})
+})
+
 describe('Form Data JSON coercion', () => {
 	const echo = () =>
 		new Elysia().post('/', ({ body }) => body as Record<string, unknown>)
@@ -476,7 +613,7 @@ describe('Form Data keys with empty brackets', () => {
 
 	it('reads multipart the way it reads urlencoded', async () => {
 		const app = new Elysia().post('/', ({ body }) => body)
-		const post = (body: BodyInit) =>
+		const post = (body: FormData | URLSearchParams) =>
 			app
 				.handle(
 					new Request('http://localhost/', { method: 'POST', body })
