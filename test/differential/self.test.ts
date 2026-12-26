@@ -6,6 +6,7 @@ import {
 	snapshot,
 	compareResponses,
 	compareObservations,
+	normalizeTransport,
 	type ResponseSnapshot
 } from './compare'
 
@@ -180,6 +181,66 @@ describe('differential comparator detects injected skew', () => {
 		expect(compareResponses(ctx, oracle, candidate)?.component).toBe(
 			'headers'
 		)
+	})
+
+	describe('between handle and listen', () => {
+		const text = 'text/plain;charset=utf-8'
+		const res = (
+			headers: Record<string, string> = {},
+			body = 'same'
+		): ResponseSnapshot => ({
+			status: 200,
+			headers: Object.entries(headers),
+			setCookie: [],
+			body: new TextEncoder().encode(body)
+		})
+		const mismatch = (
+			handled: ResponseSnapshot,
+			served: ResponseSnapshot,
+			method = 'GET'
+		) =>
+			compareResponses(
+				ctx,
+				...normalizeTransport(method, handled, served)
+			)?.component
+
+		it('ignores what the server adds', () => {
+			const served = {
+				connection: 'keep-alive',
+				'content-length': '4',
+				'content-type': text,
+				etag: 'bun'
+			}
+
+			expect(mismatch(res(), res(served))).toBeUndefined()
+			expect(mismatch(res(), res(served, ''), 'HEAD')).toBeUndefined()
+			expect(mismatch(res(served), res(served))).toBeUndefined()
+			expect(
+				mismatch(res({ 'transfer-encoding': 'chunked' }), res())
+			).toBeUndefined()
+		})
+
+		for (const [name, handled, served] of [
+			['an unknown header', {}, { 'x-extra': '1' }],
+			['another content-type', {}, { 'content-type': 'text/plain' }],
+			['a wrong content-length', {}, { 'content-length': '9' }],
+			['a changed etag', { etag: 'own' }, { etag: 'bun' }],
+			['a lost etag', { etag: 'own' }, {}],
+			['a lost content-type', { 'content-type': text }, {}],
+			['a lost content-length', { 'content-length': '4' }, {}]
+		] as [string, Record<string, string>, Record<string, string>][])
+			it(`reports ${name}`, () => {
+				expect(mismatch(res(handled), res(served))).toBe('headers')
+				expect(mismatch(res(handled), res(served, ''), 'HEAD')).toBe(
+					'headers'
+				)
+			})
+
+		it('reports a lost body unless the request is HEAD', () => {
+			expect(mismatch(res(), res({}, ''))).toBe('body')
+			expect(mismatch(res(), res({}, ''), 'POST')).toBe('body')
+			expect(mismatch(res(), res(), 'HEAD')).toBe('body')
+		})
 	})
 
 	it('reports a lifecycle observation mismatch', () => {
