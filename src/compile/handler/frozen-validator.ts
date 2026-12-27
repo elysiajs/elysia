@@ -747,8 +747,12 @@ export const REQUEST_SLOTS = [
 	'cookie'
 ] as const
 
+// A Standard Schema can be a callable object (ArkType types are functions
+// carrying `~standard`), so functions must pass the same duck-typed check
 export const isStandardSchema = (schema: unknown) =>
-	schema != null && typeof schema === 'object' && '~standard' in schema
+	schema != null &&
+	(typeof schema === 'object' || typeof schema === 'function') &&
+	'~standard' in schema
 
 export function mergeSchemasAllStandard(
 	schemas: Array<Record<string, unknown>> | undefined
