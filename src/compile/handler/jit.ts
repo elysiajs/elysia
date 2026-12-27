@@ -1131,6 +1131,9 @@ export function compileHandlerJit(
 		hasAfterResponse || traceNeedsSchedule || hasDeriveDispose
 			? (deriveDisposeOnly ? `if(c['~dispose']){\n` : '') +
 				`c._arf=true\n` +
+				(hasStaticAfterResponse || hasTrace || hasDeriveDispose
+					? ''
+					: `if(!_stl)queueMicrotask(()=>ddf(c,${isProduction() ? 0 : 1}))\nelse `) +
 				`queueMicrotask(async()=>{` +
 				`if(_stl){try{for await(const v of _stl){}}catch{}}\n` +
 				tracePostDrain +
