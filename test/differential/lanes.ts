@@ -303,6 +303,9 @@ export interface LanePair {
 	requiresTag?: string
 }
 
+export const isHandleVsListen = ({ oracle, candidate }: LanePair) =>
+	oracle.transport === 'handle' && candidate.transport === 'listen'
+
 export const lanePairs: LanePair[] = [
 	{
 		id: 'jit-vs-precompile@handle',
@@ -325,5 +328,18 @@ export const lanePairs: LanePair[] = [
 		id: 'jit-vs-aot-reconstruct@handle',
 		oracle: jitHandle,
 		candidate: aotReconstructHandle
+	},
+	{
+		id: 'handle-vs-listen@jit',
+		oracle: jitHandle,
+		candidate: jitListen,
+		requiresTag: 'safe-for-socket'
+	},
+	{
+		// Bun's router only serves function routes that are already compiled.
+		id: 'handle-vs-listen@precompile',
+		oracle: precompileHandle,
+		candidate: precompileListen,
+		requiresTag: 'safe-for-socket'
 	}
 ]

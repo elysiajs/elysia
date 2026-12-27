@@ -7,10 +7,16 @@ import {
 	type CorpusRequest,
 	type ObservableCorpusEntry
 } from './corpus'
-import { lanePairs, type LanePair, type Observe } from './lanes'
+import {
+	lanePairs,
+	isHandleVsListen,
+	type LanePair,
+	type Observe
+} from './lanes'
 import {
 	snapshot,
 	comparators,
+	normalizeTransport,
 	formatMismatch,
 	type ResponseSnapshot
 } from './compare'
@@ -20,7 +26,8 @@ const entryInPair = (entry: ObservableCorpusEntry, pair: LanePair) =>
 
 // Skip socket-specific responses and explicit lane exclusions.
 const requestInPair = (request: CorpusRequest, pair: LanePair) =>
-	(pair.oracle.transport === 'handle' ||
+	((pair.oracle.transport === 'handle' &&
+		pair.candidate.transport === 'handle') ||
 		!(request.tags ?? []).includes('handle-only')) &&
 	!(request.excludeLanePairs ?? []).includes(pair.id)
 
@@ -90,8 +97,9 @@ for (const pair of lanePairs) {
 							}
 
 							entry.recorder?.reset()
+							const oracleReq = request.make()
 							const oracleRes = await oracle
-								.handle(request.make())
+								.handle(oracleReq)
 								.catch(transportFailure)
 							const oracleObs = oracle.observe?.()
 
@@ -101,7 +109,7 @@ for (const pair of lanePairs) {
 								.catch(transportFailure)
 							const candidateObs = candidate.observe?.()
 
-							const [oSnap, cSnap] = await Promise.all([
+							let [oSnap, cSnap] = await Promise.all([
 								oracleRes instanceof Response
 									? snapshot(oracleRes)
 									: oracleRes,
@@ -109,6 +117,12 @@ for (const pair of lanePairs) {
 									? snapshot(candidateRes)
 									: candidateRes
 							])
+							if (isHandleVsListen(pair))
+								[oSnap, cSnap] = normalizeTransport(
+									oracleReq.method,
+									oSnap,
+									cSnap
+								)
 
 							const respMismatch = comparators.response(
 								ctx,

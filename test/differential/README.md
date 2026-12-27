@@ -20,6 +20,9 @@ body bytes. Header order is insignificant. Wall-clock `date` headers are
 ignored, and Bun's native-static candidate may add its own `etag`. Recorded
 lifecycle events must be structurally equal, with array order preserved.
 
+The `handle-vs-listen` pairs compare across transports: they also ignore message
+framing, the headers Bun adds to a bare response, and the body of a `HEAD`.
+
 Each lane owns a fresh app and implements `dispose()`. Real-socket lanes also
 verify that their port closes. The AOT reconstruction lane restores shared
 compiler state, so the matrix runs lanes sequentially.
