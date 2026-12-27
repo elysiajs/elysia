@@ -13,6 +13,7 @@ import { cloneSchema, createSharedReference, elyType, getMeta } from './utils'
 
 const ISO8601 = /T\d\d(?::\d\d){1,2} \d\d:\d\d$/
 const removeTime = / (\d{2}:\d{2})$/
+const MAX_DATE_TIMESTAMP = 8.64e15
 
 function toDate(value: string | number) {
 	const date = new Date(value)
@@ -52,7 +53,13 @@ export function DateType(property?: DateOptions): DateSchema {
 					() => 'must be Date'
 				)
 			),
-			NumberType()
+			pureRefine(
+				Refine(
+					NumberType(),
+					(value) => Math.abs(value) <= MAX_DATE_TIMESTAMP,
+					() => 'must be Date'
+				)
+			)
 		])
 	)
 		.Decode((value) => {
