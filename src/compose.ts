@@ -2365,7 +2365,7 @@ export const composeGeneralHandler = (
 	const router = app.router
 
 	let findDynamicRoute = router.http.root.WS
-		? `const route=router.find(r.method==='GET'&&r.headers.get('upgrade')==='websocket'?'WS':r.method,p)`
+		? `const route=router.find(r.method==='GET'&&r.headers.get('upgrade')?.toLowerCase()==='websocket'?'WS':r.method,p)`
 		: `const route=router.find(r.method,p)`
 
 	findDynamicRoute += router.http.root.ALL ? `??router.find('ALL',p)\n` : '\n'
@@ -2445,7 +2445,7 @@ export const composeGeneralHandler = (
 
 			if ('WS' in methods) {
 				switchMap +=
-					`if(r.headers.get('upgrade')==='websocket')` +
+					`if(r.headers.get('upgrade')?.toLowerCase()==='websocket')` +
 					`return ht[${methods.WS}].composed(c)\n`
 
 				if ('GET' in methods === false) {
