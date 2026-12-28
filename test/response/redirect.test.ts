@@ -112,16 +112,16 @@ describe('Response Redirect', () => {
 		)
 	})
 
-	it('does not double-encode pre-encoded sequences in unicode url', async () => {
+	it('preserves escapes but encodes a literal percent in a Unicode URL', async () => {
 		const app = new Elysia().get('/', ({ redirect }) =>
-			redirect('/путь?q=a%20b')
+			redirect('/путь/a%2fb?q=a%20b&discount=10%')
 		)
 
 		const response = await app.handle('/')
 
 		expect(response.status).toBe(302)
 		expect(response.headers.get('location')).toBe(
-			encodeURI('/путь?q=a%20b')
+			encodeURI('/путь') + '/a%2fb?q=a%20b&discount=10%25'
 		)
 	})
 
