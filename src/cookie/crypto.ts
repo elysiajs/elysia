@@ -1,19 +1,13 @@
-import { constantTimeEqual, evictOldestHalf } from '../utils'
+import {
+	constantTimeEqual,
+	evictOldestHalf,
+	getNodeCrypto,
+	isArray,
+	isFn,
+	isStr,
+	textEncoder
+} from '../utils'
 import { InvalidCookie } from './error'
-
-// eslint-disable-next-line sonarjs/slow-regex -- anchored, single-char class over base64 padding (<=2 chars); linear
-const removeTrailingEquals = /=+$/g
-const algorithm = { name: 'HMAC', hash: 'SHA-256' } as const
-const encoder = new TextEncoder()
-
-interface NodeCrypto {
-	createHmac: (
-		algorithm: string,
-		key: string
-	) => {
-		update: (data: string) => { digest: (encoding: 'base64') => string }
-	}
-}
 
 interface BunKeyedHasher {
 	update: (data: string) => { digest: (encoding: 'base64') => string }
@@ -22,38 +16,18 @@ interface BunKeyedHasher {
 
 type BunCryptoHasher = new (algorithm: 'sha256', key: string) => BunKeyedHasher
 
-// Materialising `node:crypto` costs ~565 KB / 5.2k objects of native module
-// surface at import. Resolve it on demand: under Bun the keyed-hasher check
-// below settles the provider without it, so it is never touched.
-let _nodeCrypto: NodeCrypto | undefined
+const formatSigned = (val: string, b64: string) =>
+	// eslint-disable-next-line sonarjs/slow-regex -- anchored, single-char class over base64 padding (<=2 chars); linear
+	`${val}.${b64.replace(/=+$/g, '')}`
 
-function nodeCrypto() {
-	try {
-		_nodeCrypto ??= (globalThis.process as any)?.getBuiltinModule?.(
-			'node:crypto'
-		)
-	} catch {}
-
-	return _nodeCrypto
-}
-
-const bunCryptoHasher = (() => {
-	const hasher = (globalThis as any).Bun?.CryptoHasher as
-		| BunCryptoHasher
-		| undefined
-
-	if (
-		typeof hasher !== 'function' ||
-		typeof hasher.prototype?.copy !== 'function'
-	)
-		return undefined
-
-	return hasher
-})()
+let bunCryptoHasher: BunCryptoHasher | undefined = (globalThis as any).Bun
+	?.CryptoHasher
+if (!isFn(bunCryptoHasher) || !isFn(bunCryptoHasher.prototype?.copy))
+	bunCryptoHasher = undefined
 
 export const hmacProvider: 'bun' | 'node' | 'subtle' = bunCryptoHasher
 	? 'bun'
-	: typeof nodeCrypto()?.createHmac === 'function'
+	: isFn(getNodeCrypto()?.createHmac)
 		? 'node'
 		: 'subtle'
 
@@ -61,7 +35,7 @@ export const hasSyncHmac = hmacProvider !== 'subtle'
 
 function coerceValue(val: unknown) {
 	if (typeof val === 'object') return JSON.stringify(val)
-	if (typeof val !== 'string') return val + ''
+	if (!isStr(val)) return val + ''
 
 	return val
 }
@@ -79,9 +53,7 @@ export function signCookieBun(val: string, secret: string) {
 				.digest('base64') !==
 			'bzs6y9cVmkYub8fplSKaOuuqMqJlDwhMypFT/jSdCEk='
 		)
-			throw new Error(
-				'Bun.CryptoHasher failed the HMAC self-test, refusing to sign or verify cookies'
-			)
+			throw new Error('Bun.CryptoHasher failed HMAC self-test')
 
 		bunHasherVerified = true
 	}
@@ -95,19 +67,17 @@ export function signCookieBun(val: string, secret: string) {
 		)
 	}
 
-	return `${val}.${keyed
-		.copy()
-		.update(val)
-		.digest('base64')
-		.replace(removeTrailingEquals, '')}`
+	return formatSigned(val, keyed.copy().update(val).digest('base64'))
 }
 
 export const signCookieNode = (val: string, secret: string) =>
-	`${val}.${nodeCrypto()!
-		.createHmac('sha256', secret)
-		.update(val)
-		.digest('base64')
-		.replace(removeTrailingEquals, '')}`
+	formatSigned(
+		val,
+		getNodeCrypto()!
+			.createHmac('sha256', secret)
+			.update(val)
+			.digest('base64')
+	)
 
 export const signCookieSyncImpl =
 	hmacProvider === 'bun' ? signCookieBun : signCookieNode
@@ -130,8 +100,8 @@ export function importSecretKey(secret: string): Promise<CryptoKey> {
 
 	key = crypto.subtle.importKey(
 		'raw',
-		encoder.encode(secret),
-		algorithm,
+		textEncoder.encode(secret),
+		{ name: 'HMAC', hash: 'SHA-256' },
 		false,
 		['sign']
 	)
@@ -149,18 +119,29 @@ export async function signCookieSubtle(val: string, secret: string) {
 	const hmacBuffer = await crypto.subtle.sign(
 		'HMAC',
 		await importSecretKey(secret),
-		encoder.encode(val)
+		textEncoder.encode(val)
 	)
 
 	// Web-native base64: avoid Buffer (unavailable in no-Node environments such
 	// as Cloudflare Workers without nodejs_compat).
-	const b64 = btoa(String.fromCharCode(...new Uint8Array(hmacBuffer)))
-
-	return `${val}.${b64.replace(removeTrailingEquals, '')}`
+	return formatSigned(
+		val,
+		btoa(String.fromCharCode(...new Uint8Array(hmacBuffer)))
+	)
 }
 
 export const deriveSignKey = (secret: string, name: string) =>
 	`${name.length}\0${name}${secret}`
+
+function prepareSign(val: string, secret: string | null, name?: string) {
+	val = coerceValue(val)
+	if (!secret?.trim()) throw new TypeError('Secret key must be provided')
+
+	return [
+		val,
+		name !== undefined ? deriveSignKey(secret, name) : secret
+	] as const
+}
 
 export async function signCookie(
 	val: string,
@@ -168,13 +149,10 @@ export async function signCookie(
 	// legacy doesn't use name
 	name?: string
 ) {
-	val = coerceValue(val)
-	if (!secret?.trim()) throw new TypeError('Secret key must be provided')
+	if (hasSyncHmac) return signCookieSync(val, secret, name)
 
-	if (name !== undefined) secret = deriveSignKey(secret, name)
-	if (hasSyncHmac) return signCookieSyncImpl(val, secret)
-
-	return signCookieSubtle(val, secret)
+	const [coerced, key] = prepareSign(val, secret, name)
+	return signCookieSubtle(coerced, key)
 }
 
 export function signCookieSync(
@@ -182,16 +160,41 @@ export function signCookieSync(
 	secret: string | null,
 	name?: string
 ) {
-	val = coerceValue(val)
+	const [coerced, key] = prepareSign(val, secret, name)
 
-	if (!secret?.trim()) throw new TypeError('Secret key must be provided')
+	if (!hasSyncHmac) throw new Error('signCookieSync: no sync HMAC')
 
-	if (!hasSyncHmac)
-		throw new Error('signCookieSync called without a sync HMAC available')
+	return signCookieSyncImpl(coerced, key)
+}
 
-	if (name !== undefined) secret = deriveSignKey(secret, name)
+function unsignCookieCore(
+	input: string,
+	secret: string | null,
+	name: string | undefined,
+	sign: (
+		val: string,
+		secret: string | null,
+		name?: string
+	) => string | Promise<string>
+): string | false | Promise<string | false> {
+	if (!isStr(input))
+		throw new TypeError('Signed cookie string must be provided.')
 
-	return signCookieSyncImpl(val, secret)
+	const dot = input.lastIndexOf('.')
+	if (dot === -1) return secret === null ? input : false
+
+	if (!secret?.trim()) return false
+
+	const tentativeValue = input.slice(0, dot)
+	const expectedInput = sign(tentativeValue, secret, name)
+
+	return expectedInput instanceof Promise
+		? expectedInput.then((expectedInput) =>
+				constantTimeEqual(expectedInput, input) ? tentativeValue : false
+			)
+		: constantTimeEqual(expectedInput, input)
+			? tentativeValue
+			: false
 }
 
 export async function unsignCookie(
@@ -200,23 +203,12 @@ export async function unsignCookie(
 	// legacy doesn't use name
 	name?: string
 ) {
-	if (typeof input !== 'string')
-		throw new TypeError('Signed cookie string must be provided.')
-
-	const dot = input.lastIndexOf('.')
-	if (dot === -1) {
-		if (secret === null) return input
-
-		return false
-	}
-
-	const tentativeValue = input.slice(0, dot)
-
-	if (!secret?.trim()) return false
-
-	const expectedInput = await signCookie(tentativeValue, secret, name)
-
-	return constantTimeEqual(expectedInput, input) ? tentativeValue : false
+	return unsignCookieCore(
+		input,
+		secret,
+		name,
+		hasSyncHmac ? signCookieSync : signCookie
+	)
 }
 
 export function unsignCookieSync(
@@ -224,89 +216,103 @@ export function unsignCookieSync(
 	secret: string | null,
 	name?: string
 ) {
-	if (typeof input !== 'string')
-		throw new TypeError('Signed cookie string must be provided.')
+	return unsignCookieCore(input, secret, name, signCookieSync) as
+		| string
+		| false
+}
 
-	const dot = input.lastIndexOf('.')
+export function unsignWithSecretsCore(
+	name: string,
+	value: unknown,
+	secrets: string | null | (string | null)[] | undefined,
+	legacy: boolean | undefined,
+	sign: (val: string, key: string) => string | Promise<string>
+): string | Promise<string> {
+	if (!isStr(value)) throw InvalidCookie.signature(name)
+
+	const isArr = isArray(secrets)
+	const dot = value.lastIndexOf('.')
 	if (dot === -1) {
-		if (secret === null) return input
-
-		return false
+		if (isArr && secrets.includes(null)) return value
+		throw InvalidCookie.signature(name)
 	}
 
-	const tentativeValue = input.slice(0, dot)
+	const len = isArr ? secrets.length : isStr(secrets) ? 1 : 0
+	const passes = legacy ? 2 : 1
+	const tentative = value.slice(0, dot)
 
-	if (!secret?.trim()) return false
+	const run = (
+		startPass: number,
+		startIdx: number
+	): string | Promise<string> => {
+		for (let pass = startPass; pass < passes; pass++) {
+			for (let i = pass === startPass ? startIdx : 0; i < len; i++) {
+				const secret = isArr ? secrets[i] : (secrets as string)
+				if (!secret?.trim()) continue
 
-	const expectedInput = signCookieSync(tentativeValue, secret, name)
+				const expected = sign(
+					tentative,
+					pass === 0 ? deriveSignKey(secret, name) : secret
+				)
+				if (expected instanceof Promise)
+					return expected.then((sig) =>
+						constantTimeEqual(sig, value)
+							? tentative
+							: run(pass, i + 1)
+					)
+				if (constantTimeEqual(expected, value)) return tentative
+			}
+		}
 
-	return constantTimeEqual(expectedInput, input) ? tentativeValue : false
+		throw InvalidCookie.signature(name)
+	}
+
+	return run(0, 0)
 }
 
-export function unsignWithSecretsSync(
+export const unsignWithSecretsSync = (
 	name: string,
 	value: unknown,
 	secrets: string | null | (string | null)[] | undefined,
 	legacy?: boolean
-) {
-	if (typeof value !== 'string') throw InvalidCookie.signature(name)
+) =>
+	unsignWithSecretsCore(
+		name,
+		value,
+		secrets,
+		legacy,
+		hasSyncHmac
+			? signCookieSyncImpl
+			: () => {
+					throw new Error('signCookieSync: no sync HMAC')
+				}
+	) as string
 
-	for (let pass = 0; pass < 2; pass++) {
-		const bound = pass === 0 ? name : undefined
-
-		if (typeof secrets === 'string') {
-			const temp = unsignCookieSync(value, secrets, bound)
-			if (temp !== false) return temp
-		} else if (Array.isArray(secrets))
-			for (let i = 0; i < secrets.length; i++) {
-				const temp = unsignCookieSync(value, secrets[i]!, bound)
-				if (temp !== false) return temp
-			}
-
-		if (!legacy) break
-	}
-
-	throw InvalidCookie.signature(name)
-}
-
-export async function unsignWithSecrets(
+export const unsignWithSecrets = async (
 	name: string,
 	value: unknown,
 	secrets: string | null | (string | null)[] | undefined,
 	legacy?: boolean
-) {
-	if (typeof value !== 'string') throw InvalidCookie.signature(name)
-
-	for (let pass = 0; pass < 2; pass++) {
-		const bound = pass === 0 ? name : undefined
-
-		if (typeof secrets === 'string') {
-			const temp = await unsignCookie(value, secrets, bound)
-			if (temp !== false) return temp
-		} else if (Array.isArray(secrets))
-			for (let i = 0; i < secrets.length; i++) {
-				const temp = await unsignCookie(value, secrets[i]!, bound)
-				if (temp !== false) return temp
-			}
-
-		if (!legacy) break
-	}
-
-	throw InvalidCookie.signature(name)
-}
+) =>
+	unsignWithSecretsCore(
+		name,
+		value,
+		secrets,
+		legacy,
+		hasSyncHmac ? signCookieSyncImpl : signCookieSubtle
+	)
 
 export const rawJsonValue = new WeakMap<object, string>()
 
 export function maybeJsonDecode(value: unknown) {
-	if (typeof value === 'string' && value.length > 1) {
+	if (isStr(value)) {
 		const starts = value.charCodeAt(0)
 		const ends = value.charCodeAt(value.length - 1)
 
 		if ((starts === 123 && ends === 125) || (starts === 91 && ends === 93))
 			try {
 				const parsed = JSON.parse(value)
-				if (parsed !== null && typeof parsed === 'object')
-					rawJsonValue.set(parsed, value)
+				rawJsonValue.set(parsed, value)
 
 				return parsed
 			} catch {}
@@ -315,31 +321,44 @@ export function maybeJsonDecode(value: unknown) {
 	return value
 }
 
-export function resolvePendingCookie(entry: Record<string, any>, name: string) {
+export function recordRawJson(entry: Record<string, any>, value: unknown) {
+	if (value !== null && typeof value === 'object')
+		entry['~raw'] = rawJsonValue.get(value) ?? JSON.stringify(value)
+}
+
+export function resolvePendingCookie(
+	entry: Record<string, any>,
+	name: string,
+	// the request's `set`: an error hook reads a forged cookie as absent
+	set?: Record<string, any>
+) {
 	const value = entry.value
 
-	if (typeof value !== 'string') throw InvalidCookie.signature(name)
-	if (!hasSyncHmac)
-		throw new Error(
-			`resolvePendingCookie called without sync HMAC. Unreachable under correct lane gating (cookie: "${name}")`
-		)
+	let decoded: unknown
+	try {
+		if (!isStr(value)) throw InvalidCookie.signature(name)
+		if (!hasSyncHmac) throw new Error(`sync HMAC missing on "${name}"`)
 
-	const decoded = unsignWithSecretsSync(
-		name,
-		value,
-		entry['~unsign'] as string | (string | null)[],
-		// the jar marks the entry when the app opted out of the legacy fallback
-		!entry['~strict']
-	)
+		decoded = unsignWithSecretsCore(
+			name,
+			value,
+			entry['~unsign'] as string | (string | null)[],
+			// the jar marks the entry when the app opted out of the legacy fallback
+			!entry['~strict'],
+			signCookieSyncImpl
+		)
+	} catch (error) {
+		if (!set?.['~forgedAbsent'] || !(error instanceof InvalidCookie))
+			throw error
+
+		entry.value = entry['~unsign'] = undefined
+		return
+	}
 
 	// Success: update entry in-place, then remove the pending marker.
 	const resolvedValue = maybeJsonDecode(decoded)
+
 	entry.value = resolvedValue
-
-	if (resolvedValue !== null && typeof resolvedValue === 'object') {
-		const raw = rawJsonValue.get(resolvedValue)
-		entry['~raw'] = raw !== undefined ? raw : JSON.stringify(resolvedValue)
-	}
-
-	delete entry['~unsign']
+	recordRawJson(entry, resolvedValue)
+	entry['~unsign'] = undefined
 }

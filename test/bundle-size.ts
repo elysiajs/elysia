@@ -1,11 +1,26 @@
+const coreSource = `import Elysia from './dist/index.mjs'; globalThis.app = new Elysia()`
+const schemaSource = `import { Elysia, t } from './dist/index.mjs'; globalThis.app = new Elysia().get('/', { query: t.Object({ q: t.String() }) }, () => 'ok')`
+
 const cases = {
 	core: {
+		target: 'node',
 		limit: 250 * 1024,
-		source: `import Elysia from './dist/index.mjs'; globalThis.app = new Elysia()`
+		source: coreSource
+	},
+	'core:bun': {
+		target: 'bun',
+		limit: 250 * 1024,
+		source: coreSource
 	},
 	schema: {
+		target: 'node',
 		limit: 560 * 1024,
-		source: `import { Elysia, t } from './dist/index.mjs'; globalThis.app = new Elysia().get('/', { query: t.Object({ q: t.String() }) }, () => 'ok')`
+		source: schemaSource
+	},
+	'schema:bun': {
+		target: 'bun',
+		limit: 560 * 1024,
+		source: schemaSource
 	}
 } as const
 
@@ -41,11 +56,11 @@ function printAttribution(metafile: Bun.BuildMetafile) {
 		console.log(`${bytes}\t${group}`)
 }
 
-for (const [name, { limit, source }] of Object.entries(cases)) {
+for (const [name, { target, limit, source }] of Object.entries(cases)) {
 	const result = await Bun.build({
 		entrypoints: ['./entry.js'],
 		files: { './entry.js': source },
-		target: 'node',
+		target,
 		format: 'esm',
 		minify: true,
 		metafile: true
@@ -54,10 +69,19 @@ for (const [name, { limit, source }] of Object.entries(cases)) {
 	if (!result.success)
 		throw new AggregateError(result.logs, `${name} build failed`)
 
+	// a bundle built for any target may still run on Bun, and `listen()` needs the adapter there
+	if (
+		!Object.keys(Object.values(result.metafile!.outputs)[0].inputs).some(
+			(k) => k.includes('adapter/bun/index')
+		)
+	)
+		throw new Error(`${name} (${target}) bundle dropped the Bun adapter`)
+
 	const output = result.outputs[0]
 	const raw = await output.arrayBuffer()
 	console.log(`${name}: ${raw.byteLength} / ${limit} bytes`)
 
+	const isSchema = name.startsWith('schema')
 	const smoke = Bun.spawnSync({
 		cmd: [
 			process.execPath,
@@ -65,9 +89,9 @@ for (const [name, { limit, source }] of Object.entries(cases)) {
 			`import assert from 'node:assert/strict'
 			await import('data:text/javascript;base64,' + Buffer.from(await Bun.stdin.arrayBuffer()).toString('base64'))
 			const response = await globalThis.app.handle(new Request('http://localhost/?q=ok'))
-			assert.equal(response.status, ${name === 'schema' ? 200 : 404})
+			assert.equal(response.status, ${isSchema ? 200 : 404})
 			const body = await response.text()
-			if (${name === 'schema'}) {
+			if (${isSchema}) {
 				assert.equal(body, 'ok')
 				const invalid = await globalThis.app.handle(new Request('http://localhost/'))
 				assert.equal(invalid.status, 422)

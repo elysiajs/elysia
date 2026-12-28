@@ -1,28 +1,32 @@
-import { isAsyncFunction } from '../utils'
 import {
+	assign,
 	assignOwn,
-	deriveEntryFn,
+	create,
 	deriveQueues,
+	getPrototypeOf,
+	hasOwn,
+	isArray,
+	isAsyncFunction,
 	isMapDeriveEntry,
 	isPlainDeriveEntry,
-	occurrenceDeriveEntries,
+	isThenable,
+	joinDeriveEntries,
+	keys,
+	list as toArray,
+	mergeResults,
 	type CompactBeforeHandleChunk,
 	type CompactBeforeHandlePrefix,
 	type DeriveEntry
 } from '../../utils'
-import { skipClone } from '../../adapter/skip-clone'
-import { origin } from '../../adapter/origin'
+export { joinDeriveEntries }
+import { isElysiaFile, origin, skipClone } from '../../constants'
 import { ElysiaStatus } from '../../error'
-import { ElysiaFile } from '../../universal/file'
-import { adoptErrorType } from '../../handler/error'
-import { ELYSIA_TYPES } from '../../type/constants'
 import { scanTokens } from '../lexer'
 import { registerDeriveDisposable } from '../../handler/utils'
 
-import type { ElysiaAdapter } from '../../adapter'
-import type { AppEvent, AppHook, MaybeArray } from '../../types'
+import type { AppHook, MaybeArray } from '../../types'
 
-export type Link = (v: unknown, key: string) => void
+export type Link = (v: unknown, key: string) => string
 
 export interface TraceReporter {
 	resolveChild(name: string): {
@@ -43,13 +47,27 @@ export function cloneResponse(r: unknown) {
 	return r
 }
 
+// every request gets the same value, a hook of one may write to it
+export function copyShared(value: unknown, hasHooks: boolean): unknown {
+	if (value instanceof ElysiaStatus)
+		return new ElysiaStatus(
+			value.status as any,
+			copyShared(value.response, hasHooks) as any,
+			copyShared(value.headers, true) as any
+		)
+
+	if (value instanceof Response) return cloneResponse(value)
+
+	return hasHooks ? mergeResults(value, value) : value
+}
+
 export function cloneStaticValue(value: unknown) {
 	// structuredClone drops the class and would serve the path as JSON
-	if (ElysiaFile.isElysiaFile(value)) return value
+	if (isElysiaFile(value)) return value
 
 	try {
 		const cloned = structuredClone(value)
-		if (Object.getPrototypeOf(value) === ElysiaStatus.prototype)
+		if (getPrototypeOf(value) === ElysiaStatus.prototype)
 			Object.setPrototypeOf(cloned, ElysiaStatus.prototype)
 
 		return cloned
@@ -89,19 +107,29 @@ export const traceName = (fn: unknown) =>
 const traceChild = (report: TraceReporter | undefined, fn: Function) =>
 	report?.resolveChild(traceName(fn)) ?? noTrace
 
-const toArray = <T>(v: MaybeArray<T>): T[] => (Array.isArray(v) ? v : [v])
-
-export const mapTransform = /*#__PURE__*/ map<
-	'transform',
-	[mode: AsyncMode, report?: TraceReporter, arm?: string]
->((i, fn, [mode, report, arm]) => {
-	const t = traceChild(report, fn)
-	const call = mode
-		? awaitSite(`tf${at(i)}(c)`, fn, mode, '_tf', arm)
-		: `tf${at(i)}(c)\n`
-
-	return t.begin + call + t.end()
-})
+export const mapTransform = (
+	event: MaybeArray<AppHook['transform'][0]>,
+	mode: AsyncMode,
+	report?: TraceReporter,
+	arm?: string,
+	abortGuard?: string,
+	tail?: TailMode
+) =>
+	mapHooks(
+		event,
+		(i, fn) => {
+			const t = traceChild(report, fn)
+			return (
+				t.begin +
+				(mode
+					? awaitSite(`tf${at(i)}(c)`, fn, mode, '_tf', arm)
+					: `tf${at(i)}(c)\n`) +
+				t.end()
+			)
+		},
+		abortGuard,
+		tail
+	)
 
 const deriveKeyCache = new WeakMap<Function, string[] | null>()
 
@@ -148,31 +176,31 @@ function returnedObjectKeys(src: string): string[] | null {
 		)
 	}
 
+	const dlt = (v: string) =>
+		'([{'.includes(v) ? 1 : ')]}'.includes(v) ? -1 : 0
+
 	// the returned `{`, and how many `(` wrap it
-	let open = -1
+	let at = -1
 	let parens = 0
 	let depth = 0
 	for (let i = 0; i < tokens.length; i++) {
 		const { k, value } = tokens[i]
 		if (k === 'i') {
 			if (depth === 0 && value === 'function') break
-		} else if (k !== 'p') continue
-		else if (value === '(' || value === '[' || value === '{') depth++
-		else if (value === ')' || value === ']' || value === '}') depth--
-		else if (depth === 0 && value === '=>') {
-			if (!spaceOnlyAfter(i)) return null
-			if (isPunct(i + 1, '(')) {
-				if (!spaceOnlyAfter(i + 1) || !isPunct(i + 2, '{')) return null
-				open = i + 2
-				parens = 1
-			} else if (!isPunct(i + 1, '{')) return null
-			break
+		} else if (k === 'p') {
+			const d = dlt(value)
+			if (d) depth += d
+			else if (depth === 0 && value === '=>') {
+				if (!spaceOnlyAfter(i)) return null
+				if (isPunct(i + 1, '(')) at = i
+				else if (!isPunct(i + 1, '{')) return null
+				break
+			}
 		}
 	}
 
 	// block body: the single `return`, then `(`* `{`
-	if (open === -1) {
-		let at = -1
+	if (at === -1) {
 		for (let i = 0; i < tokens.length; i++) {
 			const { k, value } = tokens[i]
 			if (k !== 'i') continue
@@ -186,11 +214,11 @@ function returnedObjectKeys(src: string): string[] | null {
 				return null
 		}
 		if (at === -1) return null
-
-		for (; spaceOnlyAfter(at) && isPunct(at + 1, '('); at++) parens++
-		if (!spaceOnlyAfter(at) || !isPunct(at + 1, '{')) return null
-		open = at + 1
 	}
+
+	for (; spaceOnlyAfter(at) && isPunct(at + 1, '('); at++) parens++
+	if (!spaceOnlyAfter(at) || !isPunct(at + 1, '{')) return null
+	const open = at + 1
 
 	const keys: string[] = []
 	let i = open + 1
@@ -214,15 +242,15 @@ function returnedObjectKeys(src: string): string[] | null {
 			if (!token) return null
 			if (token.k !== 'p') continue
 
-			const { value } = token
-			if (value === '(' || value === '[' || value === '{') depth++
-			else if (value === ')' || value === ']' || value === '}') {
+			const d = dlt(token.value)
+			if (d > 0) depth++
+			else if (d < 0) {
 				if (depth === 0) {
-					if (value !== '}') return null
+					if (token.value !== '}') return null
 					break
 				}
 				depth--
-			} else if (value === ',' && depth === 0) break
+			} else if (token.value === ',' && depth === 0) break
 		}
 
 		if (isPunct(i, ',')) i++
@@ -236,33 +264,35 @@ function returnedObjectKeys(src: string): string[] | null {
 		: null
 }
 
+export function mergeDerive(context: any, derivative: any) {
+	if (hasOwn(derivative, '__proto__')) {
+		for (const key of keys(derivative))
+			registerDeriveDisposable(context, derivative[key])
+		assignOwn(context, derivative)
+	} else {
+		const own: any = assign({}, derivative)
+		for (const key of Reflect.ownKeys(own)) {
+			registerDeriveDisposable(context, own[key])
+			context[key] = own[key]
+		}
+	}
+}
+
+const deriveContextKeys =
+	'request ~sig ~afterResponse ~dispose store set body query params headers cookie server path route rid trace qi responseValue error status redirect'.split(
+		' '
+	)
+
 export function replaceDeriveContext(context: any, derivative: any) {
-	const next = Object.create(Object.getPrototypeOf(context))
+	const next = create(getPrototypeOf(context))
 	// an own `__proto__` would reach the inherited setter and reparent the
 	// context — `assignOwn` defines it as inert data instead
 	assignOwn(next, derivative)
 
-	next.request = context.request
-	next['~sig'] = context['~sig']
-	next['~afterResponse'] = context['~afterResponse']
-	next['~dispose'] = context['~dispose']
-	next.store = context.store
-	next.set = context.set
-	next.body = context.body
-	next.query = context.query
-	next.params = context.params
-	next.headers = context.headers
-	next.cookie = context.cookie
-	next.server = context.server
-	next.path = context.path
-	next.route = context.route
-	next.rid = context.rid
-	next.trace = context.trace
-	next.qi = context.qi
-	next.responseValue = context.responseValue
-	next.error = context.error
-	next.status = context.status
-	next.redirect = context.redirect
+	for (let i = 0; i < deriveContextKeys.length; i++) {
+		const key = deriveContextKeys[i]!
+		next[key] = context[key]
+	}
 
 	return next
 }
@@ -287,67 +317,6 @@ export function deriveModes(
 	}
 
 	return found ? modes : undefined
-}
-
-const deriveEntriesOf = (part: Partial<AppHook> | undefined) =>
-	(part as { '~deriveEntries'?: DeriveEntry[] } | undefined)?.[
-		'~deriveEntries'
-	]
-
-function sharesDerive(
-	part: Partial<AppHook> | undefined,
-	index: number,
-	parts: readonly (Partial<AppHook> | undefined)[]
-) {
-	const entries = deriveEntriesOf(part)
-	if (entries)
-		for (let i = 0; i < parts.length; i++) {
-			const other = parts[i]?.beforeHandle
-			if (i === index || !other) continue
-
-			for (let j = 0; j < entries.length; j++) {
-				const fn = deriveEntryFn(entries[j]!)
-				if (
-					Array.isArray(other)
-						? (other as Function[]).includes(fn)
-						: other === fn
-				)
-					return true
-			}
-		}
-
-	return false
-}
-
-/**
- * `~deriveEntries` of the `beforeHandle` lists of `parts` joined in order,
- * each occurrence keeping the role its own part gave it; undefined when
- * their own entries joined already do
- */
-export function joinDeriveEntries(
-	parts: readonly (Partial<AppHook> | undefined)[]
-): DeriveEntry[] | undefined {
-	if (!parts.some(sharesDerive)) return
-
-	const hooks: Function[] = []
-	let at: (DeriveEntry | undefined)[] | undefined
-
-	for (const part of parts) {
-		const value = part?.beforeHandle
-		if (!value) continue
-
-		const queues = deriveQueues(deriveEntriesOf(part))
-		for (const fn of toArray(value) as Function[]) {
-			const entry = queues?.get(fn)?.shift()
-			// a plain occurrence ahead of this function's derive has no role
-			if (entry !== undefined && !isPlainDeriveEntry(entry))
-				(at ??= [])[hooks.length] = entry
-
-			hooks.push(fn)
-		}
-	}
-
-	if (at) return occurrenceDeriveEntries(hooks, at)
 }
 
 export function mapBeforeHandle(
@@ -379,42 +348,43 @@ export function mapBeforeHandle(
 				? `${abortGuard ? `!${abortGuard}&&` : ''}_r===undefined`
 				: undefined
 
-		if (tail) code += tailStage(tail, guard)
-		else if (guard) code += `if(${guard}){\n`
+		code += wrapStage(tail, guard, () => {
+			const t = traceChild(report, fn)
+			let body =
+				t.begin + awaitSite(`bf${at(i)}(c)`, fn, mode, 'tmp', arm)
 
-		const t = traceChild(report, fn)
-		code += t.begin
-		code += awaitSite(`bf${at(i)}(c)`, fn, mode, 'tmp', arm)
-		if (modes?.[i] !== undefined) {
-			needsEs = true
-			link(registerDeriveDisposable, 'dsp')
+			if (modes?.[i] !== undefined) {
+				needsEs = true
 
-			if (modes[i]) {
-				link(replaceDeriveContext, 'rdc')
-				// the pre-swap context is the reference for "already there"
-				code +=
-					early +
-					"else if(tmp){if(typeof tmp==='object'||typeof tmp==='function'){const _pc=c;c=rdc(c,tmp);for(const _k of Reflect.ownKeys(tmp))dsp(c,c[_k],_pc)}tmp=undefined}\n"
-			} else {
-				const keys = extractDeriveKeys(fn)
-				const keyed =
-					!!keys && !!keys.length && !keys.includes('__proto__')
-				// keyed: one read per key, registered before assignment, so the
-				// registered instance is the one the context exposes
-				const merge = keyed
-					? keys!
-							.map(
-								(k) =>
-									`_v=tmp[${JSON.stringify(k)}];dsp(c,_v);c[${JSON.stringify(k)}]=_v`
-							)
-							.join(';')
-					: "if(Object.hasOwn(tmp,'__proto__')){for(const _k of Object.keys(tmp))dsp(c,tmp[_k]);Object.defineProperties(c,Object.getOwnPropertyDescriptors(tmp))}else{_v=Object.assign({},tmp);for(const _k of Reflect.ownKeys(_v)){dsp(c,_v[_k]);c[_k]=_v[_k]}}"
-				code += early + `else if(tmp){${merge};tmp=undefined}\n`
-			}
-		} else code += 'if(tmp!==undefined)_r=tmp\n'
+				if (modes[i]) {
+					link(replaceDeriveContext, 'rdc')
+					link(registerDeriveDisposable, 'dsp')
+					// the pre-swap context is the reference for "already there"
+					body +=
+						early +
+						"else if(tmp){if(typeof tmp==='object'||typeof tmp==='function'){const _pc=c;c=rdc(c,tmp);for(const _k of Reflect.ownKeys(tmp))dsp(c,c[_k],_pc)}tmp=undefined}\n"
+				} else {
+					const keys = extractDeriveKeys(fn)
+					const keyed =
+						!!keys && !!keys.length && !keys.includes('__proto__')
+					// keyed: one read per key, registered before assignment, so the
+					// registered instance is the one the context exposes
+					const merge = keyed
+						? keys!
+								.map(
+									(k) =>
+										`_v=tmp[${JSON.stringify(k)}];dsp(c,_v);c[${JSON.stringify(k)}]=_v`
+								)
+								.join(';')
+						: 'mdr(c,tmp)'
+					if (keyed) link(registerDeriveDisposable, 'dsp')
+					else link(mergeDerive, 'mdr')
+					body += early + `else if(tmp){${merge};tmp=undefined}\n`
+				}
+			} else body += 'if(tmp!==undefined)_r=tmp\n'
 
-		code += t.end('tmp')
-		if (tail || guard) code += '}\n'
+			return body + t.end('tmp')
+		})
 	}
 
 	if (needsEs) {
@@ -469,7 +439,7 @@ export async function runBeforeHandlePrefixAsync(
 			if (!first && abort && context['~sig']?.aborted) return
 			first = false
 			let result = values[j]!(context)
-			if (typeof (result as any)?.then === 'function') {
+			if (isThenable(result)) {
 				result = await result
 				// arm at the suspension so the next iteration's peek is exact
 				if (abort) context['~sig'] ??= context.request.signal
@@ -498,194 +468,87 @@ export function mapChainHook(
 				? `${abortGuard ? `!${abortGuard}&&` : ''}tmp===undefined`
 				: undefined
 
-		if (tail) code += tailStage(tail, guard)
-		else if (guard) code += `if(${guard}){\n`
-
-		const t = traceChild(report, fn)
-		code += t.begin
-		code += awaitSite(`${prefix}${at(i)}(c)`, fn, mode, 'tmp', arm)
-		code += t.end('tmp')
-		if (tail || guard) code += '}\n'
+		code += wrapStage(tail, guard, () => {
+			const t = traceChild(report, fn)
+			return (
+				t.begin +
+				awaitSite(`${prefix}${at(i)}(c)`, fn, mode, 'tmp', arm) +
+				t.end('tmp')
+			)
+		})
 	}
 
 	code += tailPlain(mode, `if(tmp!==undefined)_r=c.responseValue=tmp\n`)
 	return code
 }
 
-export const mapAfterResponse = /*#__PURE__*/ map<
-	'afterResponse',
-	[report?: TraceReporter]
->((i, fn, [report]) => {
-	const t = traceChild(report, fn)
-	const call = isAsyncFunction(fn)
-		? `await ar${at(i)}(c)\n`
-		: `let _ar=ar${at(i)}(c)\nif(typeof _ar?.then==='function')await _ar\n`
+const isThen = (v: string) => `typeof ${v}?.then==='function'`
 
-	return `try{${t.begin}${call}${t.end()}}catch(_e){${t.end('_e')}console.error(_e)}\n`
-})
+export const mapAfterResponse = (
+	event: MaybeArray<AppHook['afterResponse'][0]>,
+	report?: TraceReporter
+) =>
+	mapHooks(event, (i, fn) => {
+		const t = traceChild(report, fn)
+		const call = isAsyncFunction(fn)
+			? `await ar${at(i)}(c)\n`
+			: `let _ar=ar${at(i)}(c)\nif(${isThen('_ar')})await _ar\n`
 
-export const mapError = /*#__PURE__*/ map<
-	'error',
-	[
-		map: string,
-		link: Link,
-		mapResponse: ElysiaAdapter['response']['map'],
-		schedule: string,
-		sign: string,
-		mode: AsyncMode,
-		arm: string | undefined,
-		declined: string
-	]
->((i, fn, [map, link, mapResponse, schedule, sign, mode, arm, declined]) => {
-	link(mapResponse, 'rm')
-	link(adoptErrorType, 'aet')
-	link(ElysiaStatus, 'es')
-	return (
-		awaitSite(`er${at(i)}(c)`, fn, mode, '_r', arm) +
-		`if(_r!==undefined){\n` +
-		// a returned error is served as one no hook answers, at its own status
-		`if(_r instanceof Error){c.set.status=_r.status||500\n${declined}return _efb(_r,c)}\n` +
-		`if(_r instanceof es||_r instanceof Response)c.set.status=_r.status\n` +
-		`else if(c.set.status===undefined||c.set.status===200)c.set.status=500\n` +
-		schedule +
-		sign +
-		`return _em(c,${map}(aet(_r,e),c.set,c.request,true))\n` +
-		`}\n`
+		return `try{${t.begin}${call}${t.end()}}catch(_e){${t.end('_e')}console.error(_e)}\n`
+	})
+
+export const mapError = (
+	event: MaybeArray<AppHook['error'][0]>,
+	mode: AsyncMode,
+	arm: string | undefined,
+	answered: string,
+	abortGuard?: string,
+	tail?: TailMode
+) =>
+	mapHooks(
+		event,
+		(i, fn) =>
+			awaitSite(`er${at(i)}(c)`, fn, mode, '_r', arm) +
+			`if(_r!==undefined){\n${answered}}\n`,
+		abortGuard,
+		tail
 	)
-})
 
-// NOTE: must stay a `function` declaration so `mapTransform`,
-// `mapAfterResponse`, and `mapError` above can use it.
-function map<Event extends AppEvent, T extends unknown[] = []>(
-	map: (index: number | undefined, fn: AppHook[Event][0], rest: T) => string
+function wrapStage(
+	tail: TailMode | undefined,
+	guard: string | undefined,
+	body: () => string
 ) {
-	return function (
-		event: MaybeArray<AppHook[Event][0]>,
-		rest?: T,
-		abortGuard?: string,
-		// the async tail flattens the chain into one resumable stage per hook
-		tail?: TailMode
-	) {
-		if (Array.isArray(event)) {
-			let code = ''
+	return tail
+		? tailStage(tail, guard) + body() + '}\n'
+		: guard
+			? `if(${guard}){\n${body()}}\n`
+			: body()
+}
 
-			for (let i = 0; i < event.length; i++) {
-				const guard = i > 0 && abortGuard ? `!${abortGuard}` : undefined
-				if (tail) code += tailStage(tail, guard)
-				else if (guard) code += `if(${guard}){\n`
-				code += map(i, event[i], rest as T)
-				if (tail || guard) code += '}\n'
-			}
+function mapHooks<T extends Function>(
+	event: MaybeArray<T>,
+	render: (index: number | undefined, fn: T) => string,
+	abortGuard?: string,
+	// the async tail flattens the chain into one resumable stage per hook
+	tail?: TailMode
+) {
+	if (!isArray(event))
+		return wrapStage(tail, undefined, () => render(undefined, event))
 
-			return code
-		} else if (tail)
-			return tailStage(tail) + map(undefined, event, rest as T) + '}\n'
-		else return map(undefined, event, rest as T)
-	}
+	let code = ''
+	for (let i = 0; i < event.length; i++)
+		code += wrapStage(
+			tail,
+			i > 0 && abortGuard ? `!${abortGuard}` : undefined,
+			() => render(i, event[i])
+		)
+
+	return code
 }
 
 const at = (index: number | undefined) =>
 	index === undefined ? '' : `[${index}]`
-
-function arrayItemSchema(v: any): any {
-	if (!v) return
-	if (v.type === 'array' || v['~kind'] === 'Array') return v.items
-	if (Array.isArray(v.anyOf))
-		for (const x of v.anyOf) {
-			const it = arrayItemSchema(x)
-			if (it) return it
-		}
-}
-
-function containsObjectSchema(v: any) {
-	if (!v) return false
-	if (v.type === 'object' || v['~kind'] === 'Object') return true
-	if (Array.isArray(v.anyOf)) return v.anyOf.some(containsObjectSchema)
-
-	return false
-}
-
-function containsArray(v: any, seen?: WeakSet<object>) {
-	if (!v || typeof v !== 'object') return false
-	if (seen?.has(v)) return false
-
-	if (v.type === 'array' || v['~kind'] === 'Array') return true
-	if (v['~elyTyp'] === ELYSIA_TYPES.ArrayString) return true
-
-	for (const key of ['anyOf', 'allOf', 'oneOf'] as const) {
-		const arr = v[key]
-		if (Array.isArray(arr)) {
-			seen ??= new WeakSet<object>()
-			seen.add(v)
-			for (const x of arr) if (containsArray(x, seen)) return true
-		}
-	}
-
-	return false
-}
-
-interface QueryWalkState {
-	array: Record<string, 1> | undefined
-	object: Record<string, 1> | undefined
-}
-
-function getQueryParseArgsCollect(
-	node: any,
-	seen: WeakSet<object>,
-	state: QueryWalkState
-) {
-	if (!node || typeof node !== 'object' || seen.has(node)) return
-	seen.add(node)
-
-	const props = node.properties
-
-	if (props)
-		for (const k in props) {
-			const v = props[k]
-			const isArray = containsArray(v)
-
-			if (isArray) {
-				;(state.array ??= Object.create(null))[k] = 1
-			}
-
-			if (
-				(isArray && containsObjectSchema(arrayItemSchema(v))) ||
-				v?.['~elyTyp'] === ELYSIA_TYPES.ObjectString
-			) {
-				;(state.object ??= Object.create(null))[k] = 1
-			}
-		}
-
-	for (const key of ['anyOf', 'allOf', 'oneOf'] as const) {
-		const arr = node[key]
-		if (Array.isArray(arr))
-			for (const x of arr) getQueryParseArgsCollect(x, seen, state)
-	}
-}
-
-// gather metadata for `parseQueryFromURL`
-const queryParseChannelsCache = new WeakMap<object, QueryWalkState | null>()
-
-export function getQueryParseChannels(
-	querySchema: any
-): QueryWalkState | undefined {
-	if (!querySchema || typeof querySchema !== 'object') return
-
-	const cached = queryParseChannelsCache.get(querySchema)
-	if (cached !== undefined) return cached ?? undefined
-
-	const state: QueryWalkState = {
-		array: undefined,
-		object: undefined
-	}
-
-	getQueryParseArgsCollect(querySchema, new WeakSet(), state)
-
-	const result = state.array || state.object ? state : null
-	queryParseChannelsCache.set(querySchema, result)
-
-	return result ?? undefined
-}
 
 export type AsyncMode = boolean | TailMode
 
@@ -724,9 +587,9 @@ export function awaitSite(
 
 	return mode.async
 		? `${target}=_rk===${k}?_y:${call}\n` +
-				`if(_rk===${k}||typeof ${target}?.then==='function'){${arm ? `;${arm}\n` : ''}${target}=await ${target}}\n`
+				`if(_rk===${k}||${isThen(target)}){${arm ? `;${arm}\n` : ''}${target}=await ${target}}\n`
 		: `${target}=${call}\n` +
-				`if(typeof ${target}?.then==='function')return _t(c,${k},${target},${mode.r ? '_r' : 'undefined'},${mode.e ? 'e' : 'undefined'}${mode.live})\n`
+				`if(${isThen(target)})return _t(c,${k},${target},${mode.r ? '_r' : 'undefined'},${mode.e ? 'e' : 'undefined'}${mode.live})\n`
 }
 
 export const tailStage = (mode: TailMode, guard?: string) =>
@@ -748,7 +611,5 @@ export function awaitGuard(
 	if (!mode) return ''
 
 	const code = `${arm ? `;${arm}\n` : ''}${target}=await ${target}\n`
-	return isAsyncFunction(fn)
-		? code
-		: `if(typeof ${target}?.then==='function'){${code}}\n`
+	return isAsyncFunction(fn) ? code : `if(${isThen(target)}){${code}}\n`
 }

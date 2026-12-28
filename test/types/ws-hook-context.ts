@@ -190,3 +190,58 @@ const app = new Elysia().use(websocket())
 		message() {}
 	})
 }
+
+// #2054: `raw` is the runtime's own socket, the way to reach what the wrapper
+// does not forward (backpressure through `getBufferedAmount`)
+{
+	app.ws('/raw', {
+		open(ws) {
+			expectTypeOf(ws.raw.getBufferedAmount()).toEqualTypeOf<number>()
+		},
+		message(ws) {
+			expectTypeOf(ws.raw.getBufferedAmount()).toEqualTypeOf<number>()
+		},
+		drain(ws) {
+			expectTypeOf(ws.raw.getBufferedAmount()).toEqualTypeOf<number>()
+		},
+		close(ws) {
+			expectTypeOf(ws.raw.readyState).toEqualTypeOf<0 | 1 | 2 | 3>()
+		}
+	})
+}
+
+// a plugin tracking its sockets declares `open` and `close` in its macro: the
+// runtime runs them beside the route's, so the macro type must take them
+{
+	const tracking = new Elysia({ name: 'tracking' }).macro({
+		tracked: {
+			open(ws) {
+				expectTypeOf(ws.send).toBeFunction()
+				// @ts-expect-error not on a socket
+				ws.defer
+			},
+			close(ws, code, reason) {
+				expectTypeOf(ws.close).toBeFunction()
+				expectTypeOf(code).toEqualTypeOf<number | undefined>()
+				expectTypeOf(reason).toEqualTypeOf<string | undefined>()
+			},
+			drain(ws) {},
+			ping(ws, data) {},
+			pong(ws, data) {}
+		}
+	})
+
+	new Elysia({ name: 'typo' }).macro({
+		typo: {
+			// @ts-expect-error Unknown macro property 'opne'
+			opne() {}
+		}
+	})
+
+	app.use(tracking).ws('/tracked', {
+		tracked: true,
+		open() {},
+		message() {},
+		close() {}
+	})
+}

@@ -3,6 +3,24 @@ import { Elysia, problem, t } from '../../src'
 import { describe, expect, it } from 'bun:test'
 
 describe('problem()', () => {
+	// a header one handler adds must not leak onto every later problem or 500
+	it('gives each problem its own headers object', async () => {
+		const app = new Elysia()
+			.get('/tagged', () => {
+				const tagged = problem(400, { title: 'x' })
+				tagged.headers!['x-user'] = 'alice'
+				return tagged
+			})
+			.get('/conflict', () => problem(409))
+			.get('/boom', () => {
+				throw new Error('boom')
+			})
+
+		expect((await app.handle('/tagged')).headers.get('x-user')).toBe('alice')
+		expect((await app.handle('/conflict')).headers.get('x-user')).toBeNull()
+		expect((await app.handle('/boom')).headers.get('x-user')).toBeNull()
+	})
+
 	it('fills the default type and title', async () => {
 		const app = new Elysia().get('/', () => problem({ status: 409 }))
 

@@ -1,7 +1,16 @@
 import { traceEvents, type TraceEvent } from './constants'
 import { inferParameterReads } from './sucrose'
+import { requestId } from './utils'
+import { emptyResponse } from './handler/utils'
+import { materializeSetHeaders } from './adapter/utils'
 import type { Context } from './context'
-import type { Prettify, RouteSchema, SingletonBase } from './types'
+import type { Server } from './universal/server'
+import type {
+	MaybePromise,
+	Prettify,
+	RouteSchema,
+	SingletonBase
+} from './types'
 
 export type { TraceEvent }
 
@@ -198,22 +207,106 @@ function logRejection(result: unknown) {
 		)
 }
 
-class TraceRecorder {
+// `[callback]` is sized for the usual one listener, an empty array grown by
+// `push` is not
+function append(callbacks: Function[] | undefined, callback: Function) {
+	if (!callbacks) return [callback]
+
+	callbacks.push(callback)
+	return callbacks
+}
+
+/** One traced span. A child is this alone, a phase is a `TraceRecorder` */
+class TraceSpan {
 	begun?: TraceStream
-	remaining = 0
-	childIndex = 0
-	groupError: Error | null = null
 	ended = false
 	endTime = 0
 	endError: Error | null = null
-	callbacksBegin?: Function[]
 	callbacksEnd?: Function[]
-	callbacksChild?: Function[]
-	pendingResolve?: (result: TraceProcess<'begin'>) => void
 	endPromise?: Promise<number>
 	endResolve?: (end: number) => void
 	errorPromise?: Promise<Error | null>
 	errorResolve?: (error: Error | null) => void
+
+	// most listeners only take `onStop`: promises are made on first read
+	end() {
+		if (this.endPromise) return this.endPromise
+		if (this.ended) return (this.endPromise = Promise.resolve(this.endTime))
+
+		const { promise, resolve } = Promise.withResolvers<number>()
+		this.endPromise = promise
+		this.endResolve = resolve
+
+		return promise
+	}
+
+	error() {
+		if (this.errorPromise) return this.errorPromise
+		if (this.ended)
+			return (this.errorPromise = Promise.resolve(this.endError))
+
+		const { promise, resolve } = Promise.withResolvers<Error | null>()
+		this.errorPromise = promise
+		this.errorResolve = resolve
+
+		return promise
+	}
+
+	onStop(callback?: Function) {
+		if (callback && !this.ended)
+			this.callbacksEnd = append(this.callbacksEnd, callback)
+
+		return this.end()
+	}
+
+	resolve(error: Error | null = null, at?: number) {
+		if (this.ended) return
+		this.ended = true
+
+		const end = at ?? performance.now()
+
+		this.endTime = end
+		this.endError = error
+
+		const callbacks = this.callbacksEnd
+		if (callbacks) {
+			const detail = { end, error, elapsed: end - this.begun!.begin }
+
+			for (let i = 0; i < callbacks.length; i++)
+				logRejection(callbacks[i](detail))
+		}
+
+		this.endResolve?.(end)
+		this.errorResolve?.(error)
+	}
+}
+
+const childProcess = (
+	span: TraceSpan,
+	{ id, event, name, begin }: TraceStream,
+	index: number
+) => ({
+	id,
+	event,
+	name,
+	begin,
+	get end() {
+		return span.end()
+	},
+	get error() {
+		return span.error()
+	},
+	index,
+	onStop: (callback?: Function) => span.onStop(callback)
+})
+
+class TraceRecorder extends TraceSpan {
+	remaining = 0
+	childIndex = 0
+	groupError: Error | null = null
+	callbacksBegin?: Function[]
+	callbacksChild?: Function[]
+	pendingResolve?: (result: TraceProcess<'begin'>) => void
 	result?: TraceProcess<'begin'>
 	listenFn?: (callback?: Function) => Promise<TraceProcess<'begin'>>
 	childBegin?: (process: TraceStream) => (error?: Error | null) => void
@@ -234,7 +327,8 @@ class TraceRecorder {
 		this.pendingResolve = resolve
 
 		return (this.listenFn = (callback?: Function) => {
-			if (callback) (this.callbacksBegin ??= []).push(callback)
+			if (callback)
+				this.callbacksBegin = append(this.callbacksBegin, callback)
 
 			return promise
 		})
@@ -243,46 +337,27 @@ class TraceRecorder {
 	#result(): TraceProcess<'begin'> {
 		if (this.result) return this.result
 
-		const slot = this
+		const span = this
+		const { id, event, name, begin, total } = this.begun!
 
 		return (this.result = {
-			...this.begun!,
+			id,
+			event,
+			name,
+			begin,
+			total,
 			get end() {
-				return slot.#end()
+				return span.end()
 			},
 			get error() {
-				if (slot.errorPromise) return slot.errorPromise
-				if (slot.ended)
-					return (slot.errorPromise = Promise.resolve(slot.endError))
-
-				const { promise, resolve } =
-					Promise.withResolvers<Error | null>()
-				slot.errorPromise = promise
-				slot.errorResolve = resolve
-
-				return promise
+				return span.error()
 			},
 			onEvent(callback?: Function) {
-				if (callback) (slot.callbacksChild ??= []).push(callback)
+				if (callback)
+					span.callbacksChild = append(span.callbacksChild, callback)
 			},
-			onStop(callback?: Function) {
-				if (callback && !slot.ended)
-					(slot.callbacksEnd ??= []).push(callback)
-
-				return slot.#end()
-			}
+			onStop: (callback?: Function) => span.onStop(callback)
 		} as any)
-	}
-
-	#end() {
-		if (this.endPromise) return this.endPromise
-		if (this.ended) return (this.endPromise = Promise.resolve(this.endTime))
-
-		const { promise, resolve } = Promise.withResolvers<number>()
-		this.endPromise = promise
-		this.endResolve = resolve
-
-		return promise
 	}
 
 	begin(process: TraceStream) {
@@ -321,84 +396,25 @@ class TraceRecorder {
 				})
 
 		const index = this.childIndex++
-		const recorder = this
 
 		return (process: TraceStream) => {
-			const { promise: end, resolve: resolveEnd } =
-				Promise.withResolvers<number>()
-			const { promise: error, resolve: resolveError } =
-				Promise.withResolvers<Error | null>()
-			const callbacksEnd: Function[] = []
+			const span = new TraceSpan()
+			span.begun = process
 
-			const result = {
-				...process,
-				end,
-				error,
-				index,
-				onStop(callback?: Function) {
-					if (callback) callbacksEnd.push(callback)
-
-					return end
-				}
-			} as any
-
+			const result = childProcess(span, process, index)
 			for (let i = 0; i < children.length; i++)
 				logRejection(children[i](result))
 
-			let resolved = false
-			return (err: Error | null = null) => {
-				if (resolved) return
-				resolved = true
+			return (error: Error | null = null) => {
+				if (error && !span.ended) this.groupError = error
 
-				const endAt = performance.now()
-
-				if (err) recorder.groupError = err
-
-				const detail = {
-					end: endAt,
-					error: err,
-					get elapsed() {
-						return endAt - process.begin
-					}
-				}
-
-				for (let i = 0; i < callbacksEnd.length; i++)
-					logRejection(callbacksEnd[i](detail))
-
-				resolveEnd(endAt)
-				resolveError(err)
+				span.resolve(error)
 			}
 		}
 	}
 
-	resolve(error: Error | null = null, at?: number) {
-		if (this.ended) return
-		this.ended = true
-
-		const end = at ?? performance.now()
-
-		if (!error && this.groupError) error = this.groupError
-
-		this.endTime = end
-		this.endError = error
-
-		const callbacks = this.callbacksEnd
-		if (callbacks) {
-			const begun = this.begun!
-			const detail = {
-				end,
-				error,
-				get elapsed() {
-					return end - begun.begin
-				}
-			}
-
-			for (let i = 0; i < callbacks.length; i++)
-				logRejection(callbacks[i](detail))
-		}
-
-		this.endResolve?.(end)
-		this.errorResolve?.(error)
+	override resolve(error: Error | null = null, at?: number) {
+		super.resolve(!error && this.groupError ? this.groupError : error, at)
 	}
 }
 
@@ -552,8 +568,190 @@ export const createTracer =
 		return handle
 	}
 
+type TracerFactory = ReturnType<typeof createTracer>
+
+interface TraceRequestKit {
+	Context: new (request: Request) => Context
+	onRequests: ((context: Context) => unknown)[] | undefined
+	tracerFactories: TracerFactory[]
+	abortSignal: boolean
+	armEager(request: Request, context: Context): boolean
+	armedAbort(context: Context): boolean
+	extractPath(url: string, context: Context): string
+	mapResponse(
+		response: unknown,
+		set: Context['set'],
+		context: Context
+	): unknown
+	// absent on a core older than this provider
+	forward?<T>(value: T): T
+	afterResponse(context: Context): void
+	fail(context: Context, error: Error): MaybePromise<Response>
+	failRoute(context: Context, error: Error): MaybePromise<Response>
+	route(context: Context, request: Request): MaybePromise<Response>
+}
+
+/**
+ * The fetch variant of an app whose trace handlers subscribe to `request`:
+ * every onRequest hook is bracketed, see `createFetchHandler`
+ */
+export function requestLane(kit: TraceRequestKit) {
+	const {
+		Context,
+		tracerFactories,
+		abortSignal,
+		armEager,
+		armedAbort,
+		extractPath,
+		mapResponse,
+		forward,
+		afterResponse,
+		fail,
+		failRoute,
+		route
+	} = kit
+	const onRequests = kit.onRequests ?? []
+
+	return async (
+		request: Request,
+		server?: Server | null
+	): Promise<Response> => {
+		const context = new Context(request)
+		materializeSetHeaders(context.set)
+		if (armEager(request, context)) return emptyResponse.clone() as Response
+
+		extractPath(request.url, context)
+		context.server = server ?? null
+
+		context.rid = requestId()
+
+		const traceLength = tracerFactories.length
+		const trace: any[] = new Array(traceLength)
+		for (let i = 0; i < traceLength; i++)
+			trace[i] = tracerFactories[i](context as any)
+
+		// @ts-expect-error private property
+		context.trace = trace
+
+		const requestReports = new Array(traceLength)
+		for (let i = 0; i < traceLength; i++)
+			requestReports[i] =
+				trace[i].b(0, onRequests.length) ||
+				trace[i].begin(0, {
+					id: context.rid,
+					event: 'request',
+					name: 'request',
+					begin: performance.now(),
+					total: onRequests.length
+				})
+
+		let routed = false
+		try {
+			const endReports = new Array(traceLength)
+			for (let i = 0; i < onRequests.length; i++) {
+				for (let j = 0; j < traceLength; j++)
+					endReports[j] = requestReports[j].shift?.()?.({
+						id: context.rid,
+						event: 'request',
+						name: (onRequests[i] as any).name || 'anonymous',
+						begin: performance.now()
+					})
+
+				let result = onRequests[i](context as any)
+				if (typeof (result as any)?.then === 'function') {
+					if (abortSignal) (context as any)['~sig'] ??= request.signal
+					result = await result
+				}
+
+				// before the hook's report ends: it is this hook's error. An
+				// aborted request answers nothing, as without a trace
+				if (!armedAbort(context)) forward?.(result)
+
+				for (let j = 0; j < traceLength; j++) endReports[j]?.()
+
+				if (armedAbort(context)) {
+					for (let j = 0; j < traceLength; j++)
+						trace[j].r(requestReports[j])
+
+					return emptyResponse.clone() as Response
+				}
+
+				if (result !== undefined) {
+					for (let j = 0; j < traceLength; j++)
+						trace[j].r(requestReports[j])
+
+					const response = (await mapResponse(
+						result,
+						context.set,
+						context
+					)) as Response
+
+					afterResponse(context)
+					return response
+				}
+			}
+
+			for (let i = 0; i < traceLength; i++) trace[i].r(requestReports[i])
+
+			routed = true
+			return await route(context, request)
+		} catch (error) {
+			for (let i = 0; i < traceLength; i++)
+				trace[i].r(requestReports[i], error as Error)
+
+			return (routed ? failRoute : fail)(context, error as Error)
+		}
+	}
+}
+
+/**
+ * Bracket the app-level afterResponse hooks like the compiled lane does, so
+ * the reported duration is the hooks' and not ~0. The returned `end` closes
+ * the reports
+ */
+export const afterResponseBracket =
+	(tracerFactories: TracerFactory[]) =>
+	(
+		context: Context,
+		// `null` on a matched route's lane
+		afterResponses: readonly unknown[] | null | undefined
+	): (() => void) | undefined => {
+		let cache = (context as any).trace as any[] | undefined
+
+		// A matched route traced itself with the tracers registered
+		// before it: never start the app's, a later one included
+		if (!cache && afterResponses !== null) {
+			context.rid ??= requestId()
+			cache = tracerFactories.map((f) => f(context as any))
+			;(context as any).trace = cache
+		}
+
+		if (!cache) return
+
+		const total = afterResponses?.length ?? 0
+		const reports: any[] = new Array(cache.length)
+		for (let i = 0; i < cache.length; i++)
+			// subscription-gated: unsubscribed = flat
+			// timestamps only (no recorder/literal)
+			reports[i] =
+				cache[i].b(7, total) ||
+				cache[i].begin(7, {
+					id: context.rid ?? '',
+					event: 'afterResponse',
+					name: 'afterResponse',
+					begin: performance.now(),
+					total
+				})
+
+		return () => {
+			for (let i = 0; i < reports.length; i++) cache![i].r(reports[i])
+		}
+	}
+
 export interface TraceCapability {
 	readonly id: string
 	readonly createTracer: typeof createTracer
 	readonly unionTracePhases: typeof unionTracePhases
+	readonly requestLane: typeof requestLane
+	readonly afterResponseBracket: typeof afterResponseBracket
 }

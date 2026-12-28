@@ -31,6 +31,7 @@ import type {
 	PreContext
 } from './context'
 import type { ChainNode } from './utils'
+import type { WSLifecycleHooks } from './ws/types'
 
 export interface ElysiaConfig<
 	in out Prefix extends string | undefined,
@@ -158,8 +159,9 @@ export interface ElysiaConfig<
 	normalize?: boolean | 'exactMirror' | 'typebox'
 
 	/**
-	 * Enable Bun adapter native static response collection for eligible literal
-	 * static routes.
+	 * Let Bun's own router serve static responses and function routes.
+	 *
+	 * Off when the app has `onRequest`, `trace` or `wrap`.
 	 *
 	 * @default true
 	 * @since 1.1.11
@@ -167,9 +169,19 @@ export interface ElysiaConfig<
 	nativeStaticResponse?: boolean
 
 	/**
+	 * Let Bun's own router match function routes.
+	 *
+	 * With `false` Elysia's router matches them, static responses stay native.
+	 *
+	 * @default true
+	 * @since 1.3.0
+	 */
+	systemRouter?: boolean
+
+	/**
 	 * Callback(s) to transform a string value defined in a schema
 	 *
-	 * Requires `exact-mirror`; ignored when `normalize` is `false` or `'typebox'`
+	 * Requires `exact-mirror`; ignored when `normalize` is `false`
 	 *
 	 * This only works when set on the main instance
 	 *
@@ -466,7 +478,10 @@ export type GuardLocalHook<
 	BeforeHandle extends MaybeArray<OptionalHandler<any, any>>,
 	AfterHandle extends MaybeArray<AfterHandler<any, any>>,
 	ErrorHandle extends MaybeArray<ErrorHandler<any, any, any>>,
-	GuardType extends GuardSchemaType = 'override'
+	GuardType extends GuardSchemaType = 'override',
+	Derive extends MaybeArray<ResolveHandler<any, any>> = MaybeArray<
+		ResolveHandler<Schema, Singleton>
+	>
 > = (Input extends any ? Input : Prettify<Input>) & {
 	/**
 	 * @default 'override'
@@ -503,6 +518,10 @@ export type GuardLocalHook<
 	transform?: MaybeArray<
 		PreValidationTransform<BeforeValidation<Schema>, Singleton>
 	>
+	/**
+	 * Add to the context of the guard's hooks and routes, before `beforeHandle`
+	 */
+	derive?: Derive
 	/**
 	 * Execute before main handler
 	 */
@@ -604,9 +623,11 @@ export interface RouteSchema {
 	params?: unknown
 	cookie?: unknown
 	response?: unknown
+
 	// What a client sends (schema input), read by `~Routes`; the fields
 	// above are what the handler receives (schema output)
 	'~input'?: { body?: unknown; headers?: unknown; query?: unknown }
+
 	// `true` when an input validator applies that the fields above can't
 	// show, so it can answer 422: a refined params schema
 	// (`t.String({ minLength: 5 })` types the same as the path-derived
@@ -633,10 +654,7 @@ export type OptionalHandler<
 	in out Route extends RouteSchema = {},
 	in out Singleton extends SingletonBase = DefaultSingleton,
 	Path extends string | undefined = undefined,
-	ParamsScope extends 'local' | 'plugin' | 'global' = 'local',
-	// An HTTP hook's returned error goes to the error pipeline, like a
-	// handler's. A WebSocket hook's is served as a plain value, so `never`
-	ReturnedError = Error
+	ParamsScope extends 'local' | 'plugin' | 'global' = 'local'
 > = (
 	context: LifecycleContext<Route, Singleton, Path, ParamsScope>
 ) => MaybePromise<
@@ -645,7 +663,8 @@ export type OptionalHandler<
 		:
 				| Route['response'][keyof Route['response']]
 				| InlineHandlerResponse<Route['response']>
-				| ReturnedError
+				// goes to the error pipeline, like a handler's
+				| Error
 				| void
 >
 
@@ -916,9 +935,18 @@ export type InlineHandlerNonMacro<
 			  >)
 
 export type Handler = (context: Context) => unknown
-export type CompiledHandler = (
+export type CompiledHandler = ((
 	context: Partial<Context>
-) => MaybePromise<Response>
+) => MaybePromise<Response>) & {
+	/** nothing but an error hook can read `path` or `request` */
+	'~light'?: boolean
+	/** route has no abortable hooks; native lane may skip `origin.request` */
+	'~noAbort'?: boolean
+	/** route never reads `context.set` on the happy path; native lane may use `LeanContext` */
+	'~lean'?: boolean
+	/** never throws or rejects, every failure is answered; callers may skip `try` and `.catch()` */
+	'~settled'?: boolean
+}
 
 export type InternalRoute = readonly [
 	method: string,
@@ -1074,16 +1102,18 @@ export type MacroProperty<
 	 * Inspect or rewrite the hooks a route compiles with. Runs once per
 	 * route at compile time, after every macro on the route has expanded,
 	 * on the route's final hooks: its own, the ones every macro added and
-	 * the ones it inherits from hooks registered before it. A WebSocket
-	 * route hands over its own hooks only. Applied by
-	 * a guard, it sees the guard's hooks once instead of each route's.
+	 * the ones it inherits from hooks registered before it. Applied by a
+	 * guard, it runs for each route of the guard, before the route's own
+	 * macros. A macro on a WebSocket route sees the route's own hooks only.
+	 * A guard's runs twice per WebSocket route, on the merged hooks that
+	 * feed its validators and on the inherited hooks that feed its events.
 	 * A `schema: 'merge'` guard's response map
 	 * (`hooks.schemas[i].response`) is read-only
 	 *
 	 * @param option
 	 */
 	introspect?(option: Prettify<Macro>): unknown
-}
+} & WSLifecycleHooks<TypedRoute, Singleton>
 
 export interface Macro<
 	in out Macro extends BaseMacro = {},
@@ -1875,6 +1905,31 @@ type MacroDerive<Def> = (
 			: D
 	: {}
 
+// What a guard's `derive` adds to the context, and the statuses it may answer.
+// Left out, `Derive` is its constraint, which adds nothing
+type GivenDerive<Derive> = ResolveHandler<any, any>[] extends Derive
+	? never
+	: Derive
+
+// Every handler of an array runs, so their keys intersect
+export type GuardDerive<Derive> = UnionToIntersect<
+	MacroDerive<{
+		derive: GivenDerive<Derive> extends readonly (infer Each)[]
+			? Each
+			: GivenDerive<Derive>
+	}>
+>
+
+type GuardDeriveReturn<Derive> = Derive extends readonly (infer Each)[]
+	? GuardDeriveReturn<Each>
+	: Derive extends (...a: any) => infer R
+		? Awaited<R>
+		: never
+
+export type GuardDeriveResponse<Derive> = DeriveResponse<
+	GuardDeriveReturn<GivenDerive<Derive>>
+>
+
 type MacroDeriveHandler<Fn> = Fn extends (...a: any) => infer R
 	? Awaited<R> extends infer V
 		? IsAny<V> extends true
@@ -2116,17 +2171,17 @@ type ElaborateOption<
 			}
 		: Option
 
-// A lambda's schema members replace the macro's returned ones, so a generic
-// macro can type what TypeScript erases to the constraint
+// A lambda's schema and meta members replace the macro's returned ones, so a
+// generic macro can type what TypeScript erases to the constraint
 type MacroLambdaSchema<Def, HookValue> = Def extends {
 	$type?: infer Lambda extends MacroTypeLambda
 }
-	? [Extract<keyof Lambda, InputSchemaKey>] extends [never]
+	? [Extract<keyof Lambda, InputSchemaKey | 'meta'>] extends [never]
 		? Def
-		: Omit<Def, Extract<keyof Lambda, InputSchemaKey>> &
+		: Omit<Def, Extract<keyof Lambda, InputSchemaKey | 'meta'>> &
 				Pick<
 					Lambda & { input: HookValue },
-					Extract<keyof Lambda, InputSchemaKey>
+					Extract<keyof Lambda, InputSchemaKey | 'meta'>
 				>
 	: Def
 
@@ -2145,12 +2200,11 @@ type MacroLambdaContext<Value, HookValue> =
 
 // Distribute over the selected macros before intersecting. Indexing the union
 // instead collapses a schema-less macro's `unknown` with its sibling's schema
-// into `unknown`
+// into `unknown`, and a macro without `return` with its sibling's statuses
 type UnionMacroContext<A> = UnionToIntersect<
 	A extends unknown ? { [K in Exclude<keyof A, 'return'>]: A[K] } : never
 > & {
-	// @ts-ignore Allow recursive Macro.return without collapse into
-	return: { _: A['return'] }
+	return: { _: A extends { return: infer Return } ? Return : never }
 }
 
 export type MacroToContext<
@@ -2258,14 +2312,31 @@ type InnerMacroToContext<
 										meta: 'meta' extends keyof Def
 											? { value: Def['meta'] }
 											: unknown
-										// may be absent if the macro may not apply
+										// may be absent if the macro may not apply. A
+										// lambda sees its own value, so a function
+										// that may return nothing doesn't make it
+										// optional, only a macro that may not run
 										derive: ([Maybe] extends [true]
 											? Partial<MacroDerive<Def>>
 											: MacroDerive<Def>) &
-											MacroLambdaContext<
-												Value,
-												SelectedMacro[key]
-											>
+											([
+												MacroMaybeOff<
+													MacroFn[key],
+													SelectedMacro[key],
+													{},
+													MaybeOff
+												>
+											] extends [true]
+												? Partial<
+														MacroLambdaContext<
+															Value,
+															SelectedMacro[key]
+														>
+													>
+												: MacroLambdaContext<
+														Value,
+														SelectedMacro[key]
+													>)
 									} & ([Maybe] extends [true]
 										? MaybeMacroSchema<Def, Definitions>
 										: UnwrapMacroSchema<
@@ -3026,9 +3097,8 @@ export type DeriveResponse<Derivative> = 0 extends 1 & Derivative
 /**
  * Merge two `Metadata` whose hooks all apply. `&` would intersect what both
  * sides respond with at a status, and their `~error`, which must union.
- * `base.ts` keeps a copy for `.use()`
  */
-type MergeMetadata<
+export type MergeMetadata<
 	A extends MetadataBase,
 	B extends MetadataBase
 > = {} extends A['response']
@@ -4082,14 +4152,48 @@ export type WrapFn<
 		...rest: any[]
 	) => MaybePromise<Response>
 > = (
-	fetch: (request: Request, ...rest: any[]) => MaybePromise<Response>
+	fetch: (request: Request, ...rest: any[]) => MaybePromise<Response>,
+	app: AnyElysia
 ) => Callback
 
-type RouteHookCapture = {
+export type IgnoresApp<Factory> = Factory extends (...a: infer A) => any
+	? A extends []
+		? true
+		: false
+	: false
+
+export type NotTheParent = {
+	'~notTheParent': true
+}
+
+export type RouteHookCapture = {
 	beforeHandle?: unknown
 	afterHandle?: unknown
 	error?: unknown
 }
+
+export type WSHookCapture = {
+	beforeHandle?: unknown
+	error?: unknown
+}
+
+export type HookObjectKey =
+	| keyof InputSchema
+	| 'detail'
+	| 'parse'
+	| 'transform'
+	| 'derive'
+	| 'beforeHandle'
+	| 'afterHandle'
+	| 'mapResponse'
+	| 'afterResponse'
+	| 'error'
+	| 'trace'
+	| 'tags'
+
+export type UnknownHookKey<Key extends PropertyKey> = [Key] extends [never]
+	? unknown
+	: { [K in NoInfer<Key>]: never }
 
 // A hook object that names at least one lifecycle hook
 type LifecycleHookObject =
@@ -4369,10 +4473,6 @@ export type GlobalHookReturn<
 	Ephemeral,
 	Volatile
 >
-
-// 1.x `{ as }` hook scope, `'scoped'` is `'plugin'`
-export type LegacyScope<As extends 'local' | 'scoped' | 'global'> =
-	As extends 'scoped' ? 'plugin' : As
 
 /**
  * A scope-less hook registers at the instance's default scope
@@ -4667,6 +4767,11 @@ export type AddWSRoute<
 	Volatile
 >
 
+// What a WebSocket handler returned, see `WSHandlerResponse`: a yield is
+// data, never an error
+type WSReturned<Response> = [Response] extends [() => infer V] ? V : never
+
+// A returned error is answered as a thrown one, as on HTTP
 type ComposeWSRoute<
 	Path extends string,
 	Schema extends RouteSchema,
@@ -4690,7 +4795,8 @@ type ComposeWSRoute<
 					HookError
 				>,
 				UnhandledErrorResponse<
-					UnhandledReturnedError<HookError, Errors>
+					| UnhandledReturnedError<WSReturned<Response>, Errors>
+					| UnhandledReturnedError<HookError, Errors>
 				>
 			>
 		>
@@ -4698,12 +4804,17 @@ type ComposeWSRoute<
 			Path,
 			Schema,
 			MacroContext,
-			ComposeElysiaResponse<
-				ResponseSchema,
-				Response,
-				Possibility,
-				Errors,
-				Path
+			UnionResponseStatus<
+				ComposeElysiaResponse<
+					ResponseSchema,
+					Response,
+					Possibility,
+					Errors,
+					Path
+				>,
+				UnhandledErrorResponse<
+					UnhandledReturnedError<WSReturned<Response>, Errors>
+				>
 			>
 		>
 
@@ -4717,11 +4828,6 @@ export type GuardHookSingleton<
 		Volatile['derive'] &
 		// @ts-ignore
 		MacroContext['derive']
-}
-
-export interface StaticMapAliases {
-	method: string
-	paths: string[]
 }
 
 export type { TypeBoxSchema, AnySchema, StandardSchemaV1Like } from './type'

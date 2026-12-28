@@ -72,3 +72,28 @@ describe('handle path with spaces', () => {
 		await expect(optional.text()).resolves.toEqual('yay')
 	})
 })
+
+// a request's path is not its route: a static route also answers with or
+// without a trailing slash, and a prefix's `/` registers `<prefix>/`
+describe('route of a static path', () => {
+	for (const aot of [true, false])
+		it(`is the registered path, aot: ${aot}`, async () => {
+			const app = new Elysia({ aot })
+				.get('/a', ({ route }) => route)
+				.get('/b/', ({ route }) => route)
+				.use(
+					new Elysia({ prefix: '/items' }).get('/', ({ route }) => route)
+				)
+
+			for (const [path, route] of [
+				['/a', '/a'],
+				['/a/', '/a'],
+				['/b', '/b/'],
+				['/items', '/items/'],
+				['/items/', '/items/']
+			])
+				await expect(
+					app.handle(new Request(`http://localhost${path}`)).then((r) => r.text())
+				).resolves.toBe(route)
+		})
+})

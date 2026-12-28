@@ -4,7 +4,7 @@ import { Decode } from 'typebox/value'
 import { Elysia, t } from '../../src'
 import { Validator } from '../../src/validator'
 import { applyCoercions } from '../../src/type/coerce'
-import { Compile } from '../../src/type/bridge'
+import { TypeBoxValidator } from '../../src/type/validator'
 import { post, json } from '../utils'
 
 describe('MultiValidator decoding matches TypeBox decoding', () => {
@@ -156,9 +156,7 @@ describe('MultiValidator decoding matches TypeBox decoding', () => {
 			schemas: [passthrough]
 		})! as any
 
-		const memberProto = Object.getPrototypeOf(
-			Compile(t.Object({ a: t.Number() }) as any)
-		)
+		const memberProto = TypeBoxValidator.prototype as any
 		const realErrors = memberProto.Errors
 		let errorsCalls = 0
 		memberProto.Errors = function (this: any, value: unknown) {

@@ -14,7 +14,6 @@ import {
 } from './source'
 import type { JITProbeResult } from '../../compile/jit-probe'
 import { composeRouteHook, runIntrospect } from '../../compile/handler'
-import { isResponseParam } from '../../compile/handler/params'
 import {
 	isStandardSchema,
 	isResponseMap,
@@ -22,7 +21,12 @@ import {
 	resolveModelRef,
 	REQUEST_SLOTS
 } from '../../compile/handler/frozen-validator'
-import type { CapturedValidator, ValidatorSlot } from '../../compile/aot'
+import {
+	isResponseParam,
+	type CapturedHandler,
+	type CapturedValidator,
+	type ValidatorSlot
+} from '../../compile/aot'
 import { abortCapture } from '../../compile/aot-capture'
 import { snapshotCalls } from '../../schema-snapshot'
 import { sucrose } from '../../sucrose'
@@ -51,7 +55,10 @@ export interface ElysiaAotOptions {
 	reconstructFrom?: string
 
 	/**
-	 * Module the generated manifest imports `routeShape` from
+	 * Module the generated manifest imports `routeShape` and the replay
+	 * helpers from. Unlike `reconstructFrom` it must be the `registerFrom` copy:
+	 * the helpers read that copy's registry and link its error classes into
+	 * the handlers, so the manifest throws at load when the two differ
 	 *
 	 * @default 'elysia/route-shape'
 	 */
@@ -136,6 +143,61 @@ export interface ElysiaAotOptions {
 	 * @default undefined
 	 */
 	verbose?: boolean
+
+	/**
+	 * Build-time constants the entry reads as bare identifiers, as given to
+	 * the bundler's `define` (each value is JSON source). The entry is
+	 * evaluated at build to capture its routes, before the bundler replaces
+	 * anything, so they are globals for that evaluation only: a read through
+	 * `globalThis` sees them there and not in the bundle, code the entry
+	 * leaves running (a timer) no longer does, and so does an entry without
+	 * `define` captured at the same time
+	 *
+	 * The Bun plugin reads `Bun.build`'s own `define` when this is unset
+	 */
+	define?: Record<string, string>
+}
+
+const bareIdentifier = /^[\p{ID_Start}$_][\p{ID_Continue}$]*$/u
+
+type HeldDefine = [key: string, previous: PropertyDescriptor | undefined][]
+
+// held before a `define` can name them
+const root = globalThis as Record<string, unknown>
+const { defineProperty, getOwnPropertyDescriptor } = Object
+const { parse } = JSON
+
+// one capture holds the constants at a time: two would restore each other's
+let defineTurn: Promise<void> = Promise.resolve()
+
+// A dotted key (`process.env.X`) reads as undefined instead of throwing, and
+// a value that is not JSON has no build-time value to give. A global of the
+// same name gives way, as it does in the bundle
+function installDefine(define: Record<string, string> | undefined) {
+	const held: HeldDefine = []
+	if (!define) return held
+
+	for (const key of Object.keys(define)) {
+		if (!bareIdentifier.test(key)) continue
+
+		try {
+			const value = parse(define[key])
+			const previous = getOwnPropertyDescriptor(root, key)
+
+			root[key] = value
+			held.push([key, previous])
+		} catch {}
+	}
+
+	return held
+}
+
+function restoreDefine(held: HeldDefine) {
+	for (const [key, previous] of held)
+		try {
+			if (previous) defineProperty(root, key, previous)
+			else delete root[key]
+		} catch {}
 }
 
 function findPackageRoot(from: string = process.cwd()) {
@@ -220,8 +282,9 @@ export interface StubPlan {
 
 	/**
 	 * Stub the trace runtime (`trace.ts` `createTracer` + recorder machinery)
-	 * when no replayed handler aliases trace (`tr`), or even under live
-	 * handler JIT when the app registers no trace handler at all (`~hasTrace`
+	 * when no replayed handler aliases trace (`tr`) and the root hook chain
+	 * holds no trace handler (the fetch handler's own tracers), or even
+	 * under live handler JIT when the app registers no trace handler at all (`~hasTrace`
 	 * + history sweep; a mount forbids it). Every call site (fetch, JIT
 	 * codegen, frozen reconstruct) only calls in when trace handlers exist, so
 	 * a throwing stub is unreachable once detection proves trace is unused
@@ -280,10 +343,11 @@ export interface StubPlan {
 
 	/**
 	 * With `cookie`, also stub the jar class (`cookie/cookie`) and the
-	 * serializer (`cookie/serialize` + `cookie/lib`) when every replayed
-	 * handler is compact (`rc`: no set, cookie, error, afterResponse or trace
-	 * effect), there is no WS route, trace or mount, and no root hook reads
-	 * `set` or `cookie` (the 404 path serializes `set.cookie` hooks wrote)
+	 * serializer (`cookie/serialize` + `cookie/lib`) when no replayed handler
+	 * can write `set.cookie` (no set, cookie, error, afterResponse or trace
+	 * effect; a response validator alone does not count), there is no WS
+	 * route, trace or mount, and no root hook reads `set` or `cookie` (the
+	 * 404 path serializes `set.cookie` hooks wrote)
 	 */
 	cookieJar: boolean
 
@@ -414,11 +478,10 @@ export function planFromReport(
 	adapterStub: 'bun' | 'web-standard' | false = false,
 	productionStub: boolean = true,
 	/**
-	 * A WS route declares a `cookie` schema. Its upgrade path handles cookies
-	 * outside the handler JIT, so it emits no `cc` alias — stubbing on that
-	 * alias alone would hand `src/ws/route.ts` a throwing `parseCookieRaw`
+	 * The root cookie config signs: the fetch handler signs a 404 or
+	 * onRequest answer outside the handler JIT, which emits no `cc` alias
 	 */
-	wsCookie: boolean = false,
+	rootSign: boolean = false,
 	/** `exact-mirror` resolves from the elysia package at build time. */
 	exactMirror: boolean = false,
 	/** Manifest key, names the app in a multi-app build's errors */
@@ -436,7 +499,12 @@ export function planFromReport(
 				` Use strip: 'auto' to skip stubbing when the app is not fully precompiled.`
 		)
 
-	const cookie = jit && !aliases.has('cc') && !wsCookie
+	// a WS route emits no `cc` alias: without its recorded decision keep them
+	const cookie =
+		jit &&
+		!aliases.has('cc') &&
+		!rootSign &&
+		!(evidence ? evidence.wsCookie : hasWS)
 	// The module stubs below also need `jit`: a route the build never saw then
 	// fails at compile anyway, so a stub can't break an app that serves today.
 	// `quiet`: nothing outside a frozen route program reaches the request
@@ -461,7 +529,10 @@ export function planFromReport(
 				!aliases.has('cc') &&
 				!aliases.has('tr'),
 			cookie,
-			trace: !aliases.has('tr') && (jit || !mayTrace),
+			// the fetch handler builds a tracer per root trace handler, even
+			// when no route links `tr` (WS-only, no routes)
+			trace:
+				!aliases.has('tr') && (jit ? !evidence?.rootTrace : !mayTrace),
 			sucrose: jit,
 			query:
 				quiet &&
@@ -476,7 +547,7 @@ export function planFromReport(
 			cookieJar:
 				cookie &&
 				quiet &&
-				evidence!.allCompact &&
+				evidence!.noSetCookie &&
 				!evidence!.rootReads.set &&
 				!evidence!.rootReads.cookie,
 			params: [...aliases].sort(),
@@ -488,18 +559,43 @@ export function planFromReport(
 	}
 }
 
+export const wsNeedsCookie = (paths: string[], handlers: CapturedHandler[]) =>
+	paths.some(
+		(path, i) =>
+			paths.indexOf(path) !== i ||
+			!handlers.some(
+				(handler) =>
+					handler.method === 'WS' &&
+					handler.path === path &&
+					handler.cookie === false
+			)
+	)
+
 /** What the build-time replay saw beyond handler aliases, see `planFromReport` */
 export interface StubEvidence {
 	/** no route path contains `:` or `*` */
 	staticPaths: boolean
+
 	/** no schema reached a snapshot call, no route schema slot, no model */
 	schemaFree: boolean
-	/** every captured HTTP handler aliases the compact response mapper `rc` */
-	allCompact: boolean
+
+	/**
+	 * no captured HTTP handler can write `set.cookie`: it aliases the compact
+	 * mapper `rc`, or recorded `setCookie: false` at capture
+	 */
+	noSetCookie: boolean
+
 	/** a route forwards to a mounted handler */
 	hasMount: boolean
+
 	/** sucrose over the root hook chain, the hooks a 404 / error runs */
 	rootReads: { query: boolean; set: boolean; cookie: boolean }
+
+	/** the root hook chain holds a trace handler, see `createFetchHandler` */
+	rootTrace: boolean
+
+	/** a WS route built a cookie config, or the capture has no record of it */
+	wsCookie: boolean
 }
 
 const SCHEMA_SLOTS = [...REQUEST_SLOTS, 'response'] as const
@@ -608,17 +704,42 @@ export const ADAPTER_BUN_FILTER =
 export const IS_PRODUCTION_FILTER =
 	/[\\/]elysia[\\/](dist|src)[\\/]universal[\\/]is-production\.(m?js|ts)$/
 
+export const TYPE_EXPORTS_FILTER =
+	/[\\/]elysia[\\/](dist|src)[\\/]type[\\/]exports\.(m?js|ts)$/
+
 export const TYPEBOX_TYPE_FILTER =
 	/[\\/]elysia[\\/](dist|src)[\\/]type[\\/]typebox-type\.(m?js|ts)$/
 
-export const TYPEBOX_SYSTEM_LITE_FILTER =
-	/[\\/]elysia[\\/](dist|src)[\\/]type[\\/]typebox-system-lite\.(m?js|ts)$/
+export const TYPEBOX_SYSTEM_REQUIRE_FILTER =
+	/[\\/]elysia[\\/](dist|src)[\\/]type[\\/]typebox-system-require\.(m?js|ts)$/
 
 export const TYPEBOX_REQUIRE_FILTER =
 	/[\\/]elysia[\\/](dist|src)[\\/]type[\\/]typebox-value-require\.(m?js|ts)$/
 
 export const EXACT_MIRROR_REQUIRE_FILTER =
 	/[\\/]elysia[\\/](dist|src)[\\/]type[\\/]validator[\\/]exact-mirror-require\.(m?js|ts)$/
+
+/** `.ts` texts of the TypeBox stubs applied in every mode, typed like the modules they replace */
+export const TYPED_TYPEBOX_STUBS = {
+	// `-live` imports the interface back from here, re-exporting it would be circular
+	type:
+		`export * from './typebox-type-live'\n` +
+		`export interface TypeboxTypeNamespaces {\n` +
+		`\ttype: typeof import('typebox/type')\n` +
+		`\tsystem: Pick<typeof import('typebox/system'), 'Arguments' | 'Environment' | 'Hashing' | 'Memory' | 'Settings'> &\n` +
+		`\t\tPartial<Pick<typeof import('typebox/system'), 'System'>>\n` +
+		`}\n`,
+	require:
+		`import type { TypeboxNamespaces } from './typebox-value'\n` +
+		`import type { TypeboxTypeNamespaces } from './typebox-type'\n` +
+		`export const requireTypebox = (): TypeboxNamespaces | undefined => undefined\n` +
+		`export const importTypebox = (): Promise<[TypeboxTypeNamespaces, TypeboxNamespaces]> | undefined => undefined\n`,
+	exactMirrorRequire: `export const requireExactMirror = (): unknown => undefined\n`,
+	systemRequire:
+		`import { Locale, type System } from 'typebox/system'\n` +
+		`import type { TypeboxTypeNamespaces } from './typebox-type'\n` +
+		`export const typeSystem = (system: TypeboxTypeNamespaces['system']): typeof System => system.System ?? { Arguments: system.Arguments, Environment: system.Environment, Hashing: system.Hashing, Locale, Memory: system.Memory, Settings: system.Settings }\n`
+}
 
 export const ELYSIA_MODULE_FILTER =
 	/[\\/]elysia[\\/](dist|src)[\\/].+\.(m?js|ts)x?$/
@@ -701,19 +822,26 @@ export const PARAM_TABLE_FILTER =
 	/[\\/]elysia[\\/](dist|src)[\\/]compile[\\/]handler[\\/]param-table\.(m?js|ts)$/
 
 /** `param-table` holding only the resolvers of `aliases`, see `StubPlan.params` */
-export const paramTableSource = (aliases: string[]): string =>
+export const paramTableSource = (aliases: string[], typed?: boolean): string =>
 	(aliases.length
 		? `import { ${aliases.join(', ')} } from './param-resolvers'\n`
-		: '') + `export const handlerParams = { ${aliases.join(', ')} }\n`
+		: '') +
+	(typed
+		? `import type { Resolver } from './param-resolvers'\nexport const handlerParams: Record<string, Resolver | undefined> = { ${aliases.join(', ')} }\n`
+		: `export const handlerParams = { ${aliases.join(', ')} }\n`)
 
 export const STUB_SOURCES: Record<
 	Exclude<keyof StubPlan, 'adapter' | 'isProduction' | 'router' | 'params'>,
-	Array<{ filter: RegExp; source: string }>
+	// `typed`: the `.ts` target's text when deriving it from `source` is not enough
+	Array<{ filter: RegExp; source: string; typed?: string }>
 > = {
 	staticClone: [
 		{
 			filter: /[\\/]elysia[\\/](dist|src)[\\/]compile[\\/]handler[\\/]static-clone-resolver\.(m?js|ts)$/,
-			source: `export const staticCloneResolver = undefined\n`
+			source: `export const staticCloneResolver = undefined\n`,
+			typed:
+				`import type { cloneStaticValue } from './utils'\n` +
+				`export const staticCloneResolver: (() => typeof cloneStaticValue) | undefined = undefined\n`
 		}
 	],
 	jit: [
@@ -726,6 +854,8 @@ export const STUB_SOURCES: Record<
 				// no lane: the live compile that follows throws
 				`export function compactBeforeHandleLane(){}\n` +
 				`export function setCaptureHeaderShorthand(){}\n` +
+				// the live recompile before it throws, see `compileHandler`
+				`export function warnAotDrift(){return e()}\n` +
 				// a stripped bundle never captures, so it targets the runtime
 				`export const targetsBun=()=>typeof Bun!=="undefined"\n`
 		},
@@ -748,7 +878,11 @@ export const STUB_SOURCES: Record<
 			source:
 				`const e=()=>{throw new Error("[elysia-aot] WebSocket route builder was stripped (strip mode) but a WS route was used. Rebuild with strip:false.")}\n` +
 				`export function buildWSRoute(){return e()}\n` +
-				`export function buildGlobalWSHandler(){return e()}\n`
+				`export function buildGlobalWSHandler(){return e()}\n` +
+				// `plugin/websocket` reads these at load, only a `.ws()` route calls them
+				`export function resolveWSOptions(){return e()}\n` +
+				`export function accumulateWSOptions(){return e()}\n` +
+				`export function declaredWSOptions(){return e()}\n`
 		}
 	],
 	reconstruct: [
@@ -765,8 +899,16 @@ export const STUB_SOURCES: Record<
 	],
 	cookie: [
 		{
+			// read only by `cookie/config`, stubbed below
+			filter: /[\\/]elysia[\\/](dist|src)[\\/]type[\\/]cookie-config\.(m?js|ts)$/,
+			source: `export function gatherCookieConfig(){throw new Error("[elysia-aot] cookie support was stripped (strip mode) but a route used cookies. Rebuild with strip:false.")}\n`
+		},
+		{
 			filter: /[\\/]elysia[\\/](dist|src)[\\/]cookie[\\/]crypto\.(m?js|ts)$/,
-			source: `export function resolvePendingCookie(){throw new Error("[elysia-aot] cookie support was stripped (strip mode) but a signed cookie was read. Rebuild with strip:false.")}\n`
+			source:
+				// dist imports `hasSyncHmac` from here, src through `cookie/utils`
+				`export const hasSyncHmac=false\n` +
+				`export function resolvePendingCookie(){throw new Error("[elysia-aot] cookie support was stripped (strip mode) but a signed cookie was read. Rebuild with strip:false.")}\n`
 		},
 		{
 			filter: /[\\/]elysia[\\/](dist|src)[\\/]cookie[\\/]utils\.(m?js|ts)$/,
@@ -774,10 +916,8 @@ export const STUB_SOURCES: Record<
 				`const e=()=>{throw new Error("[elysia-aot] cookie support was stripped (strip mode) but a route used cookies. Rebuild with strip:false.")}\n` +
 				`export const hasSyncHmac=false\n` +
 				`export function parseCookieRaw(){return e()}\n` +
-				`export function parseCookieRawSync(){return e()}\n` +
 				`export function parseCookieRawSigned(){return e()}\n` +
 				`export function parseCookieRawLazy(){return e()}\n` +
-				`export function parseCookieRawDeferred(){return e()}\n` +
 				`export function buildCookieJar(){return e()}\n` +
 				`export function signCookieValues(){return e()}\n`
 		},
@@ -794,7 +934,30 @@ export const STUB_SOURCES: Record<
 			source:
 				`const e=()=>{throw new Error("[elysia-aot] trace support was stripped (strip mode) but a route used trace. Rebuild with strip:false.")}\n` +
 				`export function createTracer(){return e()}\n` +
-				`export function unionTracePhases(){return new Set()}\n`
+				`export function unionTracePhases(){return new Set()}\n` +
+				`export function requestLane(){return e()}\n` +
+				`export function afterResponseBracket(){return e()}\n`,
+			// importers keep their type imports, the trace handler types become opaque
+			typed:
+				`import type { TraceEvent } from './constants'\n` +
+				`const e=(): never=>{throw new Error("[elysia-aot] trace support was stripped (strip mode) but a route used trace. Rebuild with strip:false.")}\n` +
+				`export function createTracer(..._: any[]): any{return e()}\n` +
+				`export function unionTracePhases(_?: readonly Function[]): Set<TraceEvent> | null{return new Set()}\n` +
+				`export function requestLane(..._: any[]): any{return e()}\n` +
+				`export function afterResponseBracket(..._: any[]): any{return e()}\n` +
+				`export type { TraceEvent }\n` +
+				`export type TraceHandler<_Route = any, _Singleton = any> = any\n` +
+				`export type TraceProcess<_Type = any, _WithChildren = any> = any\n` +
+				`export type TraceStream = any\n` +
+				`export type TraceEndDetail = any\n` +
+				`export type TraceListener = any\n` +
+				`export interface TraceCapability {\n` +
+				`\treadonly id: string\n` +
+				`\treadonly createTracer: typeof createTracer\n` +
+				`\treadonly unionTracePhases: typeof unionTracePhases\n` +
+				`\treadonly requestLane: typeof requestLane\n` +
+				`\treadonly afterResponseBracket: typeof afterResponseBracket\n` +
+				`}\n`
 		}
 	],
 	sucrose: [
@@ -802,10 +965,12 @@ export const STUB_SOURCES: Record<
 			filter: /[\\/]elysia[\\/](dist|src)[\\/]memory\.(m?js|ts)$/,
 			source:
 				`import { clearContextCache } from './context'\n` +
+				`import { clearSchemaInternCache } from './schema-snapshot'\n` +
 				`import { isBun } from './universal/constants'\n` +
 				`import { Validator } from './validator'\n` +
 				`export function flushMemory() {\n` +
 				`	clearContextCache()\n` +
+				`	clearSchemaInternCache()\n` +
 				`	Validator.clear()\n` +
 				`	if (isBun) Bun.gc()\n` +
 				`	else globalThis.gc?.()\n` +
@@ -838,6 +1003,9 @@ export const STUB_SOURCES: Record<
 				`const s=(t)=>t!=null&&(t.body!=null||t.query!=null||t.params!=null||t.headers!=null||t.cookie!=null||t.response!=null)\n` +
 				`export function snapshotSchema(v){return v===null||typeof v!=="object"||"~standard" in v?v:e()}\n` +
 				`export function snapshotHookSchemas(h){return h&&(s(h)||Array.isArray(h.schemas)&&h.schemas.some(s))?e():h}\n` +
+				// a direct validator built after the build keeps the caller's schema
+				`export const ownSchema=(v)=>v\n` +
+				`export function clearSchemaInternCache(){}\n` +
 				// imported by the AOT plugin, which a bundle may keep
 				`export let snapshotCalls=0\n`
 		}
@@ -846,11 +1014,16 @@ export const STUB_SOURCES: Record<
 		{
 			// no jar exists to be returned as a response, `buildCookieJar` is stubbed
 			filter: /[\\/]elysia[\\/](dist|src)[\\/]cookie[\\/]cookie\.(m?js|ts)$/,
-			source: `export class Cookie{constructor(){throw new Error("[elysia-aot] cookie support was stripped (strip mode) but a route used cookies. Rebuild with strip:false.")}static isCookie(){return false}}\n`
+			source: `export class Cookie{constructor(){throw new Error("[elysia-aot] cookie support was stripped (strip mode) but a route used cookies. Rebuild with strip:false.")}static isCookie(){return false}}\n`,
+			typed: `export class Cookie<T = any>{declare value: T;[key: string]: any;constructor(..._: any[]){throw new Error("[elysia-aot] cookie support was stripped (strip mode) but a route used cookies. Rebuild with strip:false.")}static isCookie(v: unknown): v is Cookie{return false}}\n`
 		},
 		{
 			filter: /[\\/]elysia[\\/](dist|src)[\\/]cookie[\\/]serialize\.(m?js|ts)$/,
-			source: `export function serializeCookie(){throw new Error("[elysia-aot] cookie support was stripped (strip mode) but a response set a cookie. Rebuild with strip:false.")}\n`
+			source: `export function serializeCookie(){throw new Error("[elysia-aot] cookie support was stripped (strip mode) but a response set a cookie. Rebuild with strip:false.")}\n`,
+			// the caller filters the result in a callback, `any` would leave its parameter untyped
+			typed:
+				`import type { Context } from '../context'\n` +
+				`export function serializeCookie(_: Context['set']['cookie']): string | string[] | undefined{throw new Error("[elysia-aot] cookie support was stripped (strip mode) but a response set a cookie. Rebuild with strip:false.")}\n`
 		},
 		{
 			filter: /[\\/]elysia[\\/](dist|src)[\\/]cookie[\\/]lib\.(m?js|ts)$/,
@@ -869,29 +1042,89 @@ export const STUB_SOURCES: Record<
 	bridge: [
 		{
 			filter: /[\\/]elysia[\\/](dist|src)[\\/]type[\\/]bridge\.(m?js|ts)$/,
-			source: `export * from './bridge-live'\n`
+			source: `export * from './bridge-live'\n`,
+			// the bridge's own types; `declare` emits nothing, so the values stay `-live`'s
+			typed:
+				`import type { Ref as RefType } from 'typebox/type'\n` +
+				`import type { Compile as CompileType } from 'typebox/compile'\n` +
+				`import type { Decode as DecodeType, Check as CheckType, Errors as ErrorsType } from 'typebox/value'\n` +
+				`import type { createTypeBoxValidator as createTypeBoxValidatorType } from './create-validator'\n` +
+				`import type { compileMultiTypeBoxMember as compileMultiTypeBoxMemberType } from './multi'\n` +
+				`import type { coercesForSlot as coercesForSlotType } from './route-coerce'\n` +
+				`import type { expectedForSchema as expectedForSchemaType } from './expected'\n` +
+				`import type { gatherCookieConfig as gatherCookieConfigType } from './cookie-config'\n` +
+				`import type { collapseCoercionErrors as collapseCoercionErrorsType, findSchemaError as findSchemaErrorType } from './validation-error'\n` +
+				`import type { snapshotSchema as snapshotSchemaType, snapshotHookSchemas as snapshotHookSchemasType } from '../schema-snapshot'\n` +
+				`import type { getQueryParseChannels as getQueryParseChannelsType, schemaMediaKind as schemaMediaKindType, isMaybeEmptySchema as isMaybeEmptySchemaType } from './jit-schema'\n` +
+				`interface TypeboxModule {\n` +
+				`\tCompile: typeof CompileType\n` +
+				`\tDecode: typeof DecodeType\n` +
+				`\tcreateTypeBoxValidator: typeof createTypeBoxValidatorType\n` +
+				`\tcoercesForSlot: typeof coercesForSlotType\n` +
+				`\tcompileMultiTypeBoxMember: typeof compileMultiTypeBoxMemberType\n` +
+				`\texpectedForSchema: typeof expectedForSchemaType\n` +
+				`\tgatherCookieConfig: typeof gatherCookieConfigType\n` +
+				`\tfindSchemaError: typeof findSchemaErrorType\n` +
+				`\tcollapseCoercionErrors: typeof collapseCoercionErrorsType\n` +
+				`\tsnapshotSchema: typeof snapshotSchemaType\n` +
+				`\tsnapshotHookSchemas: typeof snapshotHookSchemasType\n` +
+				`\tgetQueryParseChannels: typeof getQueryParseChannelsType\n` +
+				`\tschemaMediaKind: typeof schemaMediaKindType\n` +
+				`\tisMaybeEmptySchema: typeof isMaybeEmptySchemaType\n` +
+				`\tclearTypeboxCaches: () => void\n` +
+				`\tRef: typeof RefType\n` +
+				`\tCheck: typeof CheckType\n` +
+				`\tErrors: typeof ErrorsType\n` +
+				`\twarmTypebox: () => void\n` +
+				`\tpreloadTypebox: () => Promise<void> | undefined\n` +
+				`}\n` +
+				`export * from './bridge-live'\n` +
+				`export declare function useTypebox(mod: TypeboxModule): void\n`
 		}
 	],
 	typeboxValue: [
 		{
 			filter: /[\\/]elysia[\\/](dist|src)[\\/]type[\\/]typebox-value\.(m?js|ts)$/,
-			source: `export * from './typebox-value-live'\n`
+			source: `export * from './typebox-value-live'\n`,
+			// `-live` imports the interface back from here, re-exporting it would be circular
+			typed:
+				`export * from './typebox-value-live'\n` +
+				`export interface TypeboxNamespaces {\n` +
+				`\tvalue: Pick<typeof import('typebox/value'), 'Check' | 'Clean' | 'Clone' | 'Create' | 'Decode' | 'DecodeUnsafe' | 'Default' | 'Encode' | 'EncodeUnsafe' | 'Errors' | 'HasCodec'>\n` +
+				`\tschema: Pick<typeof import('typebox/schema'), 'Compile' | 'Build' | 'NextStack' | 'Stack'> & { Resolve: Pick<typeof import('typebox/schema').Resolve, 'Ref'> }\n` +
+				`\tcompile: Pick<typeof import('typebox/compile'), 'Compile'>\n` +
+				`}\n`
 		}
 	],
 	exactMirror: [
 		{
 			filter: /[\\/]elysia[\\/](dist|src)[\\/]type[\\/]validator[\\/]exact-mirror\.(m?js|ts)$/,
-			source: `export * from './exact-mirror-live'\n`
+			source: `export * from './exact-mirror-live'\n`,
+			typed:
+				`export * from './exact-mirror-live'\n` +
+				`export type CreateMirror = (schema: any, options?: any) => any\n`
 		}
 	]
 }
 
+/**
+ * `.ts` text of a stub, for a loader that compiles it as TypeScript: `typed`,
+ * else `source` with a bare `()` taking any arguments and a bare `(x)` as `any`
+ */
+export const typedStubSource = (source: string, typed?: string): string =>
+	typed ??
+	source.replace(/(?<!constructor)\((\w?)\)(?=\{|=>)/g, (_m, name: string) =>
+		name ? `(${name}: any)` : '(..._: any[]): any'
+	)
+
 export const alignStubExtensions = (
 	stubSource: string,
-	targetPath: string
+	targetPath: string,
+	typed?: string
 ): string => {
 	const ext = targetPath.slice(targetPath.lastIndexOf('.'))
-	if (ext !== '.mjs' && ext !== '.js' && ext !== '.cjs') return stubSource
+	if (ext !== '.mjs' && ext !== '.js' && ext !== '.cjs')
+		return typed ?? stubSource
 
 	// CJS output copies re-exported bindings by value, so a require cycle
 	// (validator -> error -> bridge -> bridge-live -> validator) freezes
@@ -991,14 +1224,15 @@ const resolveSpecifier = (
 	return requireFromHere.resolve(specifier)
 }
 
-export async function generateVirtualType(
+/**
+ * Contents served for `elysia/type`, without `setupTypebox`. The leaves are
+ * relative so they come from the copy of Elysia the bundler picked: a path taken
+ * from this plugin's own copy would bundle a second one with its own state
+ */
+export async function generateTypeExports(
 	moduleCondition?: AotModuleCondition
 ) {
-	const typePath = resolveSpecifier('elysia/type', moduleCondition)
 	const typeboxPath = resolveSpecifier('typebox/type', moduleCondition)
-
-	const ext = typePath.slice(typePath.lastIndexOf('.'))
-	const leafDir = join(dirname(typePath), 'elysia')
 
 	const typebox = (await import(pathToFileURL(typeboxPath).href)) as Record<
 		string,
@@ -1009,24 +1243,19 @@ export async function generateVirtualType(
 		(name) => !overrideNames.has(name)
 	)
 
+	let source = `// Generated by Elysia build plugin. 'elysia/type' re-export surface.\n`
 	// use correct posix (fucking Windows)
-	const toSpecifier = (p: string): string =>
-		JSON.stringify(p.replace(/\\/g, '/'))
-
-	let source = `// Generated by Elysia build plugin. Virtual 'elysia/type' re-export surface.\n`
-	source += `export { ${passthrough.join(', ')} } from ${toSpecifier(
-		typeboxPath
+	source += `export { ${passthrough.join(', ')} } from ${JSON.stringify(
+		typeboxPath.replace(/\\/g, '/')
 	)}\n`
 
 	for (const [name, { leaf, export: exported }] of Object.entries(
 		OVERRIDE_MAP
-	)) {
-		const spec = toSpecifier(join(leafDir, leaf + ext))
+	))
 		source +=
 			exported === name
-				? `export { ${name} } from ${spec}\n`
-				: `export { ${exported} as ${name} } from ${spec}\n`
-	}
+				? `export { ${name} } from './elysia/${leaf}'\n`
+				: `export { ${exported} as ${name} } from './elysia/${leaf}'\n`
 
 	return source
 }
@@ -1041,11 +1270,11 @@ export interface CompiledArtifacts {
 	mode: BridgeMode
 
 	/**
-	 * Virtual `elysia/type` module source (re-export surface, no `setupTypebox`).
-	 * Served for `elysia/type` in both sealed and wired modes so unused `t.*`
-	 * constructors tree-shake. `undefined` when the bridge is left wired (`off`).
+	 * Replacement for `elysia/type` (re-export surface, no `setupTypebox`),
+	 * in both sealed and wired modes so unused `t.*` constructors tree-shake.
+	 * `undefined` when the bridge is left wired (`off`).
 	 */
-	virtualType?: string
+	typeExports?: string
 }
 
 const _importedEntries = new Set<string>()
@@ -1161,6 +1390,13 @@ export async function generateCompiledArtifacts(
 			`[elysia-aot] entry uses the ${moduleCondition === 'cjs' ? 'CommonJS "require"' : 'ESM "import"'} package condition, but the AOT build plugin was loaded through ${loadedModuleCondition === 'cjs' ? 'CommonJS "require"' : 'ESM "import"'}; entry: ${JSON.stringify(resolveEntry(file))}. Load the plugin through ${moduleCondition === 'cjs' ? 'require()' : 'import'} so capture and generated registration share one Elysia module instance.`
 		)
 
+	const turn = defineTurn
+	let endTurn: (() => void) | undefined
+	if (options?.define) {
+		defineTurn = new Promise((resolve) => (endTurn = resolve))
+		await turn
+	}
+
 	const previousAotBuild = process.env.ELYSIA_AOT_BUILD
 	process.env.ELYSIA_AOT_BUILD = '1'
 
@@ -1168,6 +1404,8 @@ export async function generateCompiledArtifacts(
 	if (options?.verbose) process.env.ELYSIA_AOT_VERBOSE = '1'
 	// unset option: leave ELYSIA_AOT_VERBOSE as the user set it
 	else if (options?.verbose === false) delete process.env.ELYSIA_AOT_VERBOSE
+
+	const defined = installDefine(options?.define)
 
 	try {
 		const entry = resolveEntry(file)
@@ -1307,8 +1545,6 @@ export async function generateCompiledArtifacts(
 			const declaredTypeBoxSlots = new Set<string>()
 
 			let routesForbidSeal = false
-			// WS cookies emit no `cc` alias, see `planFromReport`
-			let wsCookie = false
 			const hasModels = (instance: unknown) =>
 				isNotEmpty(
 					(instance as App | undefined)?.['~ext']?.models ?? {}
@@ -1366,12 +1602,6 @@ export async function generateCompiledArtifacts(
 						hasSchemaSlot(hooks))
 				)
 					schemaFree = false
-
-				if (
-					method === 'WS' &&
-					(hook?.cookie !== undefined || hooks?.cookie !== undefined)
-				)
-					wsCookie = true
 
 				if (!hooks) continue
 
@@ -1439,6 +1669,9 @@ export async function generateCompiledArtifacts(
 				validatorSlotsMatch &&
 				artifacts.validators.every((v) => v.bridgeFree === true)
 
+			const rootHook = flattenChain(typedApp['~hookChain'])
+			const wsRoutes = history.filter((route) => route[0] === 'WS')
+
 			const plan = planFromReport(
 				strip,
 				report,
@@ -1449,21 +1682,24 @@ export async function generateCompiledArtifacts(
 				!hasReplayableCapture,
 				adapterStub,
 				productionStub,
-				wsCookie,
+				!!typedApp['~config']?.cookie?.sign,
 				exactMirror,
 				artifacts.key,
 				{
 					staticPaths,
 					schemaFree: schemaFree && !hasMount,
-					allCompact: artifacts.handlers.every(
+					noSetCookie: artifacts.handlers.every(
 						(handler) =>
 							!handler.code ||
+							handler.setCookie === false ||
 							handler.alias.split(',').includes('rc')
 					),
 					hasMount,
-					rootReads: sucrose(
-						undefined,
-						flattenChain(typedApp['~hookChain'])
+					rootReads: sucrose(undefined, rootHook),
+					rootTrace: !!rootHook?.trace?.length,
+					wsCookie: wsNeedsCookie(
+						wsRoutes.map((route) => route[1]),
+						artifacts.handlers
 					)
 				}
 			)
@@ -1532,24 +1768,32 @@ export async function generateCompiledArtifacts(
 
 		const { plan: stub, mode } = mergePlans(plans, exactMirror)
 
-		const virtualType =
+		const typeExports =
 			mode === 'off'
 				? undefined
-				: await generateVirtualType(moduleCondition)
+				: await generateTypeExports(moduleCondition)
 
 		return {
 			source,
 			stub,
 			mode,
-			virtualType
+			typeExports
 		}
 	} finally {
-		if (previousAotBuild === undefined) delete process.env.ELYSIA_AOT_BUILD
-		else process.env.ELYSIA_AOT_BUILD = previousAotBuild
+		try {
+			// first: `process` may be one of them
+			restoreDefine(defined)
 
-		if (previousAotVerbose === undefined)
-			delete process.env.ELYSIA_AOT_VERBOSE
-		else process.env.ELYSIA_AOT_VERBOSE = previousAotVerbose
+			if (previousAotBuild === undefined)
+				delete process.env.ELYSIA_AOT_BUILD
+			else process.env.ELYSIA_AOT_BUILD = previousAotBuild
+
+			if (previousAotVerbose === undefined)
+				delete process.env.ELYSIA_AOT_VERBOSE
+			else process.env.ELYSIA_AOT_VERBOSE = previousAotVerbose
+		} finally {
+			endTurn?.()
+		}
 	}
 }
 

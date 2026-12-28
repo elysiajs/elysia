@@ -1,11 +1,11 @@
 import { describe, it, expect } from 'bun:test'
 import * as typebox from 'typebox/type'
 
-import { OVERRIDE_MAP, generateVirtualType } from '../../src/plugin/aot/core'
+import { OVERRIDE_MAP, generateTypeExports } from '../../src/plugin/aot/core'
 import { t } from '../../src/type'
 
-/** The virtual type module must expose every TypeBox and Elysia `t` member once. */
-describe('virtual type export coverage', () => {
+/** The generated `elysia/type` must expose every TypeBox and Elysia `t` member once. */
+describe('generated type export coverage', () => {
 	const mappingKeys = Object.keys(OVERRIDE_MAP)
 	const typeboxKeys = new Set(Object.keys(typebox))
 	const tRecord = t as unknown as Record<string, unknown>
@@ -50,8 +50,8 @@ describe('virtual type export coverage', () => {
 		}
 	})
 
-	it('generated virtual module is a pure re-export surface (no setupTypebox)', async () => {
-		const src = await generateVirtualType()
+	it('is a pure re-export surface (no setupTypebox)', async () => {
+		const src = await generateTypeExports()
 
 		const exportLines = src
 			.split('\n')
@@ -61,5 +61,9 @@ describe('virtual type export coverage', () => {
 		expect(src).not.toMatch(/setupTypebox/)
 		expect(src).not.toMatch(/\/compat/)
 		expect(src).not.toMatch(/from ['"]elysia['"]/)
+
+		// an absolute leaf pins one copy of Elysia, whichever the bundler uses
+		for (const line of exportLines.slice(1))
+			expect(line).toMatch(/ from '\.\/elysia\/[\w-]+'$/)
 	})
 })

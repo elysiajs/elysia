@@ -50,6 +50,32 @@ describe('file-type queue refinements', () => {
 		expect(error.property).toBe('/avatar')
 	})
 
+	// the path is a JSON pointer: a key holding '/' or '~' is escaped
+	// (RFC 6901) so the reader can split it back to the one key
+	it('escapes a failed detection key that holds pointer characters', async () => {
+		setFileTypeDetector(() => 'application/x-not-an-image')
+
+		let all: any[] = []
+		const app = new Elysia()
+			.onError(({ error }) => {
+				all = (error as any).all
+			})
+			.post(
+				'/',
+				{ body: t.Object({ 'a/b~c': t.File({ type: 'image' }) }) },
+				() => 'ok'
+			)
+
+		const response = await app.handle(
+			upload('/', { 'a/b~c': 'fake.jpg' }).request
+		)
+
+		expect(response.status).toBe(422)
+		const error = (await response.json()) as { property: string }
+		expect(error.property).toBe('/a~1b~0c')
+		expect(all[0].path).toBe('a/b~c')
+	})
+
 	// `t.File({ type })` is shared per options. A synchronous validator whose
 	// schema holds the node where its build never looks (`$defs`) used to wrap
 	// the shared refinement in place and drop its async marker: every later
@@ -292,5 +318,49 @@ describe('file-type queue refinements', () => {
 		expect(response.status).toBe(422)
 		const error = (await response.json()) as { property: string }
 		expect(error.property).toMatch(/^\/files\/\d$/)
+	})
+})
+
+// A closed object is checked again once stripped (elysiajs/elysia#2051): the
+// file checks that second pass queues are the ones that must be enforced
+describe('closed object with a typed file', () => {
+	// the tests above leave their own detector installed
+	beforeAll(() => {
+		setFileTypeDetector(fileTypeFromBlob)
+	})
+
+	const app = () =>
+		new Elysia().post(
+			'/',
+			{
+				body: t.Object(
+					{ file: t.File({ type: 'image/jpeg' }) },
+					{ additionalProperties: false }
+				)
+			},
+			({ body }) => Object.keys(body)
+		)
+
+	const send = (path: string) => {
+		const body = new FormData()
+		body.append('file', Bun.file(path))
+		body.append('extra', '1')
+
+		return app().handle(
+			new Request('http://localhost/', { method: 'POST', body })
+		)
+	}
+
+	it('strips an unknown field beside a real image', async () => {
+		const response = await send('./test/images/millenium.jpg')
+
+		expect(response.status).toBe(200)
+		expect(await response.json()).toEqual(['file'])
+	})
+
+	it('rejects a file whose content is not the declared type', async () => {
+		const response = await send('./test/images/fake.jpg')
+
+		expect(response.status).toBe(422)
 	})
 })

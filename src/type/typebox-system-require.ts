@@ -5,7 +5,7 @@ import type { TypeboxTypeNamespaces } from './typebox-type'
 
 const requireLocale = (): typeof System.Locale => {
 	try {
-		const req = syncRequire(import.meta, import.meta.url)
+		const req = syncRequire(import.meta.url)
 		if (req) return req('typebox/system').System.Locale
 	} catch {}
 

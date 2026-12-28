@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'bun:test'
 import * as v from 'valibot'
-import { StandardValidator } from '../../src/validator'
+import { StandardValidator, Validator } from '../../src/validator'
 
 describe('Standard Schema Check', () => {
 	it('rejects Valibot failures even when they retain a value', () => {
@@ -16,15 +16,25 @@ describe('Standard Schema Check', () => {
 		expect(validator.Check({ ok: true })).toBe(true)
 	})
 
+	it('rejects a failing Valibot member in a merged validator', () => {
+		const validator = Validator.create(v.unknown(), {
+			schemas: [v.boolean()]
+		})
+
+		expect(validator.Check('not a boolean')).toBe(false)
+		expect(validator.Check(false)).toBe(true)
+	})
+
 	it('accepts a success result with an undefined issues property', () => {
-		const validator = new StandardValidator({
+		const schema = {
 			'~standard': {
 				version: 1,
+				types: undefined,
 				vendor: 'test',
 				validate: (value: unknown) => ({ value, issues: undefined })
 			}
-		})
+		}
 
-		expect(validator.Check('ok')).toBe(true)
+		expect(new StandardValidator(schema).Check(undefined)).toBe(true)
 	})
 })

@@ -4,12 +4,29 @@ import {
 	type SelectiveProblem,
 	type SelectiveStatus
 } from './error'
-import { isNotEmpty, markSingletons, nullObject, redirect } from './utils'
+import {
+	EmptyObject,
+	assign,
+	create,
+	defineProperty,
+	freeze,
+	isArray,
+	isNotEmpty,
+	markSingletons,
+	nullObject,
+	redirect
+} from './utils'
 
-import { defaultHeaders } from './adapter/default-headers'
 import type { AnyElysia } from './base'
 import type { Server } from './universal/server'
-import type { StatusMap } from './constants'
+import {
+	dangerousKeys,
+	defaultHeaderInit,
+	defaultHeaders,
+	defaultSetMarker,
+	isBun,
+	type StatusMap
+} from './constants'
 import type { Cookie } from './cookie/cookie'
 import type { BaseCookie } from './cookie/types'
 
@@ -27,101 +44,177 @@ import type {
 
 let contextCache = new WeakMap<AnyElysia, new (request: Request) => any>()
 
-let sharedEmptyDecorator: any = null
-let sharedEmptyContext: any = null
+// `store` of an app without `.state()`, HTTP and WebSocket contexts share it
+const emptyStores = new WeakMap<AnyElysia, object>()
 
-const defer = {
-	configurable: true,
-	get(this: any) {
-		const queue = (this['~afterResponse'] ??= [])
-		const append = (fn: Function) => queue.push(fn)
+function storeOf(app: AnyElysia) {
+	let store = app['~ext']?.store ?? emptyStores.get(app)
+	if (!store) emptyStores.set(app, (store = nullObject()))
+
+	return store
+}
+
+// top-level base: Bun's AOT compiler guards a constructor against its direct
+// base class, and a base built at runtime fails that guard on every request
+// The fields are set here: JSC keeps what a base constructor sets inline, and
+// spills what a derived one adds
+class Decorator {
+	declare qi: number
+	declare path: string
+	declare server: Server | null
+	declare set: {
+		headers: Record<string, string>
+		status?: number | string
+		cookie?: Record<string, unknown>
+	}
+	declare request: Request
+
+	constructor(request: Request, headers: Record<string, string>) {
+		this.request = request
+		this.set = { headers, status: undefined, cookie: undefined }
+		this.server = this.path = this.qi = undefined as any
+	}
+
+	get defer() {
+		const queue = ((this as any)['~afterResponse'] ??= [])
+		const append = (fn: Function) => void queue.push(fn)
 		Object.defineProperty(this, 'defer', { value: append })
 
 		return append
 	}
 }
 
-function buildDecorator(members: object) {
-	class Decorator {}
-	Object.assign(Decorator.prototype, members)
+function decoratorMembers(members: object) {
+	// an own `__proto__` (a table written past decorate's own guard) would
+	// run the prototype setter below and cut Decorator out of the chain
+	for (const key of dangerousKeys) delete (members as any)[key]
+
 	// a context inherits every member, so each is shared: the derive identity
 	// scan (`for..in`) never sees one under a symbol key
 	for (const key of Reflect.ownKeys(members))
 		markSingletons((members as Record<PropertyKey, unknown>)[key], 0)
-	Object.defineProperty(Decorator.prototype, 'defer', defer)
-	return Decorator
+	return members
 }
 
-const buildEmptyDecorator = () => buildDecorator({ status, problem, redirect })
-
-export function createBaseContext(app: AnyElysia) {
-	const ext = app['~ext']
-	const decorator = ext?.decorator
-	const store = ext?.store
-
-	if (!decorator && !store)
-		return (sharedEmptyDecorator ??= buildEmptyDecorator())
-
-	return buildDecorator({
-		...decorator,
-		store,
-		status,
-		problem,
-		redirect
-	})
+function buildDecorator(members: object) {
+	class AppDecorator extends Decorator {}
+	assign(AppDecorator.prototype, decoratorMembers(members))
+	return AppDecorator
 }
+
+const contextMembers = (app: AnyElysia) => ({
+	...app['~ext']?.decorator,
+	store: storeOf(app),
+	status,
+	problem,
+	redirect
+})
+
+export const createBaseContext = (app: AnyElysia) =>
+	buildDecorator(contextMembers(app))
 
 export function clearContextCache(app?: AnyElysia) {
-	if (app !== undefined) {
-		contextCache.delete(app)
-		return
-	}
-
-	contextCache = new WeakMap()
-	sharedEmptyDecorator = null
-	sharedEmptyContext = null
+	if (app !== undefined) contextCache.delete(app)
+	else contextCache = new WeakMap()
 }
 
-function buildEmptyContext(Base: any, headers: object | null = null) {
-	const immutableHeaders = headers !== null && Object.isFrozen(headers)
+const emptyProto = EmptyObject.prototype
 
-	class Context extends Base {
-		declare params?: Record<string, string>
-		declare headers?: Record<string, string>
-		declare qi: number
-		declare set: {
-			headers: Record<string, string>
-			status?: number | string
-			cookie?: Record<string, unknown>
+function buildEmptyContext(members: object, headers: object | null) {
+	const immutable = headers !== null && Object.isFrozen(headers)
+	const proto = create(Decorator.prototype)
+	assign(proto, decoratorMembers(members))
+
+	const makeHeaders = immutable
+		? () => headers! as Record<string, string>
+		: headers === null
+			? isBun
+				? () => create(emptyProto)
+				: () => new EmptyObject()
+			: isBun
+				? () => assign(create(emptyProto), headers)
+				: () => assign(new EmptyObject(), headers)
+
+	const makeSet = () => ({
+		headers: makeHeaders(),
+		status: undefined,
+		cookie: undefined
+	})
+
+	// Flat function ctor avoid derived class `super()` overhead in Bun AOT
+	function Context(this: any, request: Request, server?: Server | null) {
+		this.request = request
+		this.set = {
+			headers: immutable
+				? headers
+				: headers === null
+					? isBun
+						? create(emptyProto)
+						: new EmptyObject()
+					: assign(
+							isBun ? create(emptyProto) : new EmptyObject(),
+							headers
+						),
+			status: undefined,
+			cookie: undefined
 		}
-		declare rid?: string
-		declare route?: string
-		declare trace?: any[]
-		declare '~sig'?: AbortSignal
-		declare request: Request
 
-		// a parameter property compiles to a class field, which caps JSC's
-		// inline slots at 2 and spills every per-request field to a butterfly
-		constructor(request: Request) {
-			super()
-			this.request = request
+		this.server = server
+		this.path = this.qi = undefined
 
-			if (immutableHeaders)
-				this.set = {
-					headers: headers!,
-					status: undefined,
-					cookie: undefined
-				} as any
-			else
-				this.set = {
-					headers:
-						headers === null
-							? Object.create(null)
-							: Object.assign(Object.create(null), headers),
-					status: undefined,
-					cookie: undefined
-				}
+		// ! Don't reserve slots for later fields with a never-taken branch:
+		// ~0.6 us a request in a compiled binary without `aot()`
+		// ! This would be slower!!
+		// if (!request) this.params = this.query = this.body = undefined
+	}
+
+	Context.prototype = proto
+	defineProperty(proto, 'constructor', {
+		value: Context,
+		writable: true,
+		configurable: true
+	})
+
+	const leanProto = create(proto)
+	defineProperty(leanProto, 'set', {
+		configurable: true,
+		enumerable: true,
+		get(this: any) {
+			const set = makeSet()
+			defineProperty(this, 'set', {
+				value: set,
+				writable: true,
+				enumerable: true,
+				configurable: true
+			})
+			return set
+		},
+		set(this: any, value: unknown) {
+			defineProperty(this, 'set', {
+				value,
+				writable: true,
+				enumerable: true,
+				configurable: true
+			})
 		}
+	})
+
+	function LeanContext(this: any, request: Request, server?: Server | null) {
+		this.request = request
+		this.server = server
+		this.path = this.qi = undefined
+	}
+	LeanContext.prototype = leanProto
+
+	;(Context as any)['~lean'] = LeanContext
+	if (immutable) {
+		const defaultSet = {
+			headers: headers! as Record<string, string>,
+			status: undefined,
+			cookie: undefined
+		}
+		defineProperty(defaultSet, defaultSetMarker, { value: true })
+		;(Context as any)['~defaultSet'] = freeze(defaultSet)
 	}
 
 	return Context
@@ -129,7 +222,7 @@ function buildEmptyContext(Base: any, headers: object | null = null) {
 
 export function createContext(
 	app: AnyElysia
-): new (request: Request) => Context {
+): new (request: Request, server?: Server | null) => Context {
 	const cached = contextCache.get(app)
 	if (cached) return cached
 
@@ -137,18 +230,36 @@ export function createContext(
 	const adapter = app['~config']?.adapter
 	const headers =
 		ext?.headers && isNotEmpty(ext.headers)
-			? Object.assign(nullObject(), ext.headers)
+			? assign(nullObject(), ext.headers)
 			: null
 
-	if (headers && (!adapter || adapter.response.supportsDefaultHeaderSink)) {
-		Object.defineProperty(headers, defaultHeaders, { value: headers })
-		Object.freeze(headers)
+	// undici reads own keys that are not enumerable too, so off Bun the marker
+	// would be sent as a header
+	if (
+		isBun &&
+		headers &&
+		(!adapter || adapter.response.supportsDefaultHeaderSink)
+	) {
+		defineProperty(headers, defaultHeaders, { value: headers })
+		try {
+			const prebaked = new Headers(headers as any)
+			const sc = headers['set-cookie']
+			if (isArray(sc)) {
+				prebaked.delete('set-cookie')
+				for (let i = 0; i < sc.length; i++)
+					prebaked.append('set-cookie', sc[i])
+			}
+			defineProperty(headers, defaultHeaderInit, {
+				value: { headers: prebaked }
+			})
+		} catch {}
+		freeze(headers)
 	}
 
-	const context =
-		headers === null && !ext?.decorator && !ext?.store
-			? (sharedEmptyContext ??= buildEmptyContext(createBaseContext(app)))
-			: buildEmptyContext(createBaseContext(app), headers)
+	const context = buildEmptyContext(
+		contextMembers(app),
+		headers
+	) as unknown as new (request: Request) => Context
 
 	contextCache.set(app, context)
 	return context
@@ -200,8 +311,8 @@ interface ContextBase<
 	/**
 	 * Path as registered to router
 	 *
-	 * Represent a path registered to a router, not a URL.
-	 * Set only for dynamic routes; for static routes, fall back to `path`.
+	 * Represent a path registered to a router, not a URL:
+	 * `/a/` registered answers `/a`, and its route stays `/a/`.
 	 *
 	 * @example '/id/:id'
 	 */
@@ -210,6 +321,12 @@ interface ContextBase<
 	 * Per-request id, populated when `.trace(...)` is registered.
 	 */
 	rid?: string
+	/**
+	 * The incoming request
+	 *
+	 * Read what you need from it before responding: later, eg. in a timer or a
+	 * promise nobody awaits, its url and headers may be empty
+	 */
 	request: Request
 	store: Singleton['store']
 }

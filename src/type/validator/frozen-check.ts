@@ -1,5 +1,7 @@
-import type { CheckBuildResult } from '../../compile/aot'
+import { Build } from '../typebox-value'
+import type { CapturedValidator, CheckBuildResult } from '../../compile/aot'
 import { alignBuildExternals, reconstructCheck } from '../../compile/aot-emit'
+import { collectCustomErrorNodes, customErrorSchemas } from './custom-error'
 
 export function buildFrozenCheck(
 	build: CheckBuildResult | undefined,
@@ -25,4 +27,25 @@ export function buildFrozenCheck(
 		checkValue: check.value,
 		external: aligned.external.variables.length > 0
 	}
+}
+
+export function captureCustomErrors(
+	schema: unknown
+): CapturedValidator['customErrors'] | undefined {
+	const ceNodes = collectCustomErrorNodes(
+		schema as any,
+		[],
+		[],
+		new WeakSet()
+	)
+	if (!ceNodes.length) return
+
+	return customErrorSchemas(ceNodes).map((node) => {
+		try {
+			return buildFrozenCheck(
+				Build(node) as unknown as CheckBuildResult,
+				node
+			)
+		} catch {}
+	})
 }

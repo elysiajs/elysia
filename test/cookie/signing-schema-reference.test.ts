@@ -7,6 +7,7 @@ import { Compiled } from '../../src/compile/aot'
 import { Validator } from '../../src/validator'
 import { captureArtifacts } from '../../src/plugin/aot/source'
 import { evalRegistration } from '../aot/_manifest'
+import typeboxPackage from '../../node_modules/typebox/package.json'
 
 /**
  * a signing `t.Cookie` must behave like the inline form however it reaches a
@@ -245,7 +246,8 @@ async function expectSigning(app: App, declared = true) {
 	if (declared) await expect(genuine.text()).resolves.toBe('admin')
 }
 
-const ambiguous = /`\$ref` is unresolvable or ambiguous/
+const ambiguous =
+	/`\$ref` is unresolvable or ambiguous|\$(dynamic|recursive)Ref isn't supported/
 
 // exact-mirror warns about the references it can't mirror either
 const expectUnfollowable = (app: App) => {
@@ -361,6 +363,143 @@ describe('cookie signing config reached through a schema reference', () => {
 		await expectSigning(app)
 		expect((await app.handle('/')).headers.get('set-cookie')).toInclude(
 			'Max-Age=60'
+		)
+	})
+
+	// an outer t.Cookie adds to the config of the t.Cookie it wraps: replacing
+	// it drops `secrets` / `sign`, and a forged `session=admin` passes
+	const wraps: [
+		kind: string,
+		wrap: (
+			inner: Record<string, unknown>,
+			outer: Record<string, unknown>
+		) => any
+	][] = [
+		[
+			'object-level',
+			(inner, outer) =>
+				t.Cookie(
+					t.Cookie(
+						{ session: t.Optional(t.String()) },
+						{ sign: ['session'], ...inner }
+					),
+					outer
+				)
+		],
+		[
+			'per-field',
+			(inner, outer) =>
+				t.Object({
+					session: t.Cookie(
+						t.Cookie(t.Optional(t.String()), inner),
+						outer
+					)
+				})
+		]
+	]
+
+	for (const [kind, wrap] of wraps) {
+		it(`keeps the ${kind} config of a t.Cookie wrapped by another`, async () => {
+			const app = new Elysia().get(
+				'/',
+				{
+					cookie: wrap(
+						{ secrets: SECRET, httpOnly: true },
+						{ maxAge: 300 }
+					)
+				},
+				handler
+			)
+
+			await expectSigning(app)
+
+			// the wrapped attribute and the added one both apply
+			const issued = (await app.handle('/')).headers.get('set-cookie')
+			expect(issued).toInclude('HttpOnly')
+			expect(issued).toInclude('Max-Age=300')
+		})
+
+		// what the outer call sets wins instead of failing the compile
+		it(`signs a wrapped ${kind} t.Cookie with the outer secret`, async () => {
+			const wrapped = 'Prinzessin der Verurteilung'
+			const app = new Elysia().get(
+				'/',
+				{ cookie: wrap({ secrets: wrapped }, { secrets: SECRET }) },
+				handler
+			)
+
+			await expectSigning(app)
+
+			const stale = await app.handle(
+				'/',
+				withCookie(
+					`session=${encodeURIComponent(await signCookie('admin', wrapped, 'session'))}`
+				)
+			)
+			expect(stale.status).toBe(400)
+		})
+
+		it(`reads the outer legacySignature of a wrapped ${kind} t.Cookie`, async () => {
+			const legacy = withCookie(
+				`session=${encodeURIComponent(await signCookie('admin', SECRET))}`
+			)
+			const reading = (inner: boolean, outer: boolean) =>
+				new Elysia()
+					.get(
+						'/',
+						{
+							cookie: wrap(
+								{ secrets: SECRET, legacySignature: inner },
+								{ legacySignature: outer }
+							)
+						},
+						handler
+					)
+					.handle('/', legacy)
+
+			expect((await reading(false, true)).status).toBe(200)
+			expect((await reading(true, false)).status).toBe(400)
+		})
+	}
+
+	it('adds the outer `sign` names to the wrapped ones', async () => {
+		const app = new Elysia().get(
+			'/',
+			{
+				cookie: t.Cookie(
+					t.Cookie(
+						{
+							session: t.Optional(t.String()),
+							theme: t.Optional(t.String())
+						},
+						{ secrets: SECRET, sign: ['session'] }
+					),
+					{ sign: ['theme'] }
+				)
+			},
+			({ cookie }) => {
+				cookie.theme.value = 'dark'
+				return handler({ cookie })
+			}
+		)
+
+		await expectSigning(app)
+		expect((await app.handle('/')).headers.getSetCookie()).toContain(
+			`theme=${encodeURIComponent(await signCookie('dark', SECRET, 'theme'))}; Path=/`
+		)
+	})
+
+	// TypeBox rebuilds a module member from its enumerable keys: the wrapped
+	// signing has to sit in `config` itself
+	it('keeps a wrapped t.Cookie config through t.Module', async () => {
+		const module: any = t.Module({
+			Session: t.Cookie(kinds[0]![1](), { maxAge: 300 })
+		})
+		const app = new Elysia().get('/', { cookie: module.Session }, handler)
+
+		await expectSigning(app)
+		expect((await app.handle('/')).headers.get('set-cookie')).toInclude(
+			'Max-Age=300'
 		)
 	})
 
@@ -667,8 +806,8 @@ describe('cookie signing config reached through a schema reference', () => {
 				)
 		))
 
-	// `null` leaves a field unsigned, `[null]` signs without a usable key:
-	// candidates naming one each disagree
+	// `null` and `[null]` both ask a field to sign without a usable key, yet
+	// are not one `secrets`: candidates naming one each disagree
 	for (const [first, second] of [
 		[null, [null]],
 		[[null], null]
@@ -693,6 +832,62 @@ describe('cookie signing config reached through a schema reference', () => {
 
 			expect(() => app.compile()).toThrow(ambiguous)
 		})
+
+	// on the cookie object an unset `secrets` asks for nothing: it must not
+	// set a candidate apart from one without options, the app secret signs
+	it('signs through same-named schemas when one has an unset object secret', () =>
+		expectSigning(
+			new Elysia({ cookie: { secrets: SECRET, sign: ['session'] } })
+				.model({
+					Session: t.Cookie(
+						t.Object({ session: t.Optional(t.String()) }),
+						{ secrets: undefined }
+					)
+				})
+				.get(
+					'/',
+					{
+						cookie: t.Cyclic(
+							{
+								Session: t.Object({
+									session: t.Optional(t.String())
+								})
+							},
+							'Session'
+						) as any
+					},
+					handler
+				)
+		))
+
+	// on a field it asks to sign, which like `sign` adds up across
+	// candidates: the one without options can't leave the field unsigned
+	it('throws on compile for same-named schemas when one has an unset field secret', () => {
+		const app = new Elysia()
+			.model({
+				Session: t.Object({
+					session: t.Cookie(t.Optional(t.String()), {
+						secrets: undefined
+					})
+				})
+			})
+			.get(
+				'/',
+				{
+					cookie: t.Cyclic(
+						{
+							Session: t.Object({
+								session: t.Optional(t.String())
+							})
+						},
+						'Session'
+					) as any
+				},
+				handler
+			)
+
+		expect(() => app.compile()).toThrow(/`cookie.secrets`/)
+	})
 
 	// a model name is matched whole, only an `$id` by its last segment
 	it('signs through t.Ref to a model named with a path', () =>
@@ -740,7 +935,7 @@ describe('cookie signing config reached through a schema reference', () => {
 		)
 	})
 
-	// a `$ref` resolved by pointer, anchor, URL or dynamic scope reaches the
+	// a `$ref` resolved by pointer, anchor or dynamic scope reaches the
 	// signed schema only in the validator: compiling fails, not unsigned
 	const cyclic = (patch: (schema: any) => void) => () => {
 		const schema: any = t.Cyclic({ Target: kinds[0]![1]() }, 'Target')
@@ -763,7 +958,6 @@ describe('cookie signing config reached through a schema reference', () => {
 				s.$ref = '#signed'
 			})
 		],
-		['an absolute URL', cyclic((s) => (s.$ref = 'http://unknown/Target'))],
 		[
 			'a $dynamicRef',
 			cyclic((s) => {
@@ -793,19 +987,114 @@ describe('cookie signing config reached through a schema reference', () => {
 		expectUnfollowable(app)
 	})
 
-	// TypeBox matches a name against the `$id` path: `Target` reaches `http://unknown/Target` too
-	it('signs through a name matching a URL $id', () =>
-		expectSigning(
-			new Elysia().get(
+	// TypeBox matches a `$ref` against the `$id` by URL path: `Target` and
+	// `http://unknown/Target` meet up to 1.3.28, not from 1.3.29 (base
+	// `urn:typebox:root`), so every request fails validation there
+	for (const [name, patch] of [
+		[
+			'a name matching a URL $id',
+			(s: any) => (s.$defs.Target.$id = 'http://unknown/Target')
+		],
+		['an absolute URL', (s: any) => (s.$ref = 'http://unknown/Target')]
+	] as const)
+		it(`signs through ${name}`, async () => {
+			const app = new Elysia().get(
 				'/',
-				{
-					cookie: cyclic(
-						(s) => (s.$defs.Target.$id = 'http://unknown/Target')
-					)() as any
-				},
+				{ cookie: cyclic(patch)() as any },
 				handler
 			)
+			if (!Bun.semver.satisfies(typeboxPackage.version, '>=1.3.29'))
+				return expectSigning(app)
+
+			const forged = await app.handle('/', withCookie('session=admin'))
+			expect(forged.status).toBe(400)
+			await expect(forged.text()).resolves.not.toBe('admin')
+
+			const genuine = await app.handle(
+				'/',
+				withCookie(`session=${await signedAs('admin')}`)
+			)
+			expect(genuine.status).toBe(422)
+		})
+
+	// TypeBox reaches these on every version: `Target?x` is the path
+	// `Target`, `$id: ''` matches any name
+	for (const [name, patch] of [
+		[
+			'a $ref with a query',
+			(s: any) => {
+				s.$defs.Target.$id = 'Target?x'
+				s.$ref = 'Target?x'
+			}
+		],
+		['an empty $id', (s: any) => (s.$defs.Target.$id = '')]
+	] as const)
+		it(`signs through ${name}`, () =>
+			expectSigning(
+				new Elysia().get(
+					'/',
+					{ cookie: cyclic(patch)() as any },
+					handler
+				)
+			))
+
+	// every model is searched for an `$id`, data included: one that isn't a
+	// URL must not break an unrelated cookie
+	it('signs past an $id that is not a URL', () =>
+		expectSigning(
+			new Elysia()
+				.model({ Data: { const: { $id: 'http://[' } } as any })
+				.get('/', { cookie: cyclic(() => {})() as any }, handler)
 		))
+
+	// from 1.3.29 TypeBox reaches it by its text, before it throws on it
+	it('signs through a $ref naming an $id that is not a URL', () => {
+		const app = new Elysia().get(
+			'/',
+			{
+				cookie: cyclic((s) => {
+					s.$defs.Target.$id = 'http://[ x'
+					s.$ref = 'http://[ x'
+				})() as any
+			},
+			handler
+		)
+		if (Bun.semver.satisfies(typeboxPackage.version, '>=1.3.29'))
+			return expectSigning(app)
+
+		expect(() => app.compile()).toThrow('Invalid URL')
+	})
+
+	// the signed `$id`, last, is the one TypeBox picks, an unsigned one Elysia
+	// must not settle for: compiling fails, whichever TypeBox is installed
+	for (const [name, id, decoy, ref] of [
+		// `urn:typebox:root:Target` from 1.3.29, `http://x/Target` before:
+		// both are taken, even where TypeBox only follows the URL one
+		['a URN', 'urn:typebox:root:Target', 'http://x/Target', 'Target'],
+		['a query', 'Target?x', 'Target', 'Target'],
+		['an empty $id', '', 'Target', 'Target'],
+		// `a b` is `/a%20b` in a URL path, kept as is in a URN
+		['an encoded path', 'http://x/a%20b', 'urn:x:a b', 'a b'],
+		// TypeBox matches `#x` itself, not the `Target` path
+		['a fragment', '#x', 'Target', 'Target#x'],
+		// `..` is a segment of the URL path, not a name
+		['a dot segment', 'http://y/a:..', '', 'http://x/a:..']
+	])
+		it(`throws on compile for a signed $id behind ${name}`, () => {
+			const schema: any = cyclic((s) => {
+				const signed = s.$defs.Target
+				delete s.$defs.Target
+				s.$defs.Decoy = t.Object({ session: t.Optional(t.String()) })
+				s.$defs.Decoy.$id = decoy
+				s.$defs.Target = signed
+				signed.$id = id
+				s.$ref = ref
+			})()
+
+			expectUnfollowable(
+				new Elysia().get('/', { cookie: schema }, handler)
+			)
+		})
 
 	// a model is snapshotted at registration: editing it later must not turn signing off
 	it('keeps the policy a model had when it was registered', async () => {
@@ -989,6 +1278,36 @@ describe('cookie signing config reached through a schema reference', () => {
 
 		expect(() => app.compile()).toThrow(/`cookie.secrets`/)
 	})
+
+	// `secrets: process.env.COOKIE_SECRET` with the variable unset is still a
+	// field asking to sign: it must fail at boot, not accept a forged cookie
+	for (const secrets of [undefined, null]) {
+		const field = () =>
+			t.Object({
+				session: t.Cookie(t.Optional(t.String()), { secrets } as any)
+			})
+
+		it(`throws on compile for a field secret left ${secrets}`, async () => {
+			const app = () =>
+				new Elysia().get('/', { cookie: field() }, handler)
+
+			expect(() => app().compile()).toThrow(/`cookie.secrets`/)
+
+			// nor is the route served unsigned when nothing compiled it ahead
+			const forged = await app().handle('/', withCookie('session=admin'))
+			expect(forged.status).toBe(500)
+		})
+
+		// the app secret is the fallback of a signed field without its own
+		it(`signs a field secret left ${secrets} with the app secret`, () =>
+			expectSigning(
+				new Elysia({ cookie: { secrets: SECRET } }).get(
+					'/',
+					{ cookie: field() },
+					handler
+				)
+			))
+	}
 })
 
 // the async verifier, selected without a synchronous HMAC, in its own process
@@ -1249,4 +1568,28 @@ describe('AOT replay of a cookie signing config reached through a schema referen
 			expect(replayed.frozen).toBe(0)
 			await expectSigning(replayed.app)
 		})
+
+	// a field secret left unset makes the field sign with the app secret:
+	// the unsigned lane of a build without the option must not serve it
+	it('never replays an unsigned build when a field secret is left unset', async () => {
+		const app = (options: Record<string, unknown>) => () =>
+			new Elysia({ cookie: { secrets: SECRET } }).get(
+				'/',
+				{
+					cookie: t.Object({
+						session: t.Cookie(t.Optional(t.String()), options)
+					})
+				},
+				handler
+			)
+
+		const replayed = await replay(
+			app({ maxAge: 60 }),
+			app({ maxAge: 60, secrets: undefined })
+		)
+
+		expect(replayed.drifted).toBe(true)
+		expect(replayed.frozen).toBe(0)
+		await expectSigning(replayed.app)
+	})
 })

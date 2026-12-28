@@ -10,31 +10,32 @@ import {
 import type { RouteValidator } from '../../validator/route'
 import type { Validator } from '../../validator'
 
-import {
-	isAsyncFunction,
-	isAsyncLifecycle,
-	mayReturnPromise,
-	resetMayReturnPromiseCache
-} from '../utils'
-
 import type { CompiledCookieConfig } from '../../cookie/config'
 import { hasSyncHmac } from '../../cookie/utils'
 
 import type { TraceEvent } from '../../trace'
 import { inAotBuild } from '../aot'
-import {
-	frozenRootOf,
-	resolvedTraceOf,
-	traceCapabilityRequired
-} from '../../generation'
-import { JITProbe } from '../jit-probe'
+import { recordJitProbe } from '../jit-probe'
+import { defaultAdapter } from '../../adapter/constants'
 import { Reconstruct } from './reconstruct'
 
-import { isNotEmpty, type CompactBeforeHandlePrefix } from '../../utils'
+import {
+	frozenRootOf,
+	isArray,
+	isAsyncFunction,
+	isAsyncLifecycle,
+	isNotEmpty,
+	list,
+	mayReturnPromise,
+	resetMayReturnPromiseCache,
+	resolvedTraceOf,
+	traceCapabilityRequired,
+	type CompactBeforeHandlePrefix
+} from '../../utils'
 import type { AnyLocalHook, AppHook, MaybeArray } from '../../types'
 
 export interface RouteDescriptor {
-	handlerKind: 'function' | 'response' | 'promise' | 'static-value'
+	handlerKind: 'function' | 'response' | 'static-value'
 	async: boolean
 	/**
 	 * `async` only on a maybe-promise: compiled as a sync route that hands
@@ -84,29 +85,23 @@ export interface RouteDescriptor {
 // Non-serialisable artifacts the JIT still needs, bundled with the descriptor.
 export interface RouteCompileState {
 	descriptor: RouteDescriptor
-
-	vali: RouteValidator<any> | undefined
-	inference: Sucrose.Inference
-	cookieConfig: CompiledCookieConfig | undefined
-
-	beforeHandlePrefix: CompactBeforeHandlePrefix | undefined
-	traceHandlers: Function[] | undefined
-	tracePhases: ReadonlySet<TraceEvent> | null
-	hasAnyPhase: boolean
-	traceHandleOn: boolean
-}
-
-export interface DescribeRouteInput {
-	method: string
-	handler: unknown
-	root: AnyElysia
-	adapter: ElysiaAdapter
-	hook: AnyLocalHook | undefined
-	requestHooks: AppHook['request'] | undefined
-	buildValidator: () => RouteValidator<any> | undefined
-	isHandleFunction: boolean
-	isStaticResponse: boolean
-	isPromiseHandler: boolean
+	s: [
+		vali: RouteValidator<any> | undefined,
+		inference: Sucrose.Inference,
+		cookieConfig: CompiledCookieConfig | undefined,
+		// the route reads or validates cookie: it gets a jar, not only a signer
+		needsCookie: boolean,
+		// a handler or hook can write `set.cookie`: `set` effects without the
+		// response validator, recorded at AOT capture for the jar stub
+		canSetCookie: boolean,
+		// nothing reads `path`, or `request` after the response: Bun drops an
+		// unread url by then. Error hooks don't count, see `applyErrorStatus`
+		light: boolean,
+		beforeHandlePrefix: CompactBeforeHandlePrefix | undefined,
+		tracePhases: ReadonlySet<TraceEvent> | null,
+		hasAnyPhase: boolean,
+		traceHandleOn: boolean
+	]
 }
 
 // Lives here, not in base, so strip mode's descriptor stub keeps sucrose tree-shakeable
@@ -115,37 +110,27 @@ export function releaseAnalysisCaches() {
 	resetMayReturnPromiseCache()
 }
 
-// Read-only: consumers only call `.has` (`jit.ts` `phaseOn`, `descriptor.ts` `phaseOn`)
-const noTracePhases: ReadonlySet<TraceEvent> = new Set<TraceEvent>()
-
 const lifecycleMayReturnPromise = (
 	handlers: MaybeArray<Function> | undefined
-) =>
-	handlers
-		? Array.isArray(handlers)
-			? handlers.some(mayReturnPromise)
-			: mayReturnPromise(handlers)
-		: false
+) => (handlers ? list(handlers).some(mayReturnPromise) : false)
 
-const compactPrefixInference = new WeakMap<
+const compactPrefixMeta = new WeakMap<
 	CompactBeforeHandlePrefix,
-	Sucrose.Inference
+	[Sucrose.Inference, boolean]
 >()
-const compactPrefixAsync = new WeakMap<CompactBeforeHandlePrefix, boolean>()
 
-const inferCompactPrefix = (
+function analyzeCompactPrefix(
 	prefix: CompactBeforeHandlePrefix
-): Sucrose.Inference => {
-	const cached = compactPrefixInference.get(prefix)
-	if (cached) return cached
+): [Sucrose.Inference, boolean] {
+	let value = compactPrefixMeta.get(prefix)
+	if (value) return value
 
 	const pending: CompactBeforeHandlePrefix[] = []
 	let current: CompactBeforeHandlePrefix | undefined = prefix
-	let inference: Sucrose.Inference | undefined
 
 	while (current) {
-		inference = compactPrefixInference.get(current)
-		if (inference) break
+		value = compactPrefixMeta.get(current)
+		if (value) break
 
 		pending.push(current)
 		current = current.previous
@@ -153,86 +138,83 @@ const inferCompactPrefix = (
 
 	for (let i = pending.length - 1; i >= 0; i--) {
 		const item = pending[i]!
-		const added = sucrose(undefined, {
-			beforeHandle: item.added as any
-		})
-		inference = inference ? mergeInference(inference, added) : added
-		compactPrefixInference.set(item, inference)
+		const next = sucrose(undefined, { beforeHandle: item.added as any })
+		value = [
+			value ? mergeInference(value[0], next) : next,
+			value?.[1] || item.added.some(mayReturnPromise)
+		]
+		compactPrefixMeta.set(item, value)
 	}
 
-	return inference!
+	return value!
 }
 
-function compactPrefixForcesAsync(prefix: CompactBeforeHandlePrefix) {
-	const cached = compactPrefixAsync.get(prefix)
-	if (cached !== undefined) return cached
-
-	const pending: CompactBeforeHandlePrefix[] = []
-	let current: CompactBeforeHandlePrefix | undefined = prefix
-	let value = false
-
-	while (current) {
-		const previous = compactPrefixAsync.get(current)
-		if (previous !== undefined) {
-			value = previous
-			break
-		}
-
-		pending.push(current)
-		current = current.previous
-	}
-
-	for (let i = pending.length - 1; i >= 0; i--) {
-		const item = pending[i]!
-		for (let j = 0; !value && j < item.added.length; j++) {
-			const fn = item.added[j]!
-			value = mayReturnPromise(fn)
-		}
-		compactPrefixAsync.set(item, value)
-	}
-
-	return value
-}
+const pipelineHooks = [
+	'beforeHandle',
+	'transform',
+	'afterHandle',
+	'mapResponse'
+] as const
 
 const isAsyncValidator = (vali: Validator | undefined) =>
 	(vali?.isAsync ?? true) || vali?.mayReturnPromise === true
 
-export function describeRoute(input: DescribeRouteInput): RouteCompileState {
-	const {
-		method,
-		handler,
-		root,
-		adapter,
-		hook,
-		requestHooks,
-		buildValidator,
-		isHandleFunction,
-		isStaticResponse,
-		isPromiseHandler
-	} = input
-
+export function describeRoute(
+	method: string,
+	handler: unknown,
+	root: AnyElysia,
+	adapter: ElysiaAdapter,
+	hook: AnyLocalHook | undefined,
+	requestHooks: AppHook['request'] | undefined,
+	buildValidator: () => RouteValidator<any> | undefined,
+	isHandleFunction: boolean,
+	isStaticResponse: boolean
+): RouteCompileState {
 	const vali = buildValidator()
 	const beforeHandlePrefix = (hook as any)?.['~beforeHandlePrefix'] as
 		| CompactBeforeHandlePrefix
 		| undefined
+	const prefixMeta = beforeHandlePrefix
+		? analyzeCompactPrefix(beforeHandlePrefix)
+		: undefined
 
-	JITProbe.record('sucrose')
-	let inference = sucrose(handler as any, hook as Sucrose.LifeCycle)
-	if (beforeHandlePrefix)
-		inference = mergeInference(
-			inference,
-			inferCompactPrefix(beforeHandlePrefix)
+	recordJitProbe('sucrose')
+
+	const infer = (lifeCycle: Sucrose.LifeCycle | undefined) => {
+		const inferred = sucrose(handler as any, lifeCycle)
+
+		return prefixMeta ? mergeInference(inferred, prefixMeta[0]) : inferred
+	}
+
+	let inference = infer(hook as Sucrose.LifeCycle)
+	let beforeError =
+		(inference.url || inference.request || inference.set) && hook?.error
+			? infer({ ...(hook as Sucrose.LifeCycle), error: undefined })
+			: inference
+
+	// `set` reaches the route; `url`/`afterResponse`/`request` decide `~light`
+	// so the Bun native lane only skips `request.url` when `onRequest` does too
+	if (requestHooks) {
+		const req = sucrose(undefined, { request: requestHooks })
+		if (req.set) {
+			if (!inference.set) inference = { ...inference, set: true }
+			if (!beforeError.set) beforeError = { ...beforeError, set: true }
+		}
+		if (
+			(req.url && !beforeError.url) ||
+			(req.afterResponse && !beforeError.afterResponse) ||
+			(req.request && !beforeError.request)
 		)
-	// only `set` reaches the route: the rest is read before routing
-	if (
-		requestHooks &&
-		!inference.set &&
-		sucrose(undefined, { request: requestHooks }).set
-	)
-		inference = { ...inference, set: true }
+			beforeError = {
+				...beforeError,
+				url: beforeError.url || req.url,
+				afterResponse: beforeError.afterResponse || req.afterResponse,
+				request: beforeError.request || req.request
+			}
+	}
 
-	const parseLength = Array.isArray(hook?.parse) ? hook.parse.length : 0
-	const parseFirst = Array.isArray(hook?.parse) ? hook.parse[0] : hook?.parse
+	const parseLength = isArray(hook?.parse) ? hook.parse.length : 0
+	const parseFirst = isArray(hook?.parse) ? hook.parse[0] : hook?.parse
 	const hasMergeBody = !!(hook as any)?.schemas?.some((s: any) => s?.body)
 
 	const bodylessMethod = method === 'GET' || method === 'HEAD'
@@ -243,16 +225,33 @@ export function describeRoute(input: DescribeRouteInput): RouteCompileState {
 			(parseLength > 0 || inference.body) &&
 			parseFirst !== 'none')
 
+	const valiAsync = (v: Validator | undefined) => !!v && isAsyncValidator(v)
 	const bodyValiIsAsync = hasBody && isAsyncValidator(vali?.body)
-	const headersValiIsAsync = vali?.headers && isAsyncValidator(vali.headers)
-	const paramsValiIsAsync = vali?.params && isAsyncValidator(vali.params)
-	const queryValiIsAsync = vali?.query && isAsyncValidator(vali.query)
-	const cookieValiIsAsync = vali?.cookie && isAsyncValidator(vali.cookie)
+	const headersValiIsAsync = valiAsync(vali?.headers)
+	const paramsValiIsAsync = valiAsync(vali?.params)
+	const queryValiIsAsync = valiAsync(vali?.query)
+	const cookieValiIsAsync = valiAsync(vali?.cookie)
+	const anySlotAsync =
+		headersValiIsAsync ||
+		paramsValiIsAsync ||
+		queryValiIsAsync ||
+		cookieValiIsAsync
+
+	const anySlotHardAsync =
+		(!!vali?.headers && vali.headers.isAsync !== false) ||
+		(!!vali?.params && vali.params.isAsync !== false) ||
+		(!!vali?.query && vali.query.isAsync !== false) ||
+		cookieValiIsAsync
 
 	const needsCookie = !!vali?.cookie || !!inference.cookie
-	const cookieConfig = needsCookie
-		? Reconstruct.cookie(hook as any, root)
-		: undefined
+	// a hook or handler can write `set.cookie` without reading `cookie`: a
+	// signing config still signs what it writes, the route just gets no jar
+	let cookieConfig =
+		needsCookie || frozenRootOf(root)['~config']?.cookie?.sign
+			? Reconstruct.cookie(hook as any, root)
+			: undefined
+	if (!needsCookie && !cookieConfig?.hasSign) cookieConfig = undefined
+
 	const hasCookieSign = !!cookieConfig?.hasSign
 
 	const syncCookieSign = hasCookieSign && hasSyncHmac && !inAotBuild()
@@ -286,7 +285,7 @@ export function describeRoute(input: DescribeRouteInput): RouteCompileState {
 
 	const tracePhases = hasTrace
 		? traceProvider!.unionTracePhases(traceHandlers as Function[])
-		: noTracePhases
+		: null
 
 	const phaseOn = (phase: TraceEvent) =>
 		hasTrace && (tracePhases === null || tracePhases.has(phase))
@@ -307,8 +306,9 @@ export function describeRoute(input: DescribeRouteInput): RouteCompileState {
 		(hasAfterHandle ||
 			hasMapResponse ||
 			hasResponseValidator ||
-			isAsyncLifecycle(hook?.error) ||
-			lifecycleMayReturnPromise(hook?.error))
+			(isAsyncLifecycle(hook?.error)
+				? hasTrace || hasAfterResponse
+				: lifecycleMayReturnPromise(hook?.error)))
 
 	const afterResponseForcesAsync =
 		(hasStaticAfterResponse && isAsyncLifecycle(hook?.afterResponse)) ||
@@ -332,13 +332,11 @@ export function describeRoute(input: DescribeRouteInput): RouteCompileState {
 
 	const lifecycleForcesAsync =
 		!!hook &&
-		((beforeHandlePrefix
-			? compactPrefixForcesAsync(beforeHandlePrefix)
-			: false) ||
-			lifecycleMayReturnPromise(hook.beforeHandle) ||
-			lifecycleMayReturnPromise(hook.transform) ||
-			lifecycleMayReturnPromise(hook.afterHandle) ||
-			lifecycleMayReturnPromise(hook.mapResponse))
+		(!!prefixMeta?.[1] ||
+			// frozen code awaits any transform: whether the one it runs with
+			// returns a promise cannot be checked without its source
+			(!!hook.transform?.length && inAotBuild()) ||
+			pipelineHooks.some((k) => lifecycleMayReturnPromise(hook[k])))
 
 	const isAsync =
 		hasBody ||
@@ -348,12 +346,11 @@ export function describeRoute(input: DescribeRouteInput): RouteCompileState {
 		afterResponseForcesAsync ||
 		handlerResultObserved ||
 		lifecycleForcesAsync ||
-		asyncCookieSign ||
+		// the jar parses on the signer's promise; without a jar a sync route
+		// chains the signer onto its response, a cookie-free one pays no Promise
+		(asyncCookieSign && needsCookie) ||
 		responseValiAsync ||
-		headersValiIsAsync ||
-		paramsValiIsAsync ||
-		queryValiIsAsync ||
-		cookieValiIsAsync
+		anySlotAsync
 
 	const callHandlerSyncOnAsync =
 		isAsync && isHandleFunction && !handlerIsAsync
@@ -368,18 +365,15 @@ export function describeRoute(input: DescribeRouteInput): RouteCompileState {
 		!responseValiAsync &&
 		!hasTrace &&
 		!beforeHandlePrefix?.length &&
-		!bodyValiIsAsync &&
-		!headersValiIsAsync &&
-		!paramsValiIsAsync &&
-		!queryValiIsAsync &&
-		!cookieValiIsAsync &&
+		!anySlotHardAsync &&
+		(!anySlotAsync ||
+			(!hasResponseValidator &&
+				(!hasLifecycleHook ||
+					root['~config']?.abortSignal === false))) &&
 		!(
 			hook &&
-			(isAsyncLifecycle(hook.afterHandle) ||
-				isAsyncLifecycle(hook.beforeHandle) ||
-				isAsyncLifecycle(hook.transform) ||
-				isAsyncLifecycle(hook.mapResponse) ||
-				isAsyncLifecycle(hook.error))
+			(isAsyncLifecycle(hook.error) ||
+				pipelineHooks.some((k) => isAsyncLifecycle(hook[k])))
 		)
 
 	const syncErrorHook = hasErrorHook && !isAsync && !hasTrace
@@ -390,21 +384,28 @@ export function describeRoute(input: DescribeRouteInput): RouteCompileState {
 		? 'function'
 		: isStaticResponse
 			? 'response'
-			: isPromiseHandler
-				? 'promise'
-				: 'static-value'
+			: 'static-value'
 
-	const hasSetEffects =
+	const writesSet =
 		inference.cookie ||
-		inference.set ||
+		beforeError.set ||
 		needsCookie ||
 		hasAfterResponse ||
-		hasErrorHook ||
-		hasResponseValidator ||
 		hasTrace
+
+	const hasSetEffects = writesSet || hasResponseValidator
+	const canSetCookie =
+		writesSet ||
+		hasErrorHook ||
+		hasBeforeHandle ||
+		!!hook?.transform?.length ||
+		!!(hook as any)?.['~deriveEntries']?.length ||
+		adapter.response !== defaultAdapter.response
+
 	const hasDefaultHeaders = isNotEmpty(frozenRootOf(root)['~ext']?.headers)
 	const hasDefaultHeaderSink =
 		hasDefaultHeaders && !!adapter.response.supportsDefaultHeaderSink
+
 	const responseMode: RouteDescriptor['responseMode'] = hasDefaultHeaderSink
 		? hasSetEffects
 			? 'set-with-default-headers'
@@ -451,15 +452,20 @@ export function describeRoute(input: DescribeRouteInput): RouteCompileState {
 
 	return {
 		descriptor,
-
-		vali,
-		inference,
-		cookieConfig,
-
-		beforeHandlePrefix,
-		traceHandlers,
-		tracePhases,
-		hasAnyPhase,
-		traceHandleOn
+		s: [
+			vali,
+			inference,
+			cookieConfig,
+			needsCookie,
+			canSetCookie,
+			!beforeError.url &&
+				!beforeError.afterResponse &&
+				// any hook may have kept it for `afterResponse`
+				!(beforeError.request && hasStaticAfterResponse),
+			beforeHandlePrefix,
+			tracePhases,
+			hasAnyPhase,
+			traceHandleOn
+		]
 	}
 }

@@ -1,8 +1,25 @@
-import { Decode, Refine } from './typebox-type'
+import { Decode, Refine, mutableTypes } from './typebox-type'
 
 import { ELYSIA_TYPES } from './constants'
-import { nullObject, evictOldestHalf } from '../utils'
-import { cloneNode, coerceLeafCache, pureRefine } from './shared'
+import {
+	create,
+	defineProperty,
+	evictOldestHalf,
+	freeze,
+	getOwnPropertyDescriptor,
+	getPrototypeOf,
+	isArray,
+	isFn,
+	isStr,
+	nullObject
+} from '../utils'
+import {
+	cloneNode,
+	coerceLeafCache,
+	ownNames,
+	pureRefine,
+	touchCache
+} from './shared'
 
 import { Numeric } from './elysia/numeric'
 import { BooleanString } from './elysia/boolean-string'
@@ -17,32 +34,28 @@ export function carryRefine(original: any, leaf: any) {
 	const refine = original?.['~refine']
 	if (!refine) return leaf
 
-	const value = leaf.anyOf[0]
-	const codec = leaf.anyOf[1]['~codec']
+	const [value, str] = leaf.anyOf
 	const decoded = (input: unknown) =>
-		typeof input === 'string' &&
-		value.const !== input &&
-		!value.enum?.includes(input)
-			? codec.decode(input)
+		isStr(input) && value.const !== input && !value.enum?.includes(input)
+			? str['~codec'].decode(input)
 			: input
 
 	const own: any[] = leaf['~refine'] ?? []
 	// a coerced number's range, the only refine a leaf carries
 	const range = own[0]
 
-	return Object.defineProperty(cloneNode(leaf, leaf), '~refine', {
+	return defineProperty(cloneNode(leaf, leaf), '~refine', {
 		value: [
 			// the leaf's own range check stays; copied, as the leaf is shared
 			// and a validator wraps the checks of an impure refine group
-			...own.map((refinement) => ({ ...refinement })),
-			...refine.map((refinement: any) => ({
-				...refinement,
+			...own.map((r) => ({ ...r })),
+			...refine.map((r: any) => ({
+				...r,
 				// a validator may run every check of the group, but as in a
 				// body schema, a user refine never sees a value out of range
-				check: (value: unknown) =>
-					(range && !range.check(value)) ||
-					refinement.check(decoded(value)),
-				error: (value: unknown) => refinement.error(decoded(value))
+				check: (v: unknown) =>
+					(range && !range.check(v)) || r.check(decoded(v)),
+				error: (v: unknown) => r.error(decoded(v))
 			}))
 		]
 	})
@@ -53,7 +66,7 @@ export function carryCodec(original: any, leaf: any) {
 	if (!codec) return leaf
 
 	const withDecode = (branch: any, decode: (value: any) => unknown) =>
-		Object.defineProperty(cloneNode(branch, branch), '~codec', {
+		defineProperty(cloneNode(branch, branch), '~codec', {
 			value: { decode, encode: codec.encode }
 		})
 
@@ -70,24 +83,24 @@ export function carryCodec(original: any, leaf: any) {
 	return out
 }
 
-export const acceptsEmpty = (node: any) =>
-	(node.type === 'string' &&
-		node.minLength === undefined &&
-		node.pattern === undefined &&
-		node.format === undefined &&
-		node.const === undefined &&
-		node.enum === undefined &&
-		!node['~refine'] &&
-		!node['~codec']) ||
-	node.const === '' ||
-	!!node.enum?.includes('') ||
-	!!node.anyOf?.some(acceptsEmpty)
+export const acceptsEmpty = (n: any) =>
+	(n.type === 'string' &&
+		n.minLength === undefined &&
+		n.pattern === undefined &&
+		n.format === undefined &&
+		n.const === undefined &&
+		n.enum === undefined &&
+		!n['~refine'] &&
+		!n['~codec']) ||
+	n.const === '' ||
+	!!n.enum?.includes('') ||
+	!!n.anyOf?.some(acceptsEmpty)
 
 // t.MaybeEmpty in a string slot (query, headers, params, form): `?m=` is the
 // empty value, decoded to `undefined` like an absent key
 let emptyString: any
 export const emptyAsUndefined = () =>
-	(emptyString ??= Object.freeze(
+	(emptyString ??= freeze(
 		pureRefine(
 			Decode(
 				Refine(
@@ -104,13 +117,10 @@ export const emptyAsUndefined = () =>
 // node itself, or its string form decoded back to the value
 export function constString(original: any) {
 	// registered for Literal / Enum / UnionEnum only: one of the two is set
-	const values: unknown[] =
-		'const' in original ? [original.const] : original.enum
-
+	const isConst = 'const' in original
 	const map = new Map<string, unknown>()
-	for (const value of values)
-		if (typeof value === 'number' || typeof value === 'boolean')
-			map.set(value + '', value)
+	for (const v of isConst ? [original.const] : original.enum)
+		if (typeof v === 'number' || typeof v === 'boolean') map.set(v + '', v)
 
 	if (!map.size) return null
 
@@ -122,31 +132,40 @@ export function constString(original: any) {
 				Decode(
 					Refine(
 						StringType(),
-						(value) => map.has(value),
+						(v) => map.has(v),
 						() =>
-							'const' in original
+							isConst
 								? 'must be equal to constant'
 								: 'must be equal to one of the allowed values'
 					),
-					(value) => map.get(value)
+					(v) => map.get(v)
 				)
 			)
 		])
 	)
 }
 
-export const COERCE_LEAF_CTOR = {
-	[ELYSIA_TYPES.Numeric]: Numeric,
-	[ELYSIA_TYPES.Integer]: IntegerString,
-	[ELYSIA_TYPES.BooleanString]: BooleanString,
-	// from the captured `const` / `enum`
-	[ELYSIA_TYPES.ConstString]: constString
-} as const
+export function getCoerceLeafCtor(
+	ely: number
+): ((options?: any) => any) | undefined {
+	switch (ely) {
+		case ELYSIA_TYPES.Numeric:
+			return Numeric
+		case ELYSIA_TYPES.Integer:
+			return IntegerString
+		case ELYSIA_TYPES.BooleanString:
+			return BooleanString
+		// from the captured `const` / `enum`
+		case ELYSIA_TYPES.ConstString:
+			return constString
+	}
+}
 
 export interface CoerceLeaf {
 	// `~elyTyp` of the primitive coercion
 	e: number
-	// constraints bag passed to the leaf constructor (own-enumerable, minus `type`)
+	// constraints bag passed to the leaf constructor (own-enumerable, minus
+	// `type` and cookie `config`: the signing secrets never enter the plan)
 	c?: Record<string, unknown>
 	// `~optional` marker to re-attach (coercion preserves it; the shared leaf can't)
 	o?: unknown
@@ -183,15 +202,14 @@ export const isCoerceObjStr = (x: CoerceNode): x is CoerceObjStr =>
 	typeof (x as CoerceObjStr).os === 'number'
 
 export const isCoerceUnion = (x: CoerceNode): x is CoerceUnion =>
-	Array.isArray((x as CoerceUnion).u)
+	isArray((x as CoerceUnion).u)
 
 /** Rebuilds an ObjectString/ArrayString coercion site (see `coerce.ts`). */
 export type RebuildObjStr = (original: any, site: CoerceObjStr) => any
 
 const icPlaceholder = () => {
 	throw new Error(
-		'[elysia] ObjectString/ArrayString shape placeholder was not' +
-			' reconstructed. missing inner-codec (ic) entry'
+		'[elysia] Missing inner-codec (ic) entry for Object/ArrayString'
 	)
 }
 
@@ -214,19 +232,21 @@ const rebuildObjStrShape: RebuildObjStr = (original, site) => {
 
 	// as coerce.ts `keepHidden`: the refine lives on the inner node
 	if (original['~refine'])
-		Object.defineProperty(inner, '~refine', { value: original['~refine'] })
+		defineProperty(inner, '~refine', { value: original['~refine'] })
 
 	const node = elyType(
 		isObject ? ELYSIA_TYPES.ObjectString : ELYSIA_TYPES.ArrayString,
 		Union(
 			[
 				inner,
-				Decode(
-					Refine(StringType(), icPlaceholder, () =>
-						isObject ? 'must be an object' : 'must be an array'
-					),
-					// one per node, the build gave each site its own `decode`
-					() => icPlaceholder()
+				mutableTypes(() =>
+					Decode(
+						Refine(StringType(), icPlaceholder, () =>
+							isObject ? 'must be an object' : 'must be an array'
+						),
+						// one per node, the build gave each site its own `decode`
+						() => icPlaceholder()
+					)
 				)
 			],
 			meta
@@ -234,7 +254,7 @@ const rebuildObjStrShape: RebuildObjStr = (original, site) => {
 	)
 
 	if ('o' in site)
-		return Object.defineProperty(node, '~optional', {
+		return defineProperty(node, '~optional', {
 			value: site.o,
 			enumerable: false
 		})
@@ -268,25 +288,32 @@ function rebuildCoerceNode<T>(
 	if (isCoerceLeaf(node)) {
 		const key = node.e + (node.c ? JSON.stringify(node.c) : '')
 
+		// cookie `config` and a function `error` are never in the plan: read
+		// from the live node, and built per use as the key can't tell two apart
+		let bag = node.c
+		if (
+			original &&
+			Object.prototype.propertyIsEnumerable.call(original, 'config')
+		)
+			bag = { ...bag, config: (original as any).config }
+
+		const error = (original as any)?.error
+		if (isFn(error)) bag = { ...bag, error }
+
+		const ctor = getCoerceLeafCtor(node.e)!
 		let leaf: any
-		if (seen.has(key)) {
-			// @ts-expect-error
-			leaf = COERCE_LEAF_CTOR[node.e]!(node.c)
-		} else {
+		if (bag !== node.c || seen.has(key)) leaf = ctor(bag)
+		else {
 			seen.add(key)
 			leaf = coerceLeafCache.get(key)
 			if (leaf === undefined) {
-				// @ts-expect-error
-				leaf = COERCE_LEAF_CTOR[node.e]!(node.c)
+				leaf = ctor(node.c)
 
 				if (coerceLeafCache.size >= COERCE_LEAF_CACHE_LIMIT)
 					evictOldestHalf(coerceLeafCache)
 
 				coerceLeafCache.set(key, leaf)
-			} else if (coerceLeafCache.size >= COERCE_LEAF_CACHE_LIMIT) {
-				coerceLeafCache.delete(key)
-				coerceLeafCache.set(key, leaf)
-			}
+			} else touchCache(coerceLeafCache, key, leaf, COERCE_LEAF_CACHE_LIMIT)
 		}
 
 		// per use, the cached leaf is shared
@@ -294,7 +321,7 @@ function rebuildCoerceNode<T>(
 
 		// per-use `~optional` wrapper (don't mutate the shared frozen leaf)
 		if ('o' in node)
-			return Object.defineProperty(Object.create(leaf), '~optional', {
+			return defineProperty(create(leaf), '~optional', {
 				value: node.o,
 				enumerable: false
 			})
@@ -312,13 +339,13 @@ function rebuildCoerceNode<T>(
 // clone `original` preserving prototype + non-enumerable markers
 // (`~kind`, `~optional`, `~elyTyp`, ...)
 function cloneSchemaNode(original: any) {
-	const out = Object.create(Object.getPrototypeOf(original))
+	const out = create(getPrototypeOf(original))
 
 	for (const k in original) out[k] = original[k]
 
-	for (const s of Object.getOwnPropertyNames(original)) {
-		const d = Object.getOwnPropertyDescriptor(original, s)!
-		if (!d.enumerable) Object.defineProperty(out, s, d)
+	for (const s of ownNames(original)) {
+		const d = getOwnPropertyDescriptor(original, s)!
+		if (!d.enumerable) defineProperty(out, s, d)
 	}
 
 	return out

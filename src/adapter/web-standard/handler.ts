@@ -5,18 +5,32 @@ import {
 	handleSet,
 	hget,
 	hput,
-	materializeSetHeaders
+	isImmutableFileStatus,
+	isNullBodyStatus,
+	materializeSetHeaders,
+	toWebBody
 } from '../utils'
 
-import { isBun } from '../../universal/constants'
 import { isProduction } from '../../universal/is-production'
-import { ElysiaFile } from '../../universal/file'
+import type { ElysiaFile } from '../../universal/file'
+import {
+	defaultHeaderInit,
+	defaultHeaders,
+	defaultSetMarker,
+	isBun,
+	isElysiaFile
+} from '../../constants'
 import { Cookie } from '../../cookie/cookie'
 import {
-	formToFormData,
-	isElysiaForm,
+	dropBody,
+	ELYSIA_TO_FORM_DATA,
+	EmptyObject,
+	entries,
+	getPrototypeOf,
+	isArray,
 	isNotEmpty,
-	nullObject
+	isThenable,
+	list
 } from '../../utils'
 import {
 	ElysiaStatus,
@@ -24,7 +38,6 @@ import {
 	PROBLEM_JSON
 } from '../../error'
 
-import { defaultHeaders } from '../default-headers'
 import type { Context } from '../../context'
 import type { MaybePromise } from '../../types'
 
@@ -35,31 +48,24 @@ const textPlainInit = {
 function handleElysiaFile(
 	file: ElysiaFile,
 	set: Context['set'] = {
-		headers: nullObject()
+		headers: new EmptyObject()
 	},
 	request?: Request
 ) {
 	const contentType = file.type
 
 	const headers = materializeSetHeaders(set)
-	// unknown extension: keep the user's or the runtime's content-type
+	// unknown extension: keep the runtime's content-type
 	if (contentType !== 'application/octet-stream')
-		hput(headers, 'content-type', contentType)
+		hput(headers, 'content-type', contentType, 1)
 
 	const stats = file.stats
 	if (stats)
 		return stats.then((stat) => {
 			const size = stat.size as number
 
-			if (
-				size !== undefined &&
-				set.status !== 206 &&
-				set.status !== 304 &&
-				set.status !== 412 &&
-				set.status !== 416
-			) {
+			if (size !== undefined && !isImmutableFileStatus(set.status))
 				hput(headers, 'content-length', size)
-			}
 
 			return handleFile(file, set, request, size)
 		}) as any
@@ -67,59 +73,101 @@ function handleElysiaFile(
 	return handleFile(file.value as any, set, request)
 }
 
-function responseTag(response: unknown) {
-	// typeof first: Object.getPrototypeOf on a string primitive is slow
-	if (typeof response === 'string') return 'String'
-	if (response == null) return
+// undici fills a FormData body from a loop that a cancel can't stop, and its
+// next chunk then throws outside any promise
+function handleForm(form: FormData, set?: Context['set']): Response {
+	if (isBun) return new Response(form, set as ResponseInit)
 
-	const constructor = Object.getPrototypeOf(response)?.constructor
-	// a generator's `constructor` is non-callable and already reaches `mapFallback`
-	if (typeof constructor !== 'function')
-		// @ts-expect-error
-		return typeof response.next === 'function' ? '' : undefined
+	const multipart = new Response(form)
 
-	return constructor.name
+	return multipart.blob().then((blob) => {
+		set ??= { headers: new EmptyObject() }
+		// a Blob lowercases its type, and a boundary is case-sensitive
+		hput(
+			materializeSetHeaders(set),
+			'content-type',
+			multipart.headers.get('content-type'),
+			1
+		)
+
+		return new Response(blob, set as ResponseInit)
+	}) as any
 }
 
-function mapResponseWithSet(
+// a plain object or array, which needs no lookup by class name
+const isPlainJSON = (value: any, proto: unknown) =>
+	proto === Array.prototype ||
+	((proto === Object.prototype ||
+		proto === EmptyObject.prototype ||
+		proto === null) &&
+		typeof value.next !== 'function')
+
+const textHeaders = isBun ? undefined : textPlainInit
+
+function mapByTag(
 	response: unknown,
-	set: Context['set'],
-	request?: Request,
-	owned?: boolean
+	set: Context['set'] | undefined,
+	request: Request | undefined,
+	owned: boolean | undefined,
+	hasSet: boolean
 ): Response {
-	handleSet(set)
-	const headers = set.headers
+	const activeSet = hasSet ? set : undefined
 
-	// A body with a null-body status is a TypeError per the Fetch spec (Node,
-	// Deno, workerd); only Bun accepts it. Serve what the status allows
-	// instead of a 500, a returned `status()` carries its own status
-	if (
-		!isBun &&
-		(set.status === 204 || set.status === 304 || set.status === 205) &&
-		!(response instanceof Response) &&
-		!(response instanceof ElysiaStatus)
-	)
-		return new Response(null, set as ResponseInit)
+	const type = typeof response
+	if (type === 'string') {
+		if (!hasSet)
+			return isBun
+				? new Response(response as string)
+				: new Response(response as string, textHeaders)
 
-	switch (responseTag(response)) {
-		case 'String':
-			if (!isBun && !hget(headers, 'content-type'))
-				hput(materializeSetHeaders(set), 'content-type', 'text/plain')
+		if (!isBun && !hget(set!.headers, 'content-type'))
+			hput(materializeSetHeaders(set!), 'content-type', 'text/plain')
 
-			return new Response(response as string, set as ResponseInit)
+		// a literal here costs no allocation under Bun AOT
+		return new Response(response as string, {
+			status: set!.status as number,
+			statusText: (set as ResponseInit).statusText,
+			headers: set!.headers as any
+		})
+	}
 
-		case 'Array':
-			return Response.json(response, set as ResponseInit)
+	if (response == null)
+		return hasSet
+			? new Response(null, set as ResponseInit)
+			: new Response('')
 
+	if (type === 'number' || type === 'boolean')
+		return hasSet
+			? new Response(
+					(response as number | boolean) + '',
+					set as ResponseInit
+				)
+			: new Response((response as number | boolean) + '')
+
+	const proto = getPrototypeOf(response)
+	if (isPlainJSON(response, proto))
+		return hasSet
+			? Response.json(response, set as ResponseInit)
+			: Response.json(response)
+
+	const ctor = proto?.constructor
+	switch (
+		typeof ctor === 'function'
+			? ctor.name
+			: typeof (response as any).next === 'function'
+				? ''
+				: undefined
+	) {
 		case 'ElysiaForm':
-			return new Response(
-				formToFormData(response as Record<string, unknown>),
-				set as ResponseInit
-			)
+			if (typeof (response as any)[ELYSIA_TO_FORM_DATA] === 'function')
+				return handleForm(
+					(response as any)[ELYSIA_TO_FORM_DATA](),
+					activeSet
+				)
+			break
 
 		case 'Object':
-			// @ts-expect-error
-			if (typeof response?.next === 'function')
+			if (typeof (response as any)?.next === 'function')
 				return handleStream(
 					response as any,
 					set,
@@ -128,18 +176,14 @@ function mapResponseWithSet(
 					owned
 				) as any
 
-			return Response.json(response, set as ResponseInit)
-
-		case 'Number':
-		case 'Boolean':
-			return new Response(response + '', set as ResponseInit)
+			return Response.json(response, activeSet as ResponseInit)
 
 		case 'ElysiaFile':
-			return handleElysiaFile(response as ElysiaFile, set, request)
+			return handleElysiaFile(response as ElysiaFile, activeSet, request)
 
 		case 'File':
 		case 'Blob':
-			return handleFile(response as Blob, set, request)
+			return handleFile(response as Blob, activeSet, request)
 
 		case 'ElysiaStatus':
 			return withStatus(
@@ -149,36 +193,68 @@ function mapResponseWithSet(
 				owned
 			)
 
+		case 'Array':
 		case undefined:
-			return response
-				? Response.json(response, set as ResponseInit)
-				: new Response(null, set as ResponseInit)
+			return Response.json(response, activeSet as ResponseInit)
 
 		case 'Response':
-			return handleResponse(response as Response, set, request, owned)
+			return hasSet || owned
+				? handleResponse(
+						response as Response,
+						activeSet,
+						request,
+						owned
+					)
+				: (response as Response)
 
 		case 'Error':
-			return errorToResponse(response as Error, set, request, owned)
+			return errorToResponse(response as Error, activeSet, request, owned)
 
 		case 'Promise':
 			return (response as Promise<any>).then((x) =>
-				mapResponseWithSet(x, set, request, owned)
+				remap(x, set, request, owned, hasSet)
 			) as any
 
+		// ? Maybe response or Blob
 		case 'Function':
-			return mapResponseWithSet(
-				(response as Function)(),
-				set,
-				request,
-				owned
-			)
+		case 'AsyncFunction':
+		case 'GeneratorFunction':
+		case 'AsyncGeneratorFunction':
+			return remap((response as Function)(), set, request, owned, hasSet)
 
 		case 'FormData':
-			return new Response(response as FormData, set as ResponseInit)
-
-		default:
-			return mapFallback(response, set, request, owned) as Response
+			return handleForm(response as FormData, activeSet)
 	}
+
+	return mapFallback(response, set, request, owned, hasSet) as Response
+}
+
+function mapResponseWithSet(
+	response: unknown,
+	set: Context['set'],
+	request?: Request,
+	owned?: boolean
+): Response {
+	if ((set as any)[defaultSetMarker])
+		set = { headers: set.headers, status: undefined, cookie: undefined }
+
+	handleSet(set)
+
+	// A body with a null-body status is a TypeError per the Fetch spec (Node,
+	// Deno, workerd); only Bun accepts it. Serve what the status allows
+	// instead of a 500, a returned `status()` carries its own status
+	if (
+		!isBun &&
+		isNullBodyStatus(set.status) &&
+		!(response instanceof Response) &&
+		!(response instanceof ElysiaStatus)
+	) {
+		dropBody(response)
+
+		return new Response(null, set as ResponseInit)
+	}
+
+	return mapByTag(response, set, request, owned, true)
 }
 
 function withStatus(
@@ -187,33 +263,56 @@ function withStatus(
 	request?: Request,
 	owned?: boolean
 ) {
-	if (set) set.status = response.status
-	else
-		set = {
-			status: response.status,
-			headers: nullObject()
-		} as Context['set']
+	// each member read once and in this order, as the slow lane reads them
+	const status = response.status
+	const extra = response.headers
+	const body = response.response
 
-	if (response.headers) {
-		const headers = materializeSetHeaders(set)
-		for (const [key, value] of Object.entries(response.headers))
-			if (key.toLowerCase() !== 'set-cookie') hput(headers, key, value)
-			else if (headers instanceof Headers)
-				for (const cookie of ([] as string[]).concat(value))
-					headers.append(key, cookie)
-			else if (headers['set-cookie'])
-				headers['set-cookie'] = ([] as string[]).concat(
-					headers['set-cookie'],
-					value
-				)
-			else headers['set-cookie'] = value
+	if (!set && isBun && !extra) {
+		// Bun: a bare string, plain object, or array needs no header record
+		if (typeof body === 'string') return new Response(body, { status })
+		if (
+			body !== null &&
+			typeof body === 'object' &&
+			isPlainJSON(body, getPrototypeOf(body))
+		)
+			return Response.json(body, { status })
 	}
 
-	return mapResponseWithSet(response.response, set, request, owned)
+	if (set) set.status = status
+	else set = { status, headers: new EmptyObject() } as Context['set']
+
+	if (extra) {
+		const headers = materializeSetHeaders(set)
+		for (const [key, value] of entries(extra)) {
+			const k = key.toLowerCase()
+			if (k !== 'set-cookie') hput(headers, k, value)
+			else if (headers instanceof Headers)
+				for (const cookie of list(value)) headers.append(key, cookie)
+			else
+				headers['set-cookie'] = headers['set-cookie']
+					? list(headers['set-cookie']).concat(value)
+					: value
+		}
+	}
+
+	return mapResponseWithSet(body, set, request, owned)
 }
 
-// Keep this constant so production builds can remove the check.
-const checkRemovedSetRedirect = !isProduction()
+function mapFast(response: unknown, init?: ResponseInit) {
+	if (typeof response === 'string')
+		return init !== undefined
+			? new Response(response, init)
+			: new Response(response)
+	if (
+		response !== null &&
+		typeof response === 'object' &&
+		isPlainJSON(response, getPrototypeOf(response))
+	)
+		return init !== undefined
+			? Response.json(response, init)
+			: Response.json(response)
+}
 
 export function mapResponse(
 	response: unknown,
@@ -221,11 +320,7 @@ export function mapResponse(
 	request?: Request,
 	owned?: boolean
 ): Response {
-	if (
-		checkRemovedSetRedirect &&
-		Object.hasOwn(set, 'redirect') &&
-		!isProduction()
-	) {
+	if (Object.hasOwn(set, 'redirect') && !isProduction()) {
 		delete (set as any).redirect
 		throw new Error(
 			'[Elysia] set.redirect was removed in 2.0 — return redirect(url) instead'
@@ -233,6 +328,23 @@ export function mapResponse(
 	}
 
 	const headers = set.headers
+	if (isBun && !set.cookie && (headers as any)[defaultHeaders] === headers) {
+		const status = set.status
+		const init = (headers as any)[defaultHeaderInit]
+		if (
+			init !== undefined &&
+			(status === undefined || typeof status === 'number')
+		) {
+			const res = mapFast(
+				response,
+				status === undefined ? init : { status, headers: init.headers }
+			)
+			if (res !== undefined) return res
+		}
+
+		return mapResponseWithSet(response, set, request, owned)
+	}
+
 	if (
 		set.status !== undefined ||
 		set.cookie ||
@@ -241,113 +353,33 @@ export function mapResponse(
 	)
 		return mapResponseWithSet(response, set, request, owned)
 
-	if (response instanceof ElysiaStatus)
-		return withStatus(response, set, request, owned)
+	if (typeof response === 'string')
+		return isBun
+			? new Response(response)
+			: new Response(response, textHeaders)
 
-	if (response instanceof Response)
-		return owned
-			? handleResponse(response, undefined, request, true)
-			: response
-
-	if (response instanceof Promise)
-		return (response as Promise<any>).then((x) =>
-			mapResponse(x, set, request, owned)
-		) as any
-
-	// Stream response defers a 'set' API, assume that it may include 'set'
-	if (
-		// @ts-expect-error
-		typeof response?.next === 'function' ||
-		response instanceof ReadableStream
-	)
-		return handleStream(
-			response as any,
-			set,
-			request,
-			undefined,
-			owned
-		) as any
-
-	return mapCompactResponse(response, request, owned)
+	return mapByTag(response, set, request, owned, false)
 }
-
-const textHeaders = isBun ? undefined : textPlainInit
 
 export function mapCompactResponse(
 	response: unknown,
 	request?: Request,
 	owned?: boolean
 ): Response {
-	switch (responseTag(response)) {
-		case 'String':
-			return new Response(response as string, textHeaders)
+	if (typeof response === 'string')
+		return isBun
+			? new Response(response)
+			: new Response(response, textHeaders)
 
-		case 'Array':
-			return Response.json(response)
+	if (
+		response !== null &&
+		typeof response === 'object' &&
+		getPrototypeOf(response) === Object.prototype &&
+		typeof (response as any).next !== 'function'
+	)
+		return Response.json(response)
 
-		case 'ElysiaForm':
-			return new Response(
-				formToFormData(response as Record<string, unknown>)
-			)
-
-		case 'Object':
-			// @ts-expect-error
-			if (typeof response?.next === 'function')
-				return handleStream(
-					response as any,
-					undefined,
-					request,
-					undefined,
-					owned
-				) as any
-
-			return Response.json(response)
-
-		case 'Number':
-		case 'Boolean':
-			return new Response(response + '')
-
-		case 'ElysiaFile':
-			return handleElysiaFile(response as ElysiaFile, undefined, request)
-
-		case 'File':
-		case 'Blob':
-			return handleFile(response as File, undefined, request)
-
-		case 'ElysiaStatus':
-			return withStatus(
-				response as ElysiaStatus<200>,
-				undefined,
-				request,
-				owned
-			)
-
-		case undefined:
-			return response ? Response.json(response) : new Response('')
-
-		case 'Response':
-			return owned
-				? handleResponse(response as Response, undefined, request, true)
-				: (response as Response)
-
-		case 'Error':
-			return errorToResponse(response as Error, undefined, request, owned)
-
-		case 'Promise':
-			return (response as any as Promise<unknown>).then((x) =>
-				mapCompactResponse(x, request, owned)
-			) as any
-
-		// ? Maybe response or Blob
-		case 'Function':
-			return mapCompactResponse((response as Function)(), request, owned)
-
-		case 'FormData':
-			return new Response(response as FormData)
-
-		default:
-			return mapFallback(response, undefined, request, owned) as Response
-	}
+	return mapByTag(response, undefined, request, owned, false)
 }
 
 export function errorToResponse(
@@ -357,7 +389,8 @@ export function errorToResponse(
 	owned = false
 ) {
 	if (error?.toResponse) {
-		const targetSet = set ?? ({ headers: nullObject() } as Context['set'])
+		const targetSet =
+			set ?? ({ headers: new EmptyObject() } as Context['set'])
 
 		const apply = (resolved: unknown) => {
 			if (resolved instanceof Response) targetSet.status = resolved.status
@@ -366,8 +399,9 @@ export function errorToResponse(
 
 		const raw = error.toResponse()
 
-		// @ts-ignore
-		return typeof raw?.then === 'function' ? raw.then(apply) : apply(raw)
+		return (
+			isThenable(raw) ? Promise.resolve(raw).then(apply) : apply(raw)
+		) as Response
 	}
 
 	const status =
@@ -376,7 +410,7 @@ export function errorToResponse(
 	const body = internalServerErrorBody(error)
 	body.status = status
 
-	const headers = set ? materializeSetHeaders(set) : nullObject()
+	const headers = set ? materializeSetHeaders(set) : new EmptyObject()
 	hput(headers, 'content-type', PROBLEM_JSON)
 
 	return new Response(JSON.stringify(body), { status, headers })
@@ -386,26 +420,32 @@ function mapFallback(
 	response: unknown,
 	set?: Context['set'],
 	request?: Request,
-	owned = false
+	owned = false,
+	hasSet = false
 ): Response | undefined {
+	const activeSet = hasSet ? set : undefined
+
 	// recheck Response, Promise, Error because some library may extends Response
 	if (response instanceof Response)
-		return handleResponse(response, set, request, owned)
+		return hasSet || owned
+			? handleResponse(response, activeSet, request, owned)
+			: response
 
 	if (response instanceof Error)
-		return errorToResponse(response as Error, set, request, owned)
+		return errorToResponse(response as Error, activeSet, request, owned)
 
 	if (response instanceof ElysiaStatus)
 		return withStatus(response, set, request, owned)
 
-	if (response instanceof ElysiaFile)
-		return handleElysiaFile(response as ElysiaFile, set, request)
+	if (isElysiaFile(response))
+		return handleElysiaFile(response, activeSet, request)
 
-	if (isElysiaForm(response))
-		return new Response(
-			formToFormData(response as Record<string, unknown>),
-			set as ResponseInit
-		)
+	if (
+		typeof response === 'object' &&
+		response !== null &&
+		typeof (response as any)[ELYSIA_TO_FORM_DATA] === 'function'
+	)
+		return handleForm((response as any)[ELYSIA_TO_FORM_DATA](), activeSet)
 
 	if (
 		// @ts-expect-error
@@ -420,35 +460,36 @@ function mapFallback(
 			owned
 		) as any
 
-	if (typeof (response as Promise<unknown>)?.then === 'function')
-		return (response as Promise<unknown>).then((x) =>
-			remap(x, set, request, owned)
-		) as any
+	const next = (x: unknown) => remap(x, set, request, owned, hasSet)
+
+	if (isThenable(response)) return Promise.resolve(response).then(next) as any
 
 	// custom class with an array-like value
 	// eg. Bun.sql`` result
-	if (Array.isArray(response))
-		return Response.json(response, set as ResponseInit) as any
+	if (isArray(response))
+		return Response.json(response, activeSet as ResponseInit) as any
 
 	// @ts-expect-error
 	if (typeof response?.toResponse === 'function')
-		return remap((response as any).toResponse(), set, request, owned)
+		return next((response as any).toResponse())
 
-	if (responseTag(response) === 'Cookie' && Cookie.isCookie(response))
-		return remap((response as any).value, set, request, owned)
+	if (Cookie.isCookie(response)) return next(response.value)
 
-	return new Response(response as any, set as ResponseInit)
+	return new Response(toWebBody(response), activeSet as ResponseInit)
 }
 
 function remap(
 	response: unknown,
 	set: Context['set'] | undefined,
 	request?: Request,
-	owned?: boolean
+	owned?: boolean,
+	hasSet?: boolean
 ) {
-	return set
-		? mapResponse(response, set, request, owned)
-		: mapCompactResponse(response, request, owned)
+	return hasSet
+		? mapResponseWithSet(response, set!, request, owned)
+		: set
+			? mapResponse(response, set, request, owned)
+			: mapCompactResponse(response, request, owned)
 }
 
 const handleResponse = createResponseHandler()

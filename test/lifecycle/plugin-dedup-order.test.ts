@@ -722,6 +722,76 @@ table('plugin local hooks and callback errors', [
 			'/api/x': '500 auditBH,auditERR',
 			'/f': '500 auditBH,auditERR'
 		}
+	},
+	{
+		// one failure is reported once: both callbacks cover the route with
+		// the same named plugin, and each added its error hook. It runs in
+		// the innermost callback, the first to see the error, as in Elysia 1
+		name: 'named error hook used by two nested callbacks after the route',
+		define: (app) => {
+			const audit = () => named('audit').onError('global', mark('audit'))
+			return app.group('/a', (a: any) =>
+				a
+					.onError(mark('outer-first'))
+					.group('/b', (b: any) =>
+						b
+							.get('/x', throwing)
+							.use(audit())
+							.onError(mark('inner'))
+					)
+					.use(audit())
+					.onError(mark('outer-last'))
+			)
+		},
+		expect: { '/a/b/x': '500 outer-first,audit,inner,outer-last' }
+	},
+	{
+		name: 'named error hook used by three nested callbacks after the route',
+		define: (app) => {
+			const audit = () => named('audit').onError('global', mark('audit'))
+			return app.group('/a', (a: any) =>
+				a
+					.group('/b', (b: any) =>
+						b
+							.group('/c', (c: any) =>
+								c.get('/x', throwing).use(audit())
+							)
+							.use(audit())
+					)
+					.use(audit())
+			)
+		},
+		expect: { '/a/b/c/x': '500 audit' }
+	},
+	{
+		// an unnamed plugin has no identity: each `.use()` is its own, as in
+		// Elysia 1
+		name: 'unnamed error hook used by two nested callbacks runs for each',
+		define: (app) => {
+			const audit = new Elysia().onError('global', mark('audit'))
+			return app.group('/a', (a: any) =>
+				a
+					.group('/b', (b: any) => b.get('/x', throwing).use(audit))
+					.use(audit)
+			)
+		},
+		expect: { '/a/b/x': '500 audit,audit' }
+	},
+	{
+		name: 'unnamed error hook in two nested callbacks of a named plugin runs for each',
+		define: (app) => {
+			const audit = new Elysia().onError('global', mark('audit'))
+			return app.use(
+				named('feature').group('/a', (a: any) =>
+					a
+						.group('/b', (b: any) =>
+							b.get('/x', throwing).use(audit)
+						)
+						.use(audit)
+				)
+			)
+		},
+		expect: { '/a/b/x': '500 audit,audit' }
 	}
 ])
 
@@ -1390,6 +1460,19 @@ describe('a plugin seen below, then used directly, with macros', () => {
 		).toThrow('Macro "auth" can be only define once')
 	})
 
+	it('accepts a new definition after a plugin that threw', () => {
+		const root = new Elysia().macro({
+			auth: { beforeHandle: mark('auth') }
+		})
+		expect(() =>
+			root.use(() => {
+				throw new Error('plugin')
+			})
+		).toThrow('plugin')
+
+		root.macro({ auth: { beforeHandle: mark('root-auth') } })
+	})
+
 	it('accepts the same plugin, and an identically built instance', async () => {
 		const root = new Elysia()
 			.use(new Elysia().use(make()))
@@ -1403,64 +1486,40 @@ describe('a plugin seen below, then used directly, with macros', () => {
 })
 
 describe('same-name variants with different hooks', () => {
-	const capture = async (build: () => unknown) => {
-		const original = console.warn
-		const warnings: string[] = []
-		console.warn = (message: string) => {
-			warnings.push(message)
-		}
-		try {
-			build()
-		} finally {
-			console.warn = original
-		}
-		return warnings
-	}
-
-	it('warns once in development when a variant is skipped', async () => {
-		const warnings = await capture(() =>
-			new Elysia()
-				.use(
-					named('variant-a').use(
-						named('variant-warn').onBeforeHandle(
-							'global',
-							() => 'a'
-						)
-					)
+	// same name and no seed is one plugin: a config variant is skipped
+	// silently, so a variant needs its own seed to install its hooks
+	const variants = (seeded: boolean) =>
+		new Elysia()
+			.use(
+				named('variant-a').use(
+					named(
+						'variant-skip',
+						seeded ? 'a' : undefined
+					).onBeforeHandle('global', mark('a'))
 				)
-				.use(
-					named('variant-b').use(
-						named('variant-warn').onBeforeHandle(
-							'global',
-							() => 'b'
-						)
-					)
+			)
+			.use(
+				named('variant-b').use(
+					named(
+						'variant-skip',
+						seeded ? 'b' : undefined
+					).onBeforeHandle('global', mark('b'))
 				)
-				.use(
-					named('variant-c').use(
-						named('variant-warn').onBeforeHandle(
-							'global',
-							() => 'c'
-						)
-					)
-				)
-		)
+			)
+			.get('/', ok)
 
-		expect(warnings).toHaveLength(1)
-		expect(warnings[0]).toContain('give each variant its own seed')
-	})
+	for (const [seeded, expected] of [
+		[false, ['a']],
+		[true, ['a', 'b']]
+	] as const)
+		it(`${seeded ? 'installs every seeded' : 'skips a seedless'} variant`, async () => {
+			const app = variants(seeded)
 
-	it('stays quiet for identically built instances', async () => {
-		const make = () =>
-			named('variant-same').onBeforeHandle('global', () => 'same')
-		const warnings = await capture(() =>
-			new Elysia()
-				.use(named('same-a').use(make()))
-				.use(named('same-b').use(make()))
-		)
-
-		expect(warnings).toEqual([])
-	})
+			log.length = 0
+			const response = await app.handle(new Request('http://localhost/'))
+			expect(response.status).toBe(200)
+			expect(log).toEqual([...expected])
+		})
 })
 
 describe('repeated admitting uses of same-name variants', () => {

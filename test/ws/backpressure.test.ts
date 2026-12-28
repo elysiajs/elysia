@@ -7,7 +7,10 @@ import { handleWSResponse, drainWaiters } from '../../src/ws/route'
 class FakeWS {
 	sent: unknown[] = []
 	readyState = 1
-	raw = { data: {} as any }
+	raw = {
+		data: {} as any,
+		send: (data: unknown) => this.send(data)
+	}
 
 	// Each entry is the status returned by the next send.
 	private script: number[]
@@ -21,6 +24,10 @@ class FakeWS {
 	send = (data: unknown): number => {
 		this.sent.push(data)
 		return this.script.length ? this.script.shift()! : this.auto
+	}
+
+	async '~frame'(data: unknown) {
+		return data
 	}
 
 	// Wake generators waiting for Bun's drain event.
@@ -90,8 +97,12 @@ describe('WebSocket generator backpressure', () => {
 	})
 
 	it('stops iterating when send reports backpressure on a closed socket', async () => {
-		const ws = new FakeWS([0], 0) // first send 0, socket then closed
-		ws.readyState = 3
+		const ws = new FakeWS([0], 0)
+		const send = ws.send.bind(ws)
+		ws.send = (data: any) => {
+			ws.readyState = 3
+			return send(data)
+		}
 
 		let reached2 = false
 		function* gen() {
@@ -256,5 +267,24 @@ describe('WebSocket generator backpressure', () => {
 
 		await handleWSResponse(ws as any, gen(), [])
 		expect(ws.sent).toEqual(['a', 'b'])
+	})
+
+	// An empty frame has no backpressure to report, so only `readyState` tells
+	// that nobody listens: a heartbeat loop ran for the life of the process
+	it('stops a generator of empty or skipped chunks once the socket closed', async () => {
+		for (const chunk of ['', undefined]) {
+			const ws = new FakeWS()
+			let steps = 0
+
+			function* heartbeat() {
+				while (steps < 10) {
+					if (++steps === 2) ws.readyState = 3
+					yield chunk
+				}
+			}
+
+			await handleWSResponse(ws as any, heartbeat(), [])
+			expect(steps).toBe(2)
+		}
 	})
 })

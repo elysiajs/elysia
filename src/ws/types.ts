@@ -1,6 +1,8 @@
 import type { AnyElysia } from '../base'
 import type { Context } from '../context'
+import type { WSConnectionData } from './context'
 import type {
+	AppHook,
 	BaseMacro,
 	DocumentDecoration,
 	ErrorHandler,
@@ -61,6 +63,7 @@ export interface ServerWebSocket<T = undefined> {
 	readonly readyState: WebSocketReadyState
 	binaryType?: 'nodebuffer' | 'arraybuffer' | 'uint8array'
 	data: T
+	getBufferedAmount(): number
 }
 
 export type WebSocketCompressor =
@@ -138,6 +141,7 @@ export interface ElysiaWSLike<
 	readonly remoteAddress: string
 	readonly readyState: WebSocketReadyState
 	readonly id: string
+	readonly raw: ServerWebSocket<WSConnectionData>
 	body: Route['body']
 }
 
@@ -146,6 +150,8 @@ export type WSHandlerResult<Response> = {} extends Response
 	:
 			| WSResponsePayload<Response>
 			| InlineHandlerResponse<Response>
+			// answered as a thrown one, as on HTTP
+			| Error
 			| void
 			| Generator<
 					WSResponsePayload<Response>,
@@ -156,6 +162,8 @@ export type WSHandlerResult<Response> = {} extends Response
 					WSResponsePayload<Response> | void
 			  >
 
+// A returned value as the function giving it, so a returned error types as
+// on HTTP. A yield is sent as data, so it stays a value
 export type WSHandlerResponse<Handler> = Handler extends (
 	...args: any[]
 ) => infer R
@@ -163,7 +171,7 @@ export type WSHandlerResponse<Handler> = Handler extends (
 			| Generator<infer Yield, any, any>
 			| AsyncGenerator<infer Yield, any, any>
 		? Yield
-		: Exclude<Awaited<R>, void | undefined>
+		: () => Exclude<Awaited<R>, void | undefined>
 	: never
 
 export type WSParseHandler<Route extends RouteSchema, Context = {}> = (
@@ -229,15 +237,7 @@ export type WSLocalHook<
 
 	parse?: MaybeArray<WSParseHandler<Schema>>
 	transform?: MaybeArray<TransformHandler<UpgradeSchema<Schema>, Singleton>>
-	beforeHandle?: MaybeArray<
-		OptionalHandler<
-			UpgradeSchema<Schema>,
-			Singleton,
-			undefined,
-			'local',
-			never
-		>
-	>
+	beforeHandle?: MaybeArray<OptionalHandler<UpgradeSchema<Schema>, Singleton>>
 	// runs after the message is sent: what it returns is dropped
 	afterHandle?: MaybeArray<
 		(context: Context<Schema, Singleton>) => MaybePromise<void>
@@ -272,6 +272,22 @@ export type WSLocalHook<
 
 export type AnyWSLocalHook = WSLocalHook<any, any, any>
 
+// a macro's socket lifecycle runs beside the route's own, with the same socket
+export interface WSLifecycleHooks<
+	Schema extends RouteSchema,
+	Singleton extends SingletonBase
+> {
+	open?(ws: WSContext<Schema, Singleton>): unknown
+	close?(
+		ws: WSContext<Schema, Singleton>,
+		code?: number,
+		reason?: string
+	): unknown
+	drain?(ws: WSContext<Schema, Singleton>): unknown
+	ping?(ws: WSContext<Schema, Singleton>, data: Buffer | string): unknown
+	pong?(ws: WSContext<Schema, Singleton>, data: Buffer | string): unknown
+}
+
 export type WSMessageHandler<
 	Schema extends RouteSchema,
 	Singleton extends SingletonBase
@@ -285,6 +301,7 @@ export type WSMessageHandler<
 export interface WSValidatorLike {
 	Check(data: unknown): boolean
 	Errors(data: unknown): any[]
+	Clean?(data: unknown): unknown
 }
 
 /** keyed by numeric status */
@@ -314,6 +331,25 @@ export interface WSOptionsEntry {
 	origin: string
 }
 
+export type WSMatcher = (
+	context: Context,
+	request: Request,
+	path: string,
+	method: string
+) => MaybePromise<Response> | undefined
+
+/** Schedules `afterResponse` of an upgrade answered with HTTP. */
+export type WSAfterResponse = (
+	context: Context,
+	status?: number,
+	afterResponses?: AppHook['afterResponse'] | null
+) => void
+
+export type WSUpgradeHandler = (
+	context: Context,
+	afterResponse?: WSAfterResponse
+) => Promise<Response | undefined> | Response | undefined
+
 /**
  * Runtime WebSocket capability provider, an immutable module-level singleton
  * produced by `elysia/websocket` and stored on `~ext.capability.ws.provider`.
@@ -329,9 +365,7 @@ export interface WSCapability {
 		route: InternalRoute,
 		app: AnyElysia
 	): [
-		fetch: (
-			context: Context
-		) => Promise<Response | undefined> | Response | undefined,
+		fetch: WSUpgradeHandler,
 		options: Partial<WebSocketHandler<any>>
 	]
 	buildGlobalWSHandler(): WebSocketHandler<any>
@@ -345,4 +379,9 @@ export interface WSCapability {
 	 * warning on conflicting keys (Bun uses one global config per server).
 	 */
 	accumulateOptions(target: WSOptions, routeOptions: WSOptions): void
+	/**
+	 * The server-tuning config a build would produce, read from the declared
+	 * routes without compiling them.
+	 */
+	declaredOptions(app: AnyElysia): WSOptions
 }

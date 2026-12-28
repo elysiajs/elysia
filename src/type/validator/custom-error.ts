@@ -1,18 +1,12 @@
-import { SchemaCompile as Compile, Build } from '../typebox-value'
-
+// ! This module must be typebox free
 import {
 	reconstruct,
 	EMPTY_EXTERNALS,
-	type CheckBuildResult,
-	type CapturedValidator,
 	type FrozenValidator
 } from '../../compile/aot'
-import { buildFrozenCheck } from './frozen-check'
-import { nullObject } from '../../utils'
+import { isArray, isStr, nullObject } from '../../utils'
+import { escapePointerSegment, isObj } from '../shared'
 
-// a property key, a tuple index (number) or array items, so the walk knows
-// the container kind. For array items the walk steps into the first item
-// failing `items`, the item TypeBox reports first
 type Segment = string | number | { items: any }
 
 interface UnionInfo {
@@ -44,14 +38,12 @@ function encodePointer(segments: Segment[]): string {
 	for (const s of segments)
 		out +=
 			'/' +
-			(typeof s === 'object'
-				? '[]'
-				: String(s).replace(/~/g, '~0').replace(/\//g, '~1'))
+			(typeof s === 'object' ? '[]' : escapePointerSegment(String(s)))
 
 	return out
 }
 
-function collectCustomErrorNodes(
+export function collectCustomErrorNodes(
 	schema: any,
 	segments: Segment[],
 	out: CustomErrorNode[],
@@ -59,8 +51,7 @@ function collectCustomErrorNodes(
 	union?: UnionInfo,
 	required?: boolean
 ) {
-	if (!schema || typeof schema !== 'object') return out
-	if (seen.has(schema)) return out
+	if (!isObj(schema) || seen.has(schema)) return out
 
 	seen.add(schema)
 
@@ -76,7 +67,7 @@ function collectCustomErrorNodes(
 	if (schema.properties) {
 		// development reports a union branch's own missing key at the union
 		const keys =
-			union?.segments !== segments && Array.isArray(schema.required)
+			union?.segments !== segments && isArray(schema.required)
 				? schema.required
 				: undefined
 
@@ -92,7 +83,7 @@ function collectCustomErrorNodes(
 	}
 
 	const items = schema.items
-	if (Array.isArray(items)) {
+	if (isArray(items)) {
 		for (let i = 0; i < items.length; i++)
 			collectCustomErrorNodes(
 				items[i],
@@ -101,7 +92,7 @@ function collectCustomErrorNodes(
 				seen,
 				union
 			)
-	} else if (items && typeof items === 'object')
+	} else if (isObj(items))
 		collectCustomErrorNodes(
 			items,
 			[...segments, { items }],
@@ -111,7 +102,7 @@ function collectCustomErrorNodes(
 		)
 
 	const branches = schema.anyOf ?? schema.oneOf
-	if (Array.isArray(branches))
+	if (isArray(branches))
 		for (let i = 0; i < branches.length; i++)
 			collectCustomErrorNodes(branches[i], segments, out, seen, {
 				node: schema,
@@ -124,48 +115,66 @@ function collectCustomErrorNodes(
 	return out
 }
 
-const literalOf = (propSchema: any) => {
-	if (!propSchema || typeof propSchema !== 'object') return
-	if ('const' in propSchema) return { value: propSchema.const }
-	if (Array.isArray(propSchema.enum) && propSchema.enum.length === 1)
-		return { value: propSchema.enum[0] }
+/**
+ * Every schema `buildFindCustomError` checks a value against. The order is the
+ * capture/runtime contract: `ce[i]` is the check of schema `i`. Repeats stay:
+ * which nodes are one object can differ between the build and the runtime
+ */
+export function customErrorSchemas(nodes: CustomErrorNode[]): any[] {
+	const schemas: any[] = []
+
+	for (const { node, segments, union } of nodes) {
+		schemas.push(node)
+		for (const s of segments)
+			if (typeof s === 'object') schemas.push(s.items)
+		if (union) schemas.push(union.node)
+	}
+
+	return schemas
 }
+
+const NO_LIT = Symbol()
+
+const literalOf = (p: any) =>
+	!isObj(p)
+		? NO_LIT
+		: 'const' in p
+			? p.const
+			: isArray(p.enum) && p.enum.length === 1
+				? p.enum[0]
+				: NO_LIT
 
 const findDiscriminators = (branches: any[]) => {
 	// candidate keys present with a single-literal in every object branch
-	let candidates: Set<string> | undefined
+	const firstProps = branches[0]?.properties
+	if (!firstProps) return null
 
-	for (const branch of branches) {
-		if (!branch?.properties) return null
+	const candidates = new Set<string>()
+	for (const k in firstProps)
+		if (literalOf(firstProps[k]) !== NO_LIT) candidates.add(k)
+	if (!candidates.size) return null
 
-		const keys = new Set<string>()
-		for (const k in branch.properties)
-			if (literalOf(branch.properties[k])) keys.add(k)
-
-		if (!candidates) candidates = keys
-		else
-			for (const c of [...candidates])
-				if (!keys.has(c)) candidates.delete(c)
-
+	for (let i = 1; i < branches.length; i++) {
+		const props = branches[i]?.properties
+		if (!props) return null
+		for (const k of candidates)
+			if (literalOf(props[k]) === NO_LIT) candidates.delete(k)
 		if (!candidates.size) return null
 	}
-
-	if (!candidates) return null
 
 	const perBranch: Array<Record<string, unknown>> = branches.map(nullObject)
 	let hasDisambiguating = false
 
 	for (const key of candidates) {
-		const seenValues: unknown[] = []
+		const seenValues = new Set<unknown>()
 		for (let i = 0; i < branches.length; i++) {
-			const lit = literalOf(branches[i].properties[key])!
-			perBranch[i][key] = lit.value
-			seenValues.push(lit.value)
+			const v = literalOf(branches[i].properties[key])
+			perBranch[i][key] = v
+			seenValues.add(v)
 		}
 
 		// distinct across all branches → this key can disambiguate
-		if (new Set(seenValues).size === branches.length)
-			hasDisambiguating = true
+		if (seenValues.size === branches.length) hasDisambiguating = true
 	}
 
 	return hasDisambiguating ? perBranch : null
@@ -173,34 +182,42 @@ const findDiscriminators = (branches: any[]) => {
 
 export function buildFindCustomError(
 	schema: unknown,
-	frozen?: FrozenValidator
+	frozen: FrozenValidator | undefined,
+	// absent in a bundle without TypeBox, where every check is frozen
+	compile?: (schema: any) => (value: unknown) => boolean
 ):
 	| ((value: unknown) => { instancePath: string; error: unknown } | undefined)
 	| undefined {
 	const nodes = collectCustomErrorNodes(schema as any, [], [], new WeakSet())
 	if (!nodes.length) return
 
-	const frozenByPath = frozen?.ce
-		? new Map(frozen.ce.map((e) => [e.p, e]))
-		: undefined
-
 	const checkCache = new WeakMap<object, (v: unknown) => boolean>()
+	if (frozen?.ce)
+		customErrorSchemas(nodes).forEach((node, i) => {
+			const entry = frozen.ce![i]
+			if (entry)
+				checkCache.set(
+					node,
+					entry.c(
+						entry.e
+							? reconstruct().collectExternals(node)
+							: EMPTY_EXTERNALS
+					)
+				)
+		})
+
 	const discriminatorCache = new WeakMap<
 		object,
 		Array<Record<string, unknown>> | null
 	>()
 
 	const compileOnce = (node: any): ((v: unknown) => boolean) | undefined => {
-		const cached = checkCache.get(node)
-		if (cached) return cached
-		try {
-			const uc = Compile(node)
-			const fn = (v: unknown) => uc.Check(v)
-			checkCache.set(node, fn)
-			return fn
-		} catch {
-			return undefined
-		}
+		let fn = checkCache.get(node)
+		if (!fn && compile)
+			try {
+				checkCache.set(node, (fn = compile(node)))
+			} catch {}
+		return fn
 	}
 
 	let found: unknown
@@ -210,10 +227,9 @@ export function buildFindCustomError(
 		for (let i = 0; i < segments.length; i++) {
 			const s = segments[i]
 			if (
-				current === null ||
-				typeof current !== 'object' ||
+				!isObj(current) ||
 				// a property key needs a non-array object, the rest an array
-				Array.isArray(current) === (typeof s === 'string')
+				isArray(current) === isStr(s)
 			)
 				return -1
 
@@ -233,13 +249,6 @@ export function buildFindCustomError(
 		return 1
 	}
 
-	const discriminatorsOf = (node: any, branches: any[]) => {
-		if (!discriminatorCache.has(node))
-			discriminatorCache.set(node, findDiscriminators(branches))
-
-		return discriminatorCache.get(node) ?? undefined
-	}
-
 	const checks: {
 		segments: Segment[]
 		required?: boolean
@@ -250,42 +259,33 @@ export function buildFindCustomError(
 	}[] = []
 
 	for (const { path, node, segments, required, union } of nodes) {
-		let check: ((v: unknown) => boolean) | undefined
-
-		// Union-branch nodes must not reuse a frozen `ce` entry
-		const fe = union ? undefined : frozenByPath?.get(path)
-		if (fe)
-			try {
-				check = fe.c(
-					fe.e
-						? reconstruct().collectExternals(node)
-						: EMPTY_EXTERNALS
-				)
-			} catch {}
-		else check = compileOnce(node)
-
+		const check = compileOnce(node)
 		if (!check) continue
 
 		let gate: ((root: unknown) => boolean) | undefined
 		if (union) {
-			const branches: any[] = union.node.anyOf ?? union.node.oneOf ?? []
-			const discriminators = discriminatorsOf(union.node, branches)
+			let discriminators = discriminatorCache.get(union.node)
+			if (discriminators === undefined)
+				discriminatorCache.set(
+					union.node,
+					(discriminators = findDiscriminators(
+						union.node.anyOf ?? union.node.oneOf ?? []
+					))
+				)
 
 			if (!discriminators) gate = () => true
 			else {
 				const unionCheck = compileOnce(union.node)
 				if (!unionCheck) continue
 
-				const unionSegments = union.segments
-				const branchIndex = union.branchIndex
+				const { segments: unionSegments, branchIndex } = union
 
 				gate = (root) => {
 					if (reach(root, unionSegments) < 1) return true
 
 					const unionValue = found
 					// union succeeds → no error to report
-					if (unionCheck(unionValue)) return true
-					if (unionValue === null || typeof unionValue !== 'object')
+					if (unionCheck(unionValue) || !isObj(unionValue))
 						return true
 
 					// value must match this branch's discriminators and
@@ -302,7 +302,7 @@ export function buildFindCustomError(
 							}
 
 						if (ok) {
-							matches++
+							if (++matches > 1) break
 							selected = i
 						}
 					}
@@ -342,32 +342,4 @@ export function buildFindCustomError(
 				return { instancePath: c.path, error: c.error }
 		}
 	}
-}
-
-export function captureCustomErrors(
-	schema: unknown
-): CapturedValidator['customErrors'] | undefined {
-	const ceNodes = collectCustomErrorNodes(
-		schema as any,
-		[],
-		[],
-		new WeakSet()
-	)
-	if (!ceNodes.length) return
-
-	const entries: NonNullable<CapturedValidator['customErrors']> = []
-	for (const { path, node, union, segments } of ceNodes) {
-		// union-branch and array-item nodes are handled at runtime only
-		if (union || segments.some((s) => typeof s === 'object')) continue
-
-		try {
-			const cf = buildFrozenCheck(
-				Build(node) as unknown as CheckBuildResult,
-				node
-			)
-			if (cf) entries.push({ path, ...cf })
-		} catch {}
-	}
-
-	return entries.length ? entries : undefined
 }

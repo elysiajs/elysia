@@ -410,6 +410,16 @@ describe('inlined route registration parity', () => {
 		).toThrow('[Elysia] .route() called after the app was sealed')
 	})
 
+	it('still answers after a refused .ws()', async () => {
+		const app = new Elysia().get('/', () => 'ok')
+		await app.handle('/')
+
+		expect(() => app.ws('/ws', { message() {} })).toThrow('sealed')
+		app.compile()
+
+		expect((await app.handle('/')).status).toBe(200)
+	})
+
 	it('names the hook that was called after the app was sealed', () => {
 		const app = new Elysia().get('/a', handler)
 		app.compile()

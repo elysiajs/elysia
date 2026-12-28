@@ -1,7 +1,7 @@
 import { Elysia, t } from '../../../src'
 
 // built without REPLAY_DRIFT, run with it: adds an auth hook and a
-// tighter body schema the build never saw
+// tighter body schema the build never saw, and a route it never saw
 const drift = !!process.env.REPLAY_DRIFT
 
 export const app = new Elysia()
@@ -14,3 +14,5 @@ app.get('/secret', () => 'SECRET').post(
 	},
 	({ body }) => body
 )
+
+if (drift) app.get('/late', () => 'late')

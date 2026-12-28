@@ -150,7 +150,7 @@ describe('t.Cookie signing through an object builder', () => {
 		)
 
 		expect(() => app.compile()).toThrow(
-			/`\$ref` is unresolvable or ambiguous/
+			/can't find the model of its t\.Ref/
 		)
 	})
 
@@ -680,17 +680,20 @@ describe('AOT replay of a built t.Cookie schema', () => {
 		['t.NonNullable', (s: any) => t.NonNullable(s)]
 	] as [string, Build][])
 		it(`never replays ${name} of a nested $id candidate that starts signing`, async () => {
+			const target = (options: object) =>
+				t.Cookie(
+					{ session: t.Optional(t.String()) },
+					{ secrets: SECRET, ...options }
+				)
 			const app = (sign?: string[]) => () =>
 				new Elysia()
 					.model({
+						Target: target({}),
 						Unrelated: t.Object({
-							inner: t.Cookie(
-								{ session: t.Optional(t.String()) },
-								{
-									...(sign && { secrets: SECRET, sign }),
-									$id: 'Target'
-								}
-							)
+							inner: target({
+								...(sign && { sign }),
+								$id: 'Target'
+							})
 						})
 					})
 					.get('/', { cookie: build(t.Ref('Target')) }, handler)

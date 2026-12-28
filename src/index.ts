@@ -1,4 +1,4 @@
-import { Elysia, type AnyElysia } from './base'
+export { Elysia, Elysia as default, type AnyElysia } from './base'
 
 export { redirect, sse, bytes, form, prefix, macroType } from './utils'
 export { borrow } from './adapter/response-ownership'
@@ -80,6 +80,3 @@ export type { Server } from './universal/server'
 export type { TCookieObject, TCookieField } from './type/elysia/cookie'
 export type { TFiles } from './type/elysia/files'
 export type { TMaybeEmpty } from './type/elysia/maybe-empty'
-
-export { Elysia, AnyElysia }
-export default Elysia
