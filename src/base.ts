@@ -636,6 +636,8 @@ export class Elysia<
 		macro?: Macro
 		models?: Record<keyof any, AnySchema>
 		parser?: Record<string, BodyHandler<any, any>>
+		autoHead?: () => void
+		autoHeadRows?: Set<number>
 		hoc?: WrapFn<any>[]
 		// plugin each `hoc` entry belongs to, by index
 		hocOrigin?: HocOrigin[]
@@ -721,13 +723,16 @@ export class Elysia<
 	}
 
 	['~addRoute'](route: InternalRoute, sourceIndex?: number) {
-		this.#registerRoute(
+		const index = this.#registerRoute(
 			route,
 			undefined,
 			sourceIndex === undefined
 				? undefined
 				: routeCookieConfigs.get(this)?.[sourceIndex]
 		)
+
+		if (sourceIndex !== undefined && route[0] === 'HEAD')
+			(this.#ext.autoHeadRows ??= new Set()).add(index)
 
 		return this
 	}
@@ -5588,6 +5593,18 @@ export class Elysia<
 		const limit = declared.length
 		const from = this.#declared()?.length ?? 0
 
+		// A generated HEAD is a fallback, including across nested plugins.
+		// Declaration indices survive prefixing, cloning and route table rebuilds.
+		const generated = app['~ext']?.autoHeadRows
+		let explicit: Set<string> | undefined
+		if (generated && from) {
+			const rows = this.#declared()!
+			const own = this['~ext']?.autoHeadRows
+			for (let i = 0; i < from; i++)
+				if (rows[i][0] === 'HEAD' && !own?.has(i))
+					(explicit ??= new Set()).add(rows[i][1])
+		}
+
 		// a child brought this plugin first: its copy of a route stays
 		let served: Set<string> | undefined
 		if (below) {
@@ -5665,7 +5682,11 @@ export class Elysia<
 
 			if (served?.has(nextRoute[0] + ' ' + nextRoute[1])) continue
 
-			this.#registerRoute(nextRoute, name, cookieConfig)
+			const fallback = generated?.has(i)
+			if (fallback && explicit?.has(nextRoute[1])) continue
+
+			const index = this.#registerRoute(nextRoute, name, cookieConfig)
+			if (fallback) (this.#ext.autoHeadRows ??= new Set()).add(index)
 		}
 
 		// a later direct `.use()` of a named plugin this child carries
@@ -5755,6 +5776,16 @@ export class Elysia<
 				if (this.#pending > 0 || this.ready !== next) return
 
 				this.ready = undefined
+				const ext = this['~ext']
+				if (ext?.autoHead) {
+					const register = ext.autoHead
+					ext.autoHead = undefined
+					try {
+						register()
+					} catch (error) {
+						fail(error)
+					}
+				}
 				this.#invalidateRouter()
 				clearContextCache(this)
 
@@ -5905,6 +5936,8 @@ export class Elysia<
 
 		if (this.#routerBuilt || this.compiled !== undefined)
 			this.#invalidateRouter()
+
+		return sequence
 	}
 
 	#invalidateRouter() {
@@ -8332,6 +8365,8 @@ export class Elysia<
 	}
 
 	#buildFetch() {
+		// Unlike fetch, handle() can serve the partial app during setup.
+		if (this.#pending && !this.#routerBuilt) this['~ext']?.autoHead?.()
 		this.#buildRouter(!this.#pending)
 
 		if (this.ready) return applyHoc(this, createFetchHandler(this))
