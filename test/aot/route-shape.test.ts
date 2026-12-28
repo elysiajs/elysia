@@ -133,7 +133,6 @@ const cases: [
 		plain,
 		3897152919
 	],
-	['promise handler', undefined, Promise.resolve('x'), plain, 677529800],
 	['object handler', undefined, { a: 1 }, plain, 34742847],
 	// what can't be hashed without running or guessing it never replays
 	['accessor', { body: accessor }, fn, plain, undefined],

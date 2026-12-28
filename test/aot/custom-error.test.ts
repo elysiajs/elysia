@@ -36,14 +36,13 @@ it('reconstructs and runs a check for each custom-error field', () => {
 	const ce = entry(m)?.ce as any[]
 	expect(ce).toBeDefined()
 	expect(ce.length).toBe(1)
-	expect(ce[0].p).toBe('/age')
 
 	const check = ce[0].c(ce[0].e ? [] : [])
 	expect(check(5)).toBe(true)
 	expect(check('not a number')).toBe(false)
 })
 
-it('records nested custom-error fields by instance path', () => {
+it('freezes one check per custom-error field, in schema order', () => {
 	const m = capture(
 		t.Object({
 			a: t.String({ error: 'a' }),
@@ -53,7 +52,10 @@ it('records nested custom-error fields by instance path', () => {
 		})
 	)
 	const ce = entry(m)?.ce as any[]
-	expect(ce.map((e) => e.p).sort()).toEqual(['/a', '/nested/b'])
+	expect(ce.map((e) => [e.c([])('x'), e.c([])(1)])).toEqual([
+		[true, false],
+		[false, true]
+	])
 })
 
 it('omits custom-error checks when the schema has none', () => {

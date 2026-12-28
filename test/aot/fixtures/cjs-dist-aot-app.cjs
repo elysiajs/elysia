@@ -69,6 +69,12 @@ if (process.env.ELYSIA_AOT_CJS_NODE_TEST === '1')
 			throw new Error(
 				'unexpected format results: ' + JSON.stringify(formatResults)
 			)
+
+		const { TypeSystem } = require('elysia')
+		console.log(
+			'ELYSIA_AOT_CJS_LOCALE_KEYS=' +
+				Object.keys(TypeSystem.Locale).length
+		)
 	})().catch((error) => {
 		console.error(error)
 		process.exitCode = 1

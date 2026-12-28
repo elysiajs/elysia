@@ -28,6 +28,10 @@ system.Settings.Set({ unionPrioritySort: false })
 
 let namespaces: TypeboxTypeNamespaces = { type, system }
 
+export function applyDefaultSettings(
+	_settings?: TypeboxTypeNamespaces['system']['Settings']
+) {}
+
 export function injectTypeboxType(typebox?: TypeboxTypeNamespaces) {
 	if (typebox) namespaces = typebox
 }

@@ -429,3 +429,84 @@ describe('Form Data resource bounds', () => {
 		expect(await asCopy.json()).toEqual({ name: 'maddelena' })
 	})
 })
+
+// `tags[]` is how PHP and Rails style forms and upload widgets name a repeated
+// field. It names no index, so it is a key and not a path
+describe('Form Data keys with empty brackets', () => {
+	const formOf = (...entries: [string, string | File][]) => {
+		const form = new FormData()
+		for (const [key, value] of entries) form.append(key, value)
+
+		return form
+	}
+
+	it('keeps a repeated `tags[]` under its own name', () => {
+		expect(
+			formDataToObject(formOf(['tags[]', 'x'], ['tags[]', 'y']))
+		).toEqual({ 'tags[]': ['x', 'y'] })
+	})
+
+	it('loses no value next to indexed keys', () => {
+		expect(
+			formDataToObject(
+				formOf(['tags[0]', 'x'], ['tags[1]', 'y'], ['tags[]', 'z'])
+			)
+		).toEqual({ tags: ['x', 'y'], 'tags[]': 'z' })
+	})
+
+	it('keeps `filter[tags][]` under its own name', () => {
+		expect(
+			formDataToObject(
+				formOf(['filter[tags][]', 'x'], ['filter[tags][]', 'y'])
+			)
+		).toEqual({ 'filter[tags][]': ['x', 'y'] })
+	})
+
+	it('nests a dotted name that ends in empty brackets', () => {
+		expect(
+			formDataToObject(
+				formOf(
+					['user.name', 'a'],
+					['user.tags[]', 'x'],
+					['user.tags[]', 'y']
+				)
+			)
+		).toEqual({ user: { name: 'a', 'tags[]': ['x', 'y'] } })
+	})
+
+	it('reads multipart the way it reads urlencoded', async () => {
+		const app = new Elysia().post('/', ({ body }) => body)
+		const post = (body: BodyInit) =>
+			app
+				.handle(
+					new Request('http://localhost/', { method: 'POST', body })
+				)
+				.then((response) => response.json())
+
+		const multipart = await post(formOf(['tags[]', 'x'], ['tags[]', 'y']))
+
+		expect(multipart).toEqual({ 'tags[]': ['x', 'y'] })
+		expect(multipart).toEqual(
+			await post(new URLSearchParams('tags[]=x&tags[]=y'))
+		)
+	})
+
+	it("validates files under a 'photos[]' schema key", async () => {
+		const app = new Elysia().post(
+			'/',
+			{ body: t.Object({ 'photos[]': t.Files() }) },
+			({ body }) => body['photos[]'].length
+		)
+		const photo = () => new File(['x'], 'a.png', { type: 'image/png' })
+
+		const response = await app.handle(
+			new Request('http://localhost/', {
+				method: 'POST',
+				body: formOf(['photos[]', photo()], ['photos[]', photo()])
+			})
+		)
+
+		expect(response.status).toBe(200)
+		expect(await response.text()).toBe('2')
+	})
+})

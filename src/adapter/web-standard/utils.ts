@@ -1,29 +1,22 @@
 import { dangerousKeys } from '../../constants'
-import { EmptyObject } from '../../utils'
+import { EmptyObject, isArray, isStr } from '../../utils'
 
 type FormDataEntryValue = string | File
 
-const DOT = 46 // '.'
-const BRACKET_O = 91 // '['
-const BRACKET_C = 93 // ']'
-const QUOTE_1 = 39 // "'"
-const QUOTE_2 = 34 // '"'
-const ZERO = 48
-const NINE = 57
-const BRACE_O = 123 // '{'
-const BRACE_C = 125 // '}'
-
 const HAS_FILE = typeof File !== 'undefined'
+const isFile = (v: unknown): v is File => HAS_FILE && v instanceof File
 const HAS_NESTING = /[.[]/
+// a `[]` with no name before it to be part of: `filter[tags][]`
+const UNNAMED_LIST = /(?:^|[.\]])\[\]/
 const MAX_NESTING = 64
 const MAX_NESTED_NODES = 100_000
+const isDigit = (c: number) => c >= 48 && c <= 57
 
 function tryParseJson(
 	val: string
 ): Record<string, unknown> | unknown[] | undefined {
 	const code = val.charCodeAt(0)
-	const closer =
-		code === BRACE_O ? BRACE_C : code === BRACKET_O ? BRACKET_C : 0
+	const closer = code === 123 ? 125 : code === 91 ? 93 : 0
 
 	if (closer === 0 || val.charCodeAt(val.length - 1) !== closer) return
 
@@ -38,7 +31,7 @@ function resolveValue(entries: FormDataEntryValue[]): unknown {
 
 	if (length === 1) {
 		const v = entries[0]
-		return typeof v === 'string' ? (tryParseJson(v) ?? v) : v
+		return isStr(v) ? (tryParseJson(v) ?? v) : v
 	}
 
 	let jsonObj: Record<string, unknown> | undefined
@@ -47,13 +40,13 @@ function resolveValue(entries: FormDataEntryValue[]): unknown {
 
 	for (let i = 0; i < length; i++) {
 		const e = entries[i]
-		if (typeof e === 'string') {
+		if (isStr(e)) {
 			const parsed = tryParseJson(e)
-			if (jsonObj === undefined && parsed && !Array.isArray(parsed))
+			if (jsonObj === undefined && parsed && !isArray(parsed))
 				jsonObj = parsed as Record<string, unknown>
 			result[i] = parsed ?? e
 		} else {
-			if (HAS_FILE && e instanceof File) (files ??= []).push(e)
+			if (isFile(e)) (files ??= []).push(e)
 			result[i] = e
 		}
 	}
@@ -77,26 +70,25 @@ function setNested(
 	let i = 0
 	let depth = 0
 	const len = path.length
+	const cc = (p: number) => path.charCodeAt(p)
 
 	while (i < len) {
 		if (++depth > MAX_NESTING) return
 		let key: string | number
-		let nextIsArrayIdx = false
 
-		if (path.charCodeAt(i) === BRACKET_O) {
-			const ch2 = path.charCodeAt(++i)
+		if (cc(i) === 91) {
+			const ch2 = cc(++i)
 
-			if (ch2 === QUOTE_1 || ch2 === QUOTE_2) {
+			if (ch2 === 39 || ch2 === 34) {
 				const start = ++i
-				while (i < len && path.charCodeAt(i) !== ch2) i++
+				while (i < len && cc(i) !== ch2) i++
 				key = path.slice(start, i)
 				i += 2 // skip quote + ]
 			} else {
 				const start = i
 				let allDigits = i < len
-				while (i < len && path.charCodeAt(i) !== BRACKET_C) {
-					const c = path.charCodeAt(i)
-					if (c < ZERO || c > NINE) allDigits = false
+				while (i < len && cc(i) !== 93) {
+					if (!isDigit(cc(i))) allDigits = false
 					i++
 				}
 
@@ -107,26 +99,22 @@ function setNested(
 		} else {
 			const start = i
 			while (i < len) {
-				const c = path.charCodeAt(i)
-				if (c === DOT || c === BRACKET_O) break
+				const c = cc(i)
+				// `[]` names no index and stays part of the name, as in 1.x
+				if (c === 46 || (c === 91 && cc(i + 1) !== 93)) break
 				i++
 			}
 			key = path.slice(start, i)
 		}
 
-		if (path.charCodeAt(i) === DOT) i++
+		if (cc(i) === 46) i++
 
-		if (typeof key === 'string' && dangerousKeys.has(key)) return
+		if (isStr(key) && dangerousKeys.has(key)) return
 
 		// skip any out-of-order/sparse index
 		if (
-			Array.isArray(current) &&
-			!(
-				typeof key === 'number' &&
-				Number.isInteger(key) &&
-				key >= 0 &&
-				key <= current.length
-			)
+			isArray(current) &&
+			(typeof key !== 'number' || key > current.length)
 		)
 			return
 
@@ -135,33 +123,21 @@ function setNested(
 			return
 		}
 
-		if (path.charCodeAt(i) === BRACKET_O) {
-			const code = path.charCodeAt(i + 1)
-			nextIsArrayIdx = code >= ZERO && code <= NINE
-		}
-
 		const existing = current[key]
-		if (existing === undefined) {
-			if (--budget.left < 0) return
-			current = current[key] = nextIsArrayIdx ? [] : new EmptyObject()
-			continue
-		}
-		if (
-			typeof existing === 'object' &&
-			(!HAS_FILE || !(existing instanceof File))
-		) {
+		if (existing && typeof existing === 'object' && !isFile(existing)) {
 			current = existing
 			continue
 		}
-		if (typeof existing === 'string') {
+		if (isStr(existing)) {
 			const parsed = tryParseJson(existing)
-			if (parsed && !Array.isArray(parsed)) {
+			if (parsed && !isArray(parsed)) {
 				current = current[key] = parsed
 				continue
 			}
 		}
 		if (--budget.left < 0) return
-		current = current[key] = nextIsArrayIdx ? [] : new EmptyObject()
+		current = current[key] =
+			cc(i) === 91 && isDigit(cc(i + 1)) ? [] : new EmptyObject()
 	}
 }
 
@@ -179,7 +155,7 @@ export function formDataToObject(form: FormData): Record<string, unknown> {
 
 	const budget = { left: MAX_NESTED_NODES }
 	for (const [key, entries] of grouped) {
-		if (HAS_NESTING.test(key))
+		if (HAS_NESTING.test(key) && !UNNAMED_LIST.test(key))
 			setNested(body, key, resolveValue(entries), budget)
 		else if (!(key in body)) body[key] = resolveValue(entries)
 	}

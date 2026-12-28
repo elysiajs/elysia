@@ -513,14 +513,14 @@ describe('Bun transactional startup', () => {
 			const app = new Elysia().get('/', 'ready').listen(0)
 
 			expect(() => app.listen(0)).toThrow(
-				'while a server or teardown is active'
+				'while a server is running or stopping'
 			)
 			expect(server.serves).toBe(1)
 
 			const stopping = app.stop(true)
 			expect(app.server).toBeUndefined()
 			expect(() => app.listen(0)).toThrow(
-				'while a server or teardown is active'
+				'while a server is running or stopping'
 			)
 			expect(server.serves).toBe(1)
 
@@ -846,7 +846,7 @@ describe('Bun transactional startup', () => {
 			await expect(firstFinal).rejects.toBe(idleError)
 			expect(cleanups).toBe(0)
 			expect(() => app.listen(0)).toThrow(
-				'while a server or teardown is active'
+				'while a server is running or stopping'
 			)
 
 			server.idleError = undefined
@@ -934,7 +934,7 @@ describe('Bun transactional startup', () => {
 			await expect(app.stop()).rejects.toBe(gateError)
 			expect(cleanups).toBe(0)
 			expect(() => app.listen(0)).toThrow(
-				'while a server or teardown is active'
+				'while a server is running or stopping'
 			)
 
 			server.reloadFailure = undefined
@@ -1027,7 +1027,8 @@ describe('Bun transactional startup', () => {
 						}
 					},
 					readyState: 1,
-					terminate() {
+					getBufferedAmount: () => 0,
+					close() {
 						this.readyState = 3
 					}
 				}
@@ -1063,6 +1064,7 @@ describe('Bun transactional startup', () => {
 					}
 				},
 				readyState: 1,
+				getBufferedAmount: () => 0,
 				close() {
 					this.readyState = 3
 				},
@@ -1099,7 +1101,8 @@ describe('Bun transactional startup', () => {
 					}
 				},
 				readyState: 1,
-				terminate() {
+				getBufferedAmount: () => 0,
+				close() {
 					this.readyState = 3
 				}
 			}
@@ -1160,10 +1163,10 @@ describe('Bun transactional startup', () => {
 			expect(server.stopModes).toEqual([false])
 		}))
 
-	it('retries a failed socket termination in a later final attempt', () =>
+	it('retries a failed socket close in a later final attempt', () =>
 		withServer(async (getOptions, server) => {
-			const terminateError = new Error('terminate failed')
-			let terminateCalls = 0
+			const closeError = new Error('close failed')
+			let closeCalls = 0
 			let cleanups = 0
 			const app = new Elysia()
 				.use(websocket())
@@ -1175,21 +1178,22 @@ describe('Bun transactional startup', () => {
 			const socket = {
 				data: {},
 				readyState: 1,
-				terminate() {
-					if (++terminateCalls === 1) throw terminateError
+				getBufferedAmount: () => 0,
+				close() {
+					if (++closeCalls === 1) throw closeError
 					this.readyState = 3
 				}
 			}
 			getOptions().websocket.open(socket)
 
-			// A socket that will not terminate is still owned work, so the
+			// A socket that will not close is still owned work, so the
 			// epoch force-closes the transport and defers cleanup
-			await expect(app.stop()).rejects.toBe(terminateError)
-			expect(terminateCalls).toBe(1)
+			await expect(app.stop()).rejects.toBe(closeError)
+			expect(closeCalls).toBe(1)
 			expect(cleanups).toBe(0)
 
 			await app.stop()
-			expect(terminateCalls).toBe(2)
+			expect(closeCalls).toBe(2)
 			expect(cleanups).toBe(1)
 			expect(server.stopModes).toEqual([true])
 		}))
@@ -1221,7 +1225,8 @@ describe('Bun transactional startup', () => {
 					}
 				},
 				readyState: 1,
-				terminate() {
+				getBufferedAmount: () => 0,
+				close() {
 					this.readyState = 3
 					getOptions().websocket.close(this, 1000, '')
 				}
@@ -1263,6 +1268,7 @@ describe('Bun transactional startup', () => {
 					close: () => closes++
 				},
 				readyState: 1,
+				getBufferedAmount: () => 0,
 				terminate() {
 					terminates++
 					this.readyState = 3
@@ -1306,7 +1312,8 @@ describe('Bun transactional startup', () => {
 			const socket = (data: Record<string, unknown>) => ({
 				data,
 				readyState: 1,
-				terminate() {
+				getBufferedAmount: () => 0,
+				close() {
 					this.readyState = 3
 				}
 			})
@@ -1362,7 +1369,8 @@ describe('Bun transactional startup', () => {
 					message: () => messages++
 				},
 				readyState: 1,
-				terminate() {}
+				getBufferedAmount: () => 0,
+				close() {}
 			}
 			const handler = getOptions().websocket
 			handler.open(socket)
@@ -1413,7 +1421,7 @@ describe('Bun transactional startup', () => {
 			await expect(first).rejects.toBe(forceError)
 			expect(cleanups).toBe(0)
 			expect(() => app.listen(0)).toThrow(
-				'while a server or teardown is active'
+				'while a server is running or stopping'
 			)
 
 			server.forceStopError = undefined
@@ -1532,7 +1540,7 @@ describe('Bun transactional startup', () => {
 			const reported = spyOn(console, 'error').mockImplementation(
 				() => {}
 			)
-			const app = new Elysia()
+			const app = new Elysia({ nativeStaticResponse: false })
 				.get('/', () => resource)
 				.onStop(() => {
 					resource = 'closed'
@@ -1556,7 +1564,7 @@ describe('Bun transactional startup', () => {
 					).then((response: Response) => response.text())
 				).resolves.toBe('open')
 				expect(() => app.listen(0)).toThrow(
-					'while a server or teardown is active'
+					'while a server is running or stopping'
 				)
 
 				server.reloadError = undefined
@@ -1582,7 +1590,7 @@ describe('Bun transactional startup', () => {
 			await expect(first).rejects.toBe(stopError)
 			expect(cleanups).toBe(1)
 			expect(() => app.listen(0)).toThrow(
-				'while a server or teardown is active'
+				'while a server is running or stopping'
 			)
 
 			server.forceStopError = undefined
@@ -2068,7 +2076,7 @@ describe('Bun transactional startup', () => {
 				expect(await settlesWithin(app.stop(true))).toBe('settled')
 
 				expect(() => app.listen(0)).toThrow(
-					'while a server or teardown is active'
+					'while a server is running or stopping'
 				)
 
 				gates[0].resolve()

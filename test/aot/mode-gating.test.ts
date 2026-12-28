@@ -69,6 +69,7 @@ const MAP_DERIVE_APP = resolve(
 	import.meta.dir,
 	'fixtures/mode-map-derive-app.ts'
 )
+const FORMAT_APP = resolve(import.meta.dir, 'fixtures/format-app.ts')
 const FILE_SCHEMA_APP = resolve(import.meta.dir, 'fixtures/mode-file-app.ts')
 const SANITIZE_APP = resolve(import.meta.dir, 'fixtures/sealed-sanitize-app.ts')
 const STREAM_APP = resolve(import.meta.dir, 'fixtures/sealed-stream-app.ts')
@@ -195,7 +196,14 @@ describe('AOT mode selection', () => {
 		expect(stub.bridge).toBe(false)
 	})
 
-	it('selects wired mode when a union validator requires TypeBox', async () => {
+	// every email or uuid field would otherwise ship all of TypeBox
+	it('stays sealed for a format validator', async () => {
+		const { mode } = await generateCompiledArtifacts(FORMAT_APP)
+
+		expect(mode).toBe('sealed')
+	})
+
+	it('selects wired mode when a validator requires TypeBox', async () => {
 		const { mode, stub } = await generateCompiledArtifacts(WIRED_APP)
 
 		expect(mode).toBe('wired')
@@ -819,18 +827,19 @@ describe('wired Bun output', () => {
 
 describe('AOT Vite hook contract', () => {
 	const COMPAT = resolve(import.meta.dir, '../../src/type/compat.ts')
+	const EXPORTS = resolve(import.meta.dir, '../../src/type/exports.ts')
 	const BRIDGE = resolve(import.meta.dir, '../../src/type/bridge.ts')
 
-	it('sealed builds serve virtual types without rerouting the bridge', async () => {
+	it('sealed builds replace the type exports without rerouting the bridge', async () => {
 		const { aot } = await import('../../src/plugin/aot/vite')
 		const plugin = aot(
 			resolve(import.meta.dir, 'fixtures/sealed-vite-app.ts')
 		)
 		await plugin.buildStart()
 
-		const vid = plugin.resolveId('elysia/type')
-		expect(vid).toBe('\0elysia/type')
-		const vt = plugin.load(vid!)!
+		// the bundler resolves it, so `t.*` comes from the copy it picked
+		expect(plugin.resolveId('elysia/type')).toBeUndefined()
+		const vt = plugin.transform('x', EXPORTS)!
 		expect(/setupTypebox/.test(vt)).toBe(false)
 		expect(
 			vt.split('\n').filter((l) => l.startsWith('export')).length
@@ -842,14 +851,16 @@ describe('AOT Vite hook contract', () => {
 		expect(plugin.transform('x', BRIDGE)).toBeUndefined()
 	})
 
-	it('wired builds serve virtual types and reroute the bridge', async () => {
+	it('wired builds replace the type exports and reroute the bridge', async () => {
 		const { aot } = await import('../../src/plugin/aot/vite')
 		const plugin = aot(
 			resolve(import.meta.dir, 'fixtures/wired-vite-app.ts')
 		)
 		await plugin.buildStart()
 
-		expect(plugin.resolveId('elysia/type')).toBe('\0elysia/type')
+		expect(plugin.transform('x', EXPORTS)).toContain(
+			"export { Numeric } from './elysia/numeric'"
+		)
 
 		expect(plugin.transform('x', COMPAT)).toBe(
 			'export function setupTypebox(){}\n'
@@ -876,14 +887,35 @@ describe('AOT mapDerive bundling', () => {
 })
 
 describe('AOT t.File seal eligibility', () => {
-	it('keeps t.File body schemas wired', async () => {
-		const { mode, stub } = await generateCompiledArtifacts(FILE_SCHEMA_APP)
-		expect(mode).toBe('wired')
-		expect(stub.compat).toBe(true)
-		expect(stub.bridge).toBe(true)
+	it('seals a t.File body schema', async () => {
+		const { mode } = await generateCompiledArtifacts(FILE_SCHEMA_APP)
+		expect(mode).toBe('sealed')
+		// the detector is imported from `elysia`, TypeBox must not follow it
+		expect(code.esbuildFile).not.toContain('class TypeBoxValidator')
 	})
 
-	it('rejects a missing file in the wired bundle', async () => {
+	it('runs the file type detector in the sealed bundle', async () => {
+		const app = await loadApp('esbuildFile')
+		const upload = (byte: number) => {
+			const body = new FormData()
+			body.append(
+				'file',
+				new File([new Uint8Array([byte])], 'a.png', {
+					type: 'image/png'
+				})
+			)
+
+			return app.handle(
+				new Request('http://localhost/upload', { method: 'POST', body })
+			)
+		}
+
+		expect((await upload(137)).status).toBe(200)
+		// declared as a PNG, the bytes are not
+		expect((await upload(1)).status).toBe(422)
+	})
+
+	it('rejects a missing file in the sealed bundle', async () => {
 		const app = await loadApp('esbuildFile')
 
 		const invalid = await app.handle(

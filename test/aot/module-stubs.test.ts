@@ -77,8 +77,16 @@ const stubbed = (text: string) =>
 	Object.fromEntries(
 		(Object.keys(MARKER) as Stub[]).map((stub) => {
 			const marker = text.includes(MARKER[stub])
+			const real = text.includes(REAL[stub])
+			if (stub === 'schemaSnapshot') {
+				// `base` reaches `schema-snapshot` only via `type/bridge` +
+				// `ReconstructImpl`, so sealed schema-free bundles drop it
+				// by tree-shaking without hitting the stub filter
+				if (marker) expect(real).toBe(false)
+				return [stub, !real]
+			}
 			// a stub that applied must also have dropped the real module
-			expect(text.includes(REAL[stub])).toBe(!marker)
+			expect(real).toBe(!marker)
 			return [stub, marker]
 		})
 	) as Record<Stub, boolean>
@@ -196,13 +204,60 @@ describe('AOT module stubs', () => {
 		expect((await app.handle(req('/', json({ name: 1 })))).status).toBe(422)
 	})
 
+	// a response validator moves a route off the compact mapper, but only a
+	// `set` / cookie / hook effect can put a cookie on the response
+	it('stubs the cookie jar and serializer for a response-schema route', async () => {
+		const text = await build('response')
+		expect(stubbed(text).cookieJar).toBe(true)
+
+		const app = await load(text)
+		const ok = await app.handle(req('/'))
+		await expect(ok.text()).resolves.toBe('ok')
+		expect(ok.headers.getAll('set-cookie')).toEqual([])
+		// a failed response check is a server fault, not a cookie path
+		expect((await app.handle(req('/bad'))).status).toBe(500)
+		expect((await app.handle(req('/nope'))).status).toBe(404)
+	})
+
+	// each writes `set.cookie` from a different place on a response-schema
+	// route; a stubbed serializer would throw on the response instead
+	for (const [name, body] of [
+		['response-set', 'ok'],
+		['response-hook', 'ok'],
+		['response-derive', 'ok'],
+		['response-error', 'handled'],
+		['response-derive-return', 'ok'],
+		['response-adapter', 'ok']
+	] as const)
+		it(`keeps the cookie serializer when a response-schema route can write set.cookie (${name})`, async () => {
+			const text = await build(name)
+			expect(stubbed(text).cookieJar).toBe(false)
+
+			const app = await load(text)
+			const res = await app.handle(req('/'))
+			await expect(res.text()).resolves.toBe(body)
+			expect(res.headers.getAll('set-cookie')).toEqual(['seen=1'])
+		})
+
 	// the stub throws on every schema it is handed, so the build-time strip
 	// decision must match every runtime snapshot call, not only the schemas
 	// a route can reach: a trailing guard or an unused app's model counts
-	it('keeps schema snapshot for a schema no route reaches', async () => {
+	it('does not arm schema snapshot stub for a schema no route reaches', async () => {
+		const snapshotPath = resolve(
+			import.meta.dir,
+			'../../src/schema-snapshot.ts'
+		)
 		for (const name of ['trailing-guard', 'unused-model']) {
+			const entry = `test/aot/fixtures/stub-modules-${name}-app.ts`
+			const hooks = createAotPluginHooks(entry, {
+				registerFrom: REGISTER_FROM,
+				routeShapeFrom: ROUTE_SHAPE_FROM
+			})
+			await hooks.buildStart()
+			expect(hooks.transform('', snapshotPath)).toBeUndefined()
+
 			const text = await build(name)
-			expect(stubbed(text).schemaSnapshot).toBe(false)
+			expect(text).not.toContain(MARKER.schemaSnapshot)
 
 			const app = await load(text)
 			await expect(
@@ -216,6 +271,7 @@ describe('AOT module stubs', () => {
 	it('stubs schema snapshot when the bundle keeps the AOT plugin', async () => {
 		const text = await build('aot-import')
 		expect(stubbed(text).schemaSnapshot).toBe(true)
+		expect(text).toContain(MARKER.schemaSnapshot)
 
 		const app = await load(text)
 		await expect(app.handle(req('/')).then((r) => r.text())).resolves.toBe(
@@ -319,7 +375,7 @@ describe('AOT module stubs', () => {
 				used.add(/^v[rs]\d+$/.test(name) ? 'va' : name)
 
 		// cookie jar, body validation and the route error hook all link
-		for (const name of ['bcj', 'cc', 'va', 'pj', 'er', 'fbr'])
+		for (const name of ['bcj', 'cc', 'va', 'pj', 'er', 'aes'])
 			expect(used).toContain(name)
 
 		const table = hooks.transform(

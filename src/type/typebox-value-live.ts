@@ -1,9 +1,9 @@
-import { Compile } from 'typebox/compile'
-import { Build, Compile as SchemaCompile } from 'typebox/schema'
 import {
+	Build,
 	Check,
 	Clean,
 	Clone,
+	Compile,
 	Create,
 	Decode,
 	DecodeUnsafe,
@@ -11,8 +11,12 @@ import {
 	Encode,
 	EncodeUnsafe,
 	Errors,
-	HasCodec
-} from 'typebox/value'
+	HasCodec,
+	NextStack,
+	ResolveRef,
+	SchemaCompile,
+	Stack
+} from './typebox-value-ops'
 import { Settings } from 'typebox/system'
 
 import type { TypeboxNamespaces } from './typebox-value'
@@ -41,7 +45,10 @@ export {
 	EncodeUnsafe,
 	Errors,
 	HasCodec,
+	NextStack,
+	ResolveRef,
 	SchemaCompile,
+	Stack,
 	Build,
 	Compile
 }

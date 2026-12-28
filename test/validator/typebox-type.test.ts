@@ -30,17 +30,65 @@ describe('typebox-type', () => {
 		ops.Null()
 
 		const type = await import('typebox/type')
+		const system = await import('typebox/system')
 
-		expect(ops.Codec).toBe(type.Codec)
-		expect(ops.Decode).toBe(type.Decode)
-		expect(ops.Evaluate).toBe(type.Evaluate)
-		expect(ops.Intersect).toBe(type.Intersect)
-		expect(ops.Module).toBe(type.Module)
-		expect(ops.Null).toBe(type.Null)
-		expect(ops.Ref).toBe(type.Ref)
-		expect(ops.Refine).toBe(type.Refine)
-		expect(ops.Undefined).toBe(type.Undefined)
-		expect(ops.Unsafe).toBe(type.Unsafe)
+		expect(ops.loadTypeNamespace().system.Settings).toBe(system.Settings)
+
+		const sameSchema = (actual: object, expected: object) => {
+			expect(actual).toEqual(expected)
+			expect(Object.getOwnPropertyDescriptors(actual)).toEqual(
+				Object.getOwnPropertyDescriptors(expected)
+			)
+		}
+
+		sameSchema(ops.Null(), type.Null())
+		sameSchema(ops.Undefined(), type.Undefined())
+		sameSchema(ops.Ref('User'), type.Ref('User'))
+		sameSchema(
+			ops.Unsafe({ type: 'string' }),
+			type.Unsafe({ type: 'string' })
+		)
+
+		const intersected = ops.Intersect([
+			type.Object({ a: type.String() }),
+			type.Object({ b: type.Number() })
+		])
+		sameSchema(
+			intersected,
+			type.Intersect([
+				type.Object({ a: type.String() }),
+				type.Object({ b: type.Number() })
+			])
+		)
+		sameSchema(ops.Evaluate(intersected), type.Evaluate(intersected))
+
+		const check = (v: string) => v.length > 0
+		const err = () => 'empty'
+		sameSchema(
+			ops.Refine(type.String(), check, err),
+			type.Refine(type.String(), check, err)
+		)
+
+		const decode = (v: string) => Number(v)
+		const encode = (v: number) => String(v)
+		sameSchema(
+			ops.Codec(type.String()).Decode(decode).Encode(encode),
+			type.Codec(type.String()).Decode(decode).Encode(encode)
+		)
+		const decOps = ops.Decode(type.String(), decode)
+		const decType = type.Decode(type.String(), decode)
+		expect(decOps['~codec'].decode('42')).toBe(
+			decType['~codec'].decode('42')
+		)
+		expect(() => decOps['~codec'].encode(42 as any)).toThrow(
+			'Encode not implemented'
+		)
+
+		const decls = {
+			User: type.Object({ name: type.String() }),
+			Wrap: type.Object({ user: type.Ref('User') })
+		}
+		expect(ops.Module(decls)).toEqual(type.Module(decls))
 	})
 
 	/**
@@ -116,6 +164,7 @@ describe('typebox-type', () => {
 
 		for (const key of Object.keys(live) as (keyof typeof live)[]) {
 			if (
+				key === 'applyDefaultSettings' ||
 				key === 'injectTypeboxType' ||
 				key === 'loadTypeNamespace' ||
 				key === 'mutableTypes' ||

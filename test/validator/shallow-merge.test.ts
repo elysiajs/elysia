@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'bun:test'
 import { t } from '../../src'
-import { shallowMergeObjects } from '../../src/type/validator'
+import { mergeSchemas } from '../../src/type/validator/merge'
 import { Evaluate, Intersect } from 'typebox/type'
 import { Check, Decode, Errors } from 'typebox/value'
 
@@ -13,8 +13,7 @@ const decode = (s: any, v: unknown) => {
 }
 
 const expectEquivalent = (mk: () => any[], values: unknown[]) => {
-	const fast = shallowMergeObjects(mk())
-	expect(fast).not.toBeNull()
+	const fast = mergeSchemas(mk())
 	const slow = Evaluate(Intersect(mk() as any))
 
 	expect(Object.keys((fast as any).properties).sort()).toEqual(
@@ -33,7 +32,7 @@ const expectEquivalent = (mk: () => any[], values: unknown[]) => {
 	}
 }
 
-describe('shallowMergeObjects matches evaluated intersections', () => {
+describe('mergeSchemas matches evaluated intersections', () => {
 	it('merges disjoint required primitive properties', () => {
 		expectEquivalent(
 			() => [t.Object({ id: t.Number() }), t.Object({ tok: t.String() })],
@@ -73,7 +72,7 @@ describe('shallowMergeObjects matches evaluated intersections', () => {
 		)
 	})
 
-	it('merges an optional property without falling back to Evaluate', () => {
+	it('merges an optional property', () => {
 		expectEquivalent(
 			() => [
 				t.Object({ id: t.Number() }),
@@ -116,47 +115,50 @@ describe('shallowMergeObjects matches evaluated intersections', () => {
 	})
 })
 
-describe('shallowMergeObjects returns null when a shallow merge is unsafe', () => {
-	it('rejects overlapping keys', () => {
-		expect(
-			shallowMergeObjects([
-				t.Object({ id: t.Number() }),
-				t.Object({ id: t.String() })
-			])
-		).toBeNull()
+// Evaluate keeps one side of a shared key and drops object-level constraints,
+// so these can't be compared with it
+describe('mergeSchemas keeps what evaluated intersections lose', () => {
+	it('requires both types on a shared key', () => {
+		const merged = mergeSchemas([
+			t.Object({ id: t.Number() }),
+			t.Object({ id: t.String() })
+		])
+
+		expect(Check(merged, { id: 1 })).toBe(false)
+		expect(Check(merged, { id: 'a' })).toBe(false)
 	})
 
-	it('rejects a non-object member', () => {
-		expect(
-			shallowMergeObjects([
-				t.Object({ a: t.Number() }),
-				t.String() as any
-			])
-		).toBeNull()
+	it('requires a member that is not an object', () => {
+		const merged = mergeSchemas([t.Object({ a: t.Number() }), t.String()])
+
+		expect(Check(merged, { a: 1 })).toBe(false)
+		expect(Check(merged, 'a')).toBe(false)
 	})
 
-	it('rejects an additionalProperties option', () => {
-		expect(
-			shallowMergeObjects([
-				t.Object({ a: t.Number() }, { additionalProperties: false }),
-				t.Object({ b: t.String() })
-			])
-		).toBeNull()
+	it('allows the keys of the other member on a closed object', () => {
+		const merged = mergeSchemas([
+			t.Object({ a: t.Number() }, { additionalProperties: false }),
+			t.Object({ b: t.String() })
+		])
+
+		expect(Check(merged, { a: 1, b: 'x' })).toBe(true)
+		expect(Check(merged, { a: 1, b: 'x', c: 1 })).toBe(false)
 	})
 
-	it('rejects an object-level constraint', () => {
-		expect(
-			shallowMergeObjects([
-				t.Object({ a: t.Number() }, { minProperties: 1 }),
-				t.Object({ b: t.String() })
-			])
-		).toBeNull()
+	it('keeps an object-level constraint', () => {
+		const merged = mergeSchemas([
+			t.Object({ a: t.Optional(t.Number()) }, { minProperties: 2 }),
+			t.Object({ b: t.String() })
+		])
+
+		expect(Check(merged, { b: 'x' })).toBe(false)
+		expect(Check(merged, { a: 1, b: 'x' })).toBe(true)
 	})
 })
 
 describe('getter-valued schema options', () => {
 	it('preserves and enforces a getter-valued constraint', () => {
-		const merged = shallowMergeObjects([
+		const merged = mergeSchemas([
 			t.Object({
 				a: t.Number({
 					get minimum() {
@@ -167,7 +169,6 @@ describe('getter-valued schema options', () => {
 			t.Object({ b: t.String() })
 		])
 
-		expect(merged).not.toBeNull()
 		expect(Check(merged as any, { a: 5, b: 'x' })).toBe(false)
 		expect(Check(merged as any, { a: 5000, b: 'x' })).toBe(true)
 	})

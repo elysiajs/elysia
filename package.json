@@ -1,7 +1,7 @@
 {
 	"name": "elysia",
 	"description": "Ergonomic Framework for Human",
-	"version": "2.0.0-rc.3",
+	"version": "2.0.0-rc.13",
 	"author": {
 		"name": "saltyAom",
 		"url": "https://github.com/SaltyAom",
@@ -145,6 +145,12 @@
 			"import": "./dist/plugin/auto-head.mjs",
 			"require": "./dist/plugin/auto-head.js"
 		},
+		"./sucrose": {
+			"aot": "./src/sucrose.ts",
+			"types": "./dist/sucrose.d.ts",
+			"import": "./dist/sucrose.mjs",
+			"require": "./dist/sucrose.js"
+		},
 		"./trace": {
 			"aot": "./src/plugin/trace.ts",
 			"types": "./dist/plugin/trace.d.ts",
@@ -186,6 +192,12 @@
 			"types": "./dist/utils.d.ts",
 			"import": "./dist/utils.mjs",
 			"require": "./dist/utils.js"
+		},
+		"./value-ops": {
+			"aot": "./src/type/typebox-value-ops.ts",
+			"types": "./dist/type/typebox-value-ops.d.ts",
+			"import": "./dist/type/typebox-value-ops.mjs",
+			"require": "./dist/type/typebox-value-ops.mjs"
 		},
 		"./websocket": {
 			"aot": "./src/plugin/websocket.ts",
@@ -253,19 +265,19 @@
 	],
 	"dependencies": {
 		"deuri": "^3.0.0",
-		"memoirist": "1.2.4"
+		"memoirist": "1.2.5"
 	},
 	"devDependencies": {
 		"@eslint/js": "^10.0.1",
 		"@rspack/core": "^2.1.4",
-		"@types/bun": "^1.3.5",
+		"@types/bun": "^1.5.0",
 		"@typescript-eslint/eslint-plugin": "^8.30.1",
 		"@typescript-eslint/parser": "^8.30.1",
 		"arktype": "^2.1.22",
 		"esbuild": "0.25.4",
 		"eslint": "^9.24.0",
 		"eslint-plugin-sonarjs": "^4.0.2",
-		"exact-mirror": "^1.2.7",
+		"exact-mirror": "^1.2.8",
 		"expect-type": "^1.2.1",
 		"file-type": "^22.0.0",
 		"globals": "^17.4.0",
@@ -280,8 +292,8 @@
 		"zod": "^4.1.5"
 	},
 	"peerDependencies": {
-		"@types/bun": ">= 1.3.0",
-		"exact-mirror": ">= 1.2.7",
+		"@types/bun": ">= 1.4.0",
+		"exact-mirror": ">= 1.2.8",
 		"openapi-types": ">= 12.0.0",
 		"typebox": ">= 1.3.35",
 		"typescript": ">= 5.7.0"

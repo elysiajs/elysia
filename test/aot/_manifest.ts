@@ -17,7 +17,13 @@ import { expect } from 'bun:test'
 import type { AnyElysia } from '../../src'
 import { CheckContext } from 'typebox/schema'
 import { buildCoercedFromPlan } from '../../src/type/coerce-plan'
-import { routeShape } from '../../src/compile/handler/route-shape'
+import {
+	buildFindCustomError,
+	buildFrozenRouteValidator,
+	checkFileTypes,
+	resolveHandlerParams,
+	routeShape
+} from '../../src/compile/handler/route-shape'
 import { Guard } from 'typebox/guard'
 import { Format } from 'typebox/format'
 import { Hashing } from 'typebox/system'
@@ -53,14 +59,22 @@ export const claimManifest = (
 	return { '~programId': id }
 }
 
+// same contract as the helper `emitModule` writes into the manifest
+export const requireFormat = (name: string) => {
+	const check = Format.Get(name)
+	if (!check) throw new Error(`format "${name}" is not registered`)
+	return check
+}
+
 // `new Function` receives the module globals that generated imports normally bind.
 const fn = (src: string) =>
-	new Function('CheckContext', 'Guard', 'Format', 'Hashing', `return ${src}`)(
-		CheckContext,
-		Guard,
-		Format,
-		Hashing
-	)
+	new Function(
+		'CheckContext',
+		'Guard',
+		'requireFormat',
+		'Hashing',
+		`return ${src}`
+	)(CheckContext, Guard, requireFormat, Hashing)
 
 /**
  * Evaluate a generated manifest module (`compileToSource` output) in-process
@@ -83,6 +97,11 @@ export const evalRegistration = (
 		'Reconstruct',
 		'buildCoercedFromPlan',
 		'routeShape',
+		'installReplay',
+		'resolveHandlerParams',
+		'buildFrozenRouteValidator',
+		'buildFindCustomError',
+		'checkFileTypes',
 		'CheckContext',
 		'Guard',
 		'Format',
@@ -100,6 +119,12 @@ export const evalRegistration = (
 		undefined,
 		buildCoercedFromPlan,
 		routeShape,
+		// the `Compiled` stub is no copy to check, installed above already
+		() => {},
+		resolveHandlerParams,
+		buildFrozenRouteValidator,
+		buildFindCustomError,
+		checkFileTypes,
 		CheckContext,
 		Guard,
 		Format,
@@ -133,7 +158,8 @@ export const materialiseHandlers = (
 			f: h.code
 				? (fn(Source.handlerFactory(h.alias, h.code)) as any)
 				: undefined,
-			k: h.k
+			k: h.k,
+			...(h.light && { l: h.light })
 		}
 	}
 	return m
@@ -313,16 +339,18 @@ export const materialise = (
 
 		// Per-field custom error checks.
 		if (c.customErrors?.length)
-			entry.ce = c.customErrors.map((e) => ({
-				p: e.path,
-				c: fn(
-					Source.checkFactory(
-						e.identifier,
-						Source.checkCode(e.checkDefs, e.checkValue)
-					)
-				),
-				...(e.external ? { e: 1 } : {})
-			}))
+			entry.ce = c.customErrors.map(
+				(e) =>
+					e && {
+						c: fn(
+							Source.checkFactory(
+								e.identifier,
+								Source.checkCode(e.checkDefs, e.checkValue)
+							)
+						),
+						...(e.external ? { e: 1 } : {})
+					}
+			)
 
 		// Inner ObjectString and ArrayString codec nodes.
 		if (c.innerCodecs?.length)

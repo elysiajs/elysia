@@ -43,11 +43,15 @@ export function defaultWSParse(message: string | Buffer | Uint8Array): unknown {
 export function createMessageParser(
 	parsers:
 		| Array<(ws: any, message: unknown) => unknown | Promise<unknown>>
-		| undefined
+		| undefined,
+	// a string body takes the frame as sent: `42` is not a number
+	raw?: boolean
 ) {
+	const parseDefault = raw ? (message: unknown) => message : defaultWSParse
+
 	if (!parsers || parsers.length === 0)
 		return function parse(_ws: unknown, rawMessage: string | Buffer) {
-			return defaultWSParse(rawMessage)
+			return parseDefault(rawMessage)
 		}
 
 	// Resume the parser chain from `next` after the first Promise.
@@ -70,7 +74,7 @@ export function createMessageParser(
 	}
 
 	return function parse(ws: unknown, rawMessage: string | Buffer) {
-		let value = defaultWSParse(rawMessage)
+		let value = parseDefault(rawMessage)
 
 		for (let i = 0; i < parsers.length; i++) {
 			const r = parsers[i](ws, value)

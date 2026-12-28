@@ -1,7 +1,7 @@
 import { Decode } from '../typebox-type'
 import type { Type } from 'typebox'
 
-import { isBlob, isEmpty } from '../../utils'
+import { freeze, isArray, isBlob, isEmpty } from '../../utils'
 import { ELYSIA_TYPES } from '../constants'
 import type { FileOptions, FilesOptions } from '../types'
 import { ArrayType } from './array'
@@ -48,7 +48,7 @@ export function Files(options?: FilesOptions): TFiles {
 	BaseFiles ??= filesUnion()
 
 	if (!options || isEmpty(options))
-		return (emptyFiles ??= Object.freeze(
+		return (emptyFiles ??= freeze(
 			elyType(ELYSIA_TYPES.Files, cloneSchema(BaseFiles))
 		)) as unknown as TFiles
 
@@ -71,32 +71,20 @@ function FilesWithProperty(options: FilesOptions) {
 		? BaseFiles
 		: filesUnion(fileOptions)
 
+	const fileCount = (value: unknown) =>
+		isArray(value) ? value.length : isBlob(value) ? 1 : 0
+
 	const refines: RefinesType<File[]> = []
 
 	if (options.minItems !== undefined)
 		refines.push([
-			(value) => {
-				const length = Array.isArray(value)
-					? value.length
-					: isBlob(value)
-						? 1
-						: 0
-
-				return length >= options.minItems!
-			},
+			(v) => fileCount(v) >= options.minItems!,
 			`Expect at least ${options.minItems} files`
 		])
 
 	if (options.maxItems !== undefined)
 		refines.push([
-			(value) => {
-				const len = Array.isArray(value)
-					? value.length
-					: isBlob(value)
-						? 1
-						: 0
-				return len <= options.maxItems!
-			},
+			(v) => fileCount(v) <= options.maxItems!,
 			`Expect less than ${options.maxItems} files`
 		])
 

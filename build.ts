@@ -1,6 +1,8 @@
 import { build } from 'tsdown'
+import packageJson from './package.json'
 
 const LAZY_SHIM = /^\.\/typebox-(?:value-ops|system-lite)$/
+const ESM_ONLY_SHIM = /^\.\/typebox-system-lite$/
 
 await build({
 	entry: ['src/**/*.ts'],
@@ -25,15 +27,28 @@ await build({
 	outputOptions: { polyfillRequire: false, comments: { jsdoc: false } },
 	plugins: [
 		{
+			name: 'inline-package-version',
+			transform: (code: string, id: string) =>
+				id.replace(/\\/g, '/').endsWith('/src/compile/aot.ts')
+					? code.replace(
+							"import packageJson from '../../package.json'",
+							`const packageJson = { version: ${JSON.stringify(packageJson.version)} }`
+						)
+					: null
+		},
+		{
 			name: 'lazy-shim-extension',
-			renderChunk: (code: string) =>
-				code.replace(
+			renderChunk: (code: string, chunk: { fileName: string }) => {
+				const ext = chunk.fileName.endsWith('.mjs') ? '.mjs' : '.js'
+				return code.replace(
 					new RegExp(
 						`(["'])(${LAZY_SHIM.source.slice(1, -1)})\\1`,
 						'g'
 					),
-					'$1$2.mjs$1'
+					(_, quote: string, spec: string) =>
+						`${quote}${spec}${ESM_ONLY_SHIM.test(spec) ? '.mjs' : ext}${quote}`
 				)
+			}
 		},
 		{
 			// Bun skips its transpiler for a file that opens with `// @bun`, as

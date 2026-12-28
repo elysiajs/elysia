@@ -1,12 +1,16 @@
 import { RouteValidator } from '../validator/route'
 import {
-	buildFrozenRouteValidator,
-	isBridgeNotInitialized
-} from '../compile/handler/frozen-validator'
-import { isBridgeLive } from '../type/bridge'
-import { ELYSIA_TYPES } from '../type/constants'
-import { assignOwn, EmptyObject, isSocketQuiet, nullObject } from '../utils'
-import { frozenRootOf } from '../generation'
+	getQueryParseChannels,
+	isBridgeLive,
+	isMaybeEmptySchema
+} from '../type/bridge'
+import {
+	EmptyObject,
+	frozenRootOf,
+	isSocketQuiet,
+	list,
+	nullObject
+} from '../utils'
 import { sucrose } from '../sucrose'
 import { parseQueryFromURL } from '../parse-query'
 import { compileCookieConfig } from '../cookie/config'
@@ -14,15 +18,14 @@ import {
 	buildCookieJar,
 	hasSyncHmac,
 	parseCookieRaw,
-	parseCookieRawDeferred,
 	parseCookieRawLazy,
 	signCookieValues
 } from '../cookie/utils'
 import {
 	deriveModes,
-	getQueryParseChannels,
 	joinDeriveEntries,
-	replaceDeriveContext
+	replaceDeriveContext,
+	mergeDerive
 } from '../compile/handler/utils'
 import {
 	composeRouteHook,
@@ -35,7 +38,12 @@ import {
 	inAotBuild,
 	Compiled,
 	aotDriftMessage,
-	warnAotDrift
+	reportAotDrift,
+	frozenRouteValidator,
+	getReconstruct,
+	isBridgeNotInitialized,
+	warnAotDrift,
+	type CapturedHandler
 } from '../compile/aot'
 
 import {
@@ -61,7 +69,6 @@ import {
 import {
 	adoptErrorType,
 	fallbackErrorResponse,
-	createErrorHandler,
 	resolveStatus
 } from '../handler/error'
 import {
@@ -73,8 +80,9 @@ import {
 	returnedErrorClasses
 } from '../handler/utils'
 
-import { isBun } from '../universal/constants'
+import { isBun } from '../constants'
 import { mapResponse } from '../adapter/web-standard/handler'
+import { handleSet, materializeSetHeaders } from '../adapter/utils'
 
 import type { AnyElysia } from '../base'
 import type { Context } from '../context'
@@ -82,8 +90,10 @@ import type {
 	AnyWSLocalHook,
 	ServerWebSocket,
 	WebSocketHandler,
+	WSAfterResponse,
 	WSOptions,
-	WSOptionsEntry
+	WSOptionsEntry,
+	WSUpgradeHandler
 } from './types'
 import type { InternalRoute, AppHook } from '../types'
 
@@ -171,14 +181,20 @@ async function frameOfHTTPBody(
 export async function handleWSResponse(
 	ws: ElysiaWS<any>,
 	value: unknown,
-	mapResponses: readonly AnyFn[]
+	mapResponses: readonly AnyFn[],
+	// an error hook's answer has a status of its own, its schema applies
+	status?: number,
+	/** a generator resumed after its first yield */
+	onFeed?: () => void
 ): Promise<void> {
 	if (value === undefined) return
 
 	if (isGeneratorObject(value)) {
 		const iter = value as Iterator<unknown> | AsyncIterator<unknown>
 		try {
-			while (true) {
+			for (let started = false; ; started = true) {
+				if (started) onFeed?.()
+
 				// a native Promise first, as HTTP's first step: an own `then`
 				// may shadow its method. Then any thenable a custom iterator
 				// hands back, as HTTP's later pulls
@@ -188,7 +204,9 @@ export async function handleWSResponse(
 						? await step
 						: step
 
-				if (done) return
+				// a closed socket never drains, an empty or skipped chunk
+				// would keep the generator running for good
+				if (done || ws.readyState > 1) return
 
 				if (yielded === undefined) continue
 
@@ -197,16 +215,16 @@ export async function handleWSResponse(
 					: yielded
 				if (isHTTPBody(mapped)) mapped = await frameOfHTTPBody(mapped)
 
-				const frame = await ws['~frame'](mapped)
+				const frame = await ws['~frame'](mapped, status)
 				if (frame === null) continue
 
-				let status = ws.raw.send(frame)
+				let sent = ws.raw.send(frame)
 				const canBackpressure = !isEmptyPayload(frame)
 
 				while (
 					canBackpressure &&
-					typeof status === 'number' &&
-					status <= 0
+					typeof sent === 'number' &&
+					sent <= 0
 				) {
 					// closing
 					if (ws.readyState >= 2) return
@@ -215,8 +233,8 @@ export async function handleWSResponse(
 
 					if (ws.readyState >= 2) return
 
-					if (status === -1) break
-					status = ws.raw.send(frame)
+					if (sent === -1) break
+					sent = ws.raw.send(frame)
 				}
 			}
 		} finally {
@@ -234,7 +252,7 @@ export async function handleWSResponse(
 		: value
 	if (isHTTPBody(mapped)) mapped = await frameOfHTTPBody(mapped)
 
-	const frame = await ws['~frame'](mapped)
+	const frame = await ws['~frame'](mapped, status)
 	if (frame !== null) ws.raw.send(frame)
 }
 
@@ -263,7 +281,7 @@ function wsErrorFrameFallback(error: any): string | Promise<string> {
 
 	try {
 		const status = resolveStatus(error?.status)
-		if (typeof status === 'number' && !(status >= 100)) return masked()
+		if (typeof status === 'number' && status < 100) return masked()
 
 		const served = fallbackErrorResponse(
 			{
@@ -357,12 +375,7 @@ const wsOptions = [
 export function buildWSRoute(
 	route: InternalRoute,
 	app: AnyElysia
-): [
-	fetch: (
-		context: Context
-	) => Promise<Response | undefined> | Response | undefined,
-	options: Partial<WebSocketHandler<any>>
-] {
+): [fetch: WSUpgradeHandler, options: Partial<WebSocketHandler<any>>] {
 	const localHook = resolveWSLocalHook(
 		localMacroRoot(
 			(route[7] as AnyElysia) ?? (route[3] as AnyElysia) ?? app,
@@ -395,14 +408,17 @@ export function buildWSRoute(
 	const programId = frozenRootOf(app)['~programId']
 	const captured = Compiled.getHandler(programId, 'WS', route[1])
 	let live = false
+	let entry: CapturedHandler | undefined
 	if (inAotBuild())
-		Capture.handler({
-			method: 'WS',
-			path: route[1],
-			alias: '',
-			code: '',
-			k: Compiled.routeShape?.(composed, undefined, app)
-		})
+		Capture.handler(
+			(entry = {
+				method: 'WS',
+				path: route[1],
+				alias: '',
+				code: '',
+				k: Compiled.routeShape?.(composed, undefined, app)
+			})
+		)
 	else if (Compiled.hasProgram(programId)) {
 		const shape = Compiled.routeShape?.(composed, undefined, app)
 		live = shape === undefined || captured?.k !== shape
@@ -411,7 +427,7 @@ export function buildWSRoute(
 	const frozenEager =
 		isBridgeLive() || live
 			? undefined
-			: buildFrozenRouteValidator(
+			: frozenRouteValidator(
 					composed as any,
 					app,
 					'WS',
@@ -432,12 +448,15 @@ export function buildWSRoute(
 			})
 		} catch (error) {
 			if (!isBridgeNotInitialized(error)) throw error
-			if (live)
+			if (live) {
+				reportAotDrift('WS', route[1], error)
+
 				throw new Error(aotDriftMessage('WS', route[1]), {
 					cause: error
 				})
+			}
 
-			const frozen = buildFrozenRouteValidator(
+			const frozen = frozenRouteValidator(
 				composed as any,
 				app,
 				'WS',
@@ -452,23 +471,30 @@ export function buildWSRoute(
 
 	const responseValidator = validators.response
 
+	// a message is a success: an error status' schema is never its own
 	const defaultResponseValidator =
-		responseValidator?.get(200) ?? responseValidator?.values().next().value
+		responseValidator?.get(200) ??
+		Array.from(responseValidator ?? []).find(
+			([status]) => status < 300
+		)?.[1]
 	const responseMayReturnPromise = responseValidator
 		? Array.from(responseValidator.values()).some(
-				(validator: any) => validator.mayReturnPromise
+				// `{ 200: undefined }` declares a status without a schema
+				(validator: any) => validator?.mayReturnPromise
 			)
 		: false
 
-	const cookieRoot = composed.cookie as any
+	// the merged schema: a guard may require what the route has optional
+	const cookieRoot = (validators.cookie as any)?.schema
 	// t.MaybeEmpty is optional as a property only: an empty root jar is still validated
+	const isMaybeEmpty =
+		isMaybeEmptySchema ?? getReconstruct()?.isMaybeEmptySchema
 	const cookieIsOptional =
-		!!cookieRoot?.['~optional'] &&
-		cookieRoot['~elyTyp'] !== ELYSIA_TYPES.MaybeEmpty
+		!!cookieRoot?.['~optional'] && !isMaybeEmpty?.(cookieRoot)
 
-	const queryChannels = getQueryParseChannels(
-		(validators.query as any)?.schema
-	)
+	const queryChannels = (
+		getQueryParseChannels ?? getReconstruct()?.getQueryParseChannels
+	)?.((validators.query as any)?.schema)
 	const queryArray = queryChannels?.array
 	const queryObject = queryChannels?.object
 
@@ -533,36 +559,38 @@ export function buildWSRoute(
 		flatAppHook.error as any
 	)
 
-	const finalizeOwnError = finalizeRouteErrorOf({
-		error: errorHandlers as any,
-		mapResponse: mapResponses as any
-	})
-
 	const errorClasses = returnedErrorClasses({ error: errorHandlers })
 	// a returned error answers as a thrown one, as on HTTP: checked before
 	// a thenable is assimilated, and on what it resolves to
 	const forward = errorClasses ? forwardErrorOf(errorClasses) : forwardError
 
 	// analyze without schema
-	const inference = sucrose(hook.message as any, {
-		beforeHandle: [
-			...allBeforeHandles,
-			hook.open,
-			hook.close,
-			hook.drain,
-			hook.ping,
-			hook.pong,
-			typeof hook.upgrade === 'function' ? hook.upgrade : undefined
-		].filter(Boolean) as any,
-		parse: parseHooks as any,
-		transform: transforms as any,
-		error: errorHandlers as any,
-		afterHandle: afterHandles as any,
-		mapResponse: mapResponses as any,
-		afterResponse: afterResponses as any
-	})
+	const inference = sucrose(
+		hook.message as any,
+		{
+			beforeHandle: [
+				...allBeforeHandles,
+				...concatHooks(
+					hook.open as any,
+					hook.close as any,
+					hook.drain as any,
+					hook.ping as any,
+					hook.pong as any
+				),
+				typeof hook.upgrade === 'function' ? hook.upgrade : undefined
+			].filter(Boolean) as any,
+			parse: parseHooks as any,
+			transform: transforms as any,
+			error: errorHandlers as any,
+			afterHandle: afterHandles as any,
+			mapResponse: mapResponses as any,
+			afterResponse: afterResponses as any
+		},
+		true
+	)
 
-	const needsCookie = !!(validators.cookie || inference.cookie)
+	const readsCookie = captured && !live ? !!captured.c : inference.cookie
+	const needsCookie = !!(validators.cookie || readsCookie)
 	// a hook can write `set.cookie` without reading `cookie`: a signing config
 	// still signs it, as on an HTTP route, the upgrade just gets no jar
 	const cookieConfig =
@@ -575,20 +603,30 @@ export function buildWSRoute(
 				)
 			: undefined
 
+	// strip mode stubs the cookie modules only when no WS route built a config
+	if (entry) {
+		entry.cookie = !!cookieConfig
+		entry.readsCookie = readsCookie
+	}
+
 	// sign like an HTTP route when a hook or error answers with HTTP
 	const signCookies = cookieConfig?.hasSign
 		? (set: Context['set']) =>
 				signCookieValues(set.cookie, cookieConfig, set)
 		: undefined
 
-	const parseMessage = createMessageParser(parseHooks as any)
+	const parseMessage = createMessageParser(
+		parseHooks as any,
+		(validators.body as any)?.schema?.type === 'string'
+	)
 
 	// every HTTP answer from the upgrade lane ends as on HTTP: the route's
 	// mapResponse (first defined wins), signed cookies, then `set`
 	const finalizeUpgradeResponse = async (
 		response: unknown,
 		set: Context['set'],
-		context: Context
+		context: Context,
+		afterResponse: WSAfterResponse | undefined
 	) => {
 		if (mapResponses.length) {
 			;(context as any).responseValue = response
@@ -604,16 +642,24 @@ export function buildWSRoute(
 		}
 
 		// a failed sign drops signed cookies and throws: a 500
-		if (signCookies) await signCookies(set)
+		if (signCookies) {
+			// the body can write while it is mapped, signed in `handleSet`
+			;(set as { '~sign'?: Function })['~sign'] = signCookies
+			await signCookies(set)
+		}
 
-		return mapResponse(response, set, context.request)
+		const sent = await mapResponse(response, set, context.request)
+		afterResponse?.(context, sent.status, afterResponses as any)
+
+		return sent
 	}
 
-	const handleUpgradeError = createErrorHandler(
-		errorHandlers.length ? (errorHandlers as any) : undefined,
-		finalizeUpgradeResponse as any,
-		frozenRootOf(app)['~config']?.allowUnsafeValidationDetails
-	)
+	// an upgrade's error settles as a matched route's does
+	const finalizeOwnError = finalizeRouteErrorOf({
+		error: errorHandlers as any,
+		mapResponse: mapResponses as any,
+		runAfterResponse: afterResponses as any
+	})
 
 	async function handleError(ws: ElysiaWS<any>, error: unknown) {
 		const errCtx: any = Object.create(ws as any)
@@ -663,7 +709,12 @@ export function buildWSRoute(
 					set.status = 500
 
 				try {
-					await handleWSResponse(errCtx, r, mapResponses)
+					await handleWSResponse(
+						errCtx,
+						r,
+						mapResponses,
+						resolveStatus(set.status) as number
+					)
 				} catch (thrown) {
 					// it failed to send (a body read threw): say so, not nothing
 					await sendErrorFrame(ws, thrown)
@@ -714,16 +765,21 @@ export function buildWSRoute(
 		)
 	}
 
+	// Bun delivers no message to a closed socket, but one awaiting its hooks
+	// can outlive the close: drop it before the handler runs
+	const closing = (ws: ElysiaWS<any>) => ws.readyState > 1
+
 	function runMessageAsync(ws: ElysiaWS<any>, decoded: Promise<unknown>) {
 		return decoded.then(
-			(m) => runMessage(ws, m),
+			(m) => (closing(ws) ? undefined : runMessage(ws, m)),
 			(error) => onMessageValidationError(ws, error)
 		)
 	}
 
 	function dispatchParsedAsync(ws: ElysiaWS<any>, parsed: Promise<unknown>) {
 		return parsed.then(
-			(message) => dispatchParsedSync(ws, message),
+			(message) =>
+				closing(ws) ? undefined : dispatchParsedSync(ws, message),
 			(error) => handleError(ws, error)
 		)
 	}
@@ -748,12 +804,22 @@ export function buildWSRoute(
 		}
 	}
 
-	function dispatchParsedSync(ws: ElysiaWS<any>, message: unknown) {
+	function dispatchParsedSync(
+		ws: ElysiaWS<any>,
+		message: unknown,
+		transformed?: 1
+	): void | Promise<void> {
+		if (transforms.length && !transformed)
+			return transformMessage(ws, message).then(
+				(m) => dispatchParsedSync(ws, m, 1),
+				(error) => handleError(ws, error)
+			)
+
 		if (bodyValidator) {
 			let decoded: unknown
 
 			try {
-				decoded = bodyValidator.From(message, 'body')
+				decoded = bodyValidator.From(message, 'body', true)
 			} catch (error) {
 				return onMessageValidationError(ws, error)
 			}
@@ -784,14 +850,22 @@ export function buildWSRoute(
 		}
 	}
 
+	// `transform` gets the parsed message before validation, as on HTTP
+	async function transformMessage(ws: ElysiaWS<any>, message: unknown) {
+		ws.body = message as any
+
+		for (let i = 0; i < transforms.length; i++) {
+			const r = transforms[i](ws as any)
+			if (typeof (r as any)?.then === 'function') await r
+		}
+
+		return ws.body as unknown
+	}
+
 	async function runMessageFull(ws: ElysiaWS<any>, message: unknown) {
 		try {
 			ws.body = message as any
 
-			for (let i = 0; i < transforms.length; i++) {
-				const r = transforms[i](ws as any)
-				if (typeof (r as any)?.then === 'function') await r
-			}
 			// a beforeHandle answer skips the handler only: afterHandle still
 			// runs, as on HTTP
 			let response: unknown
@@ -803,6 +877,8 @@ export function buildWSRoute(
 					break
 				}
 			}
+
+			if (closing(ws)) return
 
 			if (response === undefined) {
 				const result = forward((hook.message as AnyFn)(ws, message))
@@ -852,8 +928,10 @@ export function buildWSRoute(
 			let message = parseMessage(ws as any, rawMessage)
 			if (message instanceof Promise) message = await message
 
+			if (transforms.length) message = await transformMessage(ws, message)
+
 			if (bodyValidator) {
-				const decoded = bodyValidator.From(message, 'body')
+				const decoded = bodyValidator.From(message, 'body', true)
 				message = decoded instanceof Promise ? await decoded : decoded
 			}
 
@@ -874,78 +952,148 @@ export function buildWSRoute(
 		? dispatchMessageFull
 		: dispatchMessageSync
 
-	function wrapLifecycle(fn: AnyFn | undefined, kind?: 'body' | 'close') {
-		if (!fn) return
+	// a macro and the route may both set one: each runs, a throw skips no other
+	function wrapLifecycle(
+		fns: AnyFn | AnyFn[] | undefined,
+		kind?: 'open' | 'body' | 'close'
+	) {
+		const hooks = concatHooks(fns)
+		if (hooks.length === 0) return
 
-		return async (connection: ElysiaWS<any>, a?: unknown, b?: unknown) => {
-			const ws: ElysiaWS<any> = Object.create(connection)
-			try {
-				if (kind === 'body') ws.body = a as any
-				else if (kind === 'close') {
-					;(ws as any).code = a
-					;(ws as any).reason = b
+		const call = (fn: AnyFn, ws: ElysiaWS<any>, a: unknown, b: unknown) =>
+			kind === 'close'
+				? fn(ws, a, b)
+				: kind === 'body'
+					? fn(ws, a)
+					: fn(ws)
+
+		const answer = (ws: ElysiaWS<any>, value: unknown, index: number) =>
+			handleWSResponse(
+				ws,
+				value,
+				mapResponses,
+				undefined,
+				// messages wait for every `open` hook, only the last may feed
+				kind === 'open' && index === hooks.length - 1
+					? () => ws.raw.data.opened?.()
+					: undefined
+			)
+
+		const finishAsync = async (
+			ws: ElysiaWS<any>,
+			a: unknown,
+			b: unknown,
+			start: number,
+			pending: Promise<void> | undefined,
+			firstResult: unknown,
+			isThenable: boolean
+		): Promise<void> => {
+			if (pending) await pending
+			else
+				try {
+					const resolved = isThenable
+						? forward(await firstResult)
+						: firstResult
+					if (resolved !== undefined)
+						await answer(ws, resolved, start - 1)
+				} catch (error) {
+					await handleError(ws, error)
 				}
 
-				const result = forward(
-					kind === 'close' ? fn(ws, a, b) : kind ? fn(ws, a) : fn(ws)
-				)
-				const resolved =
-					typeof (result as any)?.then === 'function'
-						? forward(await result)
-						: result
-				await handleWSResponse(ws, resolved, mapResponses)
-			} catch (error) {
-				await handleError(ws, error)
+			for (let i = start; i < hooks.length; i++) {
+				try {
+					const result = forward(call(hooks[i], ws, a, b))
+					const resolved =
+						typeof (result as any)?.then === 'function'
+							? forward(await result)
+							: result
+					if (resolved !== undefined) await answer(ws, resolved, i)
+				} catch (error) {
+					await handleError(ws, error)
+				}
+			}
+		}
+
+		return (
+			connection: ElysiaWS<any>,
+			a?: unknown,
+			b?: unknown
+		): void | Promise<void> => {
+			const ws: ElysiaWS<any> = Object.create(connection)
+			if (kind === 'body') ws.body = a as any
+			else if (kind === 'close') {
+				;(ws as any).code = a
+				;(ws as any).reason = b
+			}
+
+			for (let i = 0; i < hooks.length; i++) {
+				let result: unknown
+				let isThenable: boolean
+				try {
+					result = forward(call(hooks[i], ws, a, b))
+					isThenable = typeof (result as any)?.then === 'function'
+				} catch (error) {
+					return finishAsync(
+						ws,
+						a,
+						b,
+						i + 1,
+						handleError(ws, error),
+						undefined,
+						false
+					)
+				}
+
+				if (isThenable || result !== undefined)
+					return finishAsync(
+						ws,
+						a,
+						b,
+						i + 1,
+						undefined,
+						result,
+						isThenable
+					)
 			}
 		}
 	}
 
-	const onOpen = wrapLifecycle(hook.open as any)
+	const onOpen = wrapLifecycle(hook.open as any, 'open')
 	const onDrain = wrapLifecycle(hook.drain as any)
 	const onPing = wrapLifecycle(hook.ping as any, 'body')
 	const onPong = wrapLifecycle(hook.pong as any, 'body')
 	const onClose = wrapLifecycle(hook.close as any, 'close')
 
-	const fetchHandler = async (context: Context) => {
+	const fetchHandler = async (
+		context: Context,
+		afterResponse?: WSAfterResponse
+	) => {
 		const request = context.request
 		let upgraded = false
 
 		try {
-			if (validators.params) {
-				let r = (validators.params as any).From(
-					context.params ?? nullObject(),
-					'params'
-				)
-				if (r instanceof Promise) r = await r
-				context.params = r as any
-			}
+			// own header object, as on HTTP: the `.headers()` defaults are
+			// shared and not extensible
+			materializeSetHeaders((context as any).set)
+			;(context as any).route = route[1]
+
+			// raw input first, as on HTTP: `transform` reads and may rewrite
+			// it, validation then checks what it left
 			if (validators.query || inference.query) {
 				const url = request.url
-				let r: unknown = parseQueryFromURL(
+				;(context as any).query = parseQueryFromURL(
 					url,
 					(context as any).qi ?? url.indexOf('?'),
 					queryArray,
-					queryObject
+					queryObject,
+					(validators.query as any)?.mayReturnPromise
 				)
-
-				if (validators.query) {
-					r = validators.query.From(r, 'query')
-					if (r instanceof Promise) r = await r
-				}
-				;(context as any).query = r
 			}
 
-			if (validators.headers || inference.headers) {
-				let r: unknown = isBun
+			if (validators.headers || inference.headers)
+				(context as any).headers = isBun
 					? request.headers.toJSON()
 					: Object.fromEntries(request.headers)
-
-				if (validators.headers) {
-					r = validators.headers.From(r, 'headers')
-					if (r instanceof Promise) r = await r
-				}
-				;(context as any).headers = r
-			}
 
 			if (cookieConfig && needsCookie) {
 				const cookieHeader = request.headers.get('cookie')
@@ -955,7 +1103,7 @@ export function buildWSRoute(
 
 					let r: unknown = raw
 					if (!cookieIsOptional || Object.keys(raw).length) {
-						r = (validators.cookie as any).From(raw, 'cookie')
+						r = (validators.cookie as any).From(raw, 'cookie', true)
 						if (r instanceof Promise) r = await r
 					}
 
@@ -967,10 +1115,9 @@ export function buildWSRoute(
 				} else if (!cookieConfig.hasSign) {
 					;(context as any).cookie = buildCookieJar(
 						(context as any).set,
-						parseCookieRawDeferred(cookieHeader, cookieConfig),
+						parseCookieRawLazy(cookieHeader, cookieConfig, 1),
 						cookieConfig,
-						undefined,
-						1
+						2
 					)
 				} else if (hasSyncHmac && cookieConfig.verify === 'lazy') {
 					;(context as any).cookie = buildCookieJar(
@@ -997,6 +1144,36 @@ export function buildWSRoute(
 				if (typeof (r as any)?.then === 'function') await r
 			}
 
+			if (validators.params) {
+				let r = (validators.params as any).From(
+					context.params ?? nullObject(),
+					'params',
+					true
+				)
+				if (r instanceof Promise) r = await r
+				context.params = r as any
+			}
+
+			if (validators.query) {
+				let r = validators.query.From(
+					(context as any).query,
+					'query',
+					true
+				)
+				if (r instanceof Promise) r = await r
+				;(context as any).query = r
+			}
+
+			if (validators.headers) {
+				let r = validators.headers.From(
+					(context as any).headers,
+					'headers',
+					true
+				)
+				if (r instanceof Promise) r = await r
+				;(context as any).headers = r
+			}
+
 			for (let i = 0; i < allBeforeHandles.length; i++) {
 				const fn = allBeforeHandles[i]
 				let r: unknown = forward(fn(context as any))
@@ -1019,28 +1196,14 @@ export function buildWSRoute(
 									(context as any)[key],
 									previous
 								)
-						} else if (Object.hasOwn(r, '__proto__')) {
-							for (const key of Object.keys(r))
-								registerDeriveDisposable(
-									context,
-									(r as any)[key]
-								)
-							assignOwn(context as any, r)
-						} else {
-							// read once, as on HTTP: the instance registered
-							// is the one the context exposes, each once
-							const own: any = Object.assign({}, r)
-							for (const key of Reflect.ownKeys(own)) {
-								registerDeriveDisposable(context, own[key])
-								;(context as any)[key] = own[key]
-							}
-						}
+						} else mergeDerive(context, r)
 					}
 				} else if (r !== undefined) {
-					return finalizeUpgradeResponse(
+					return await finalizeUpgradeResponse(
 						r,
 						(context as any).set,
-						context
+						context,
+						afterResponse
 					)
 				}
 			}
@@ -1051,21 +1214,36 @@ export function buildWSRoute(
 						`[Elysia] WS ${route[1]}: context key "${key}" (from derive or decorate) collides with a WebSocket property; rename it`
 					)
 
-			let upgradeHeaders: Record<string, string> | undefined
+			let upgradeHeaders: Iterable<[string, any]> | undefined
 			if (hook.upgrade != null) {
 				const r =
 					typeof hook.upgrade === 'function'
 						? hook.upgrade(context as any)
 						: hook.upgrade
-				const resolved =
+				const resolved = forward(
 					typeof (r as any)?.then === 'function' ? await r : r
+				)
+				if (
+					resolved instanceof ElysiaStatus ||
+					resolved instanceof Response
+				)
+					return await finalizeUpgradeResponse(
+						resolved,
+						(context as any).set,
+						context,
+						afterResponse
+					)
+
 				if (resolved && typeof resolved === 'object')
-					upgradeHeaders = resolved as Record<string, string>
+					upgradeHeaders =
+						resolved instanceof Headers
+							? resolved
+							: Object.entries(resolved)
 			}
 
 			const server = (app as any).server as Server | null
 			if (!server)
-				return finalizeUpgradeResponse(
+				return await finalizeUpgradeResponse(
 					problemResponse({
 						status: 500,
 						type: 'internal-server-error',
@@ -1073,11 +1251,31 @@ export function buildWSRoute(
 						detail: 'WebSocket upgrade requires a running server. Call .listen() first.'
 					}),
 					(context as any).set,
-					context
+					context,
+					afterResponse
 				)
 
+			// the 101 carries what the hooks wrote, as an HTTP answer would:
+			// signed cookies and `set.headers`, the `upgrade` headers on top.
+			// A failed sign throws into the error lane before any upgrade
+			const set = (context as any).set as Context['set']
+			if (signCookies) await signCookies(set)
+			handleSet(set)
+
+			let headers = set.headers as any
+			if (upgradeHeaders) {
+				// a copy: a refused upgrade answers from `set` without these
+				headers = new Headers(headers)
+				for (const [key, value] of upgradeHeaders)
+					if (key.toLowerCase() !== 'set-cookie')
+						headers.set(key, value)
+					else
+						for (const cookie of list(value))
+							headers.append(key, cookie)
+			}
+
 			upgraded = server.upgrade(request, {
-				headers: upgradeHeaders,
+				headers,
 				data: {
 					id: undefined,
 					context: context as any,
@@ -1093,26 +1291,27 @@ export function buildWSRoute(
 			})
 
 			if (!upgraded)
-				return finalizeUpgradeResponse(
+				return await finalizeUpgradeResponse(
 					new Response('Expected a websocket connection', {
 						status: 400
 					}),
 					(context as any).set,
-					context
+					context,
+					afterResponse
 				)
 		} catch (error) {
-			try {
-				return (await handleUpgradeError(
-					context,
-					error as Error
-				)) as Response
-			} catch (thrown) {
-				return finalizeOwnError(app, context, thrown, signCookies) as
-					| Response
-					| Promise<Response>
-			}
+			// a forged signed cookie reads as absent, as on a route's error lane
+			if (signCookies)
+				Reflect.set((context as any).set, '~forgedAbsent', 1)
+
+			return await finalizeOwnError(app, context, error, signCookies)
 		} finally {
-			if (!upgraded && (context as any)['~dispose'])
+			// once afterResponse is scheduled, it releases them after its own
+			if (
+				!upgraded &&
+				(context as any)['~dispose'] &&
+				!(context as any)._arf
+			)
 				void drainDisposables(context)
 		}
 	}
@@ -1337,8 +1536,8 @@ export function buildGlobalWSHandler(): WebSocketHandler<WSConnectionData> {
 
 	const handler: WebSocketHandler<WSConnectionData> = {
 		message(ws, message) {
-			if (lifecycle?.closing) return
 			const data = ws.data
+			if (lifecycle?.closing || data.closeHandlerInvoked) return
 			if (!data.message) return
 
 			if (!admit(ws)) return
@@ -1346,7 +1545,11 @@ export function buildGlobalWSHandler(): WebSocketHandler<WSConnectionData> {
 			const opening = data.opening
 			if (opening)
 				return void opening.then(() => {
-					if (lifecycle?.closing || ws.readyState > 1)
+					if (
+						lifecycle?.closing ||
+						data.closeHandlerInvoked ||
+						ws.readyState > 1
+					)
 						return release(ws)
 					dispatch(ws, message)
 				})
@@ -1360,6 +1563,7 @@ export function buildGlobalWSHandler(): WebSocketHandler<WSConnectionData> {
 					value: lifecycle.run
 				})
 			lifecycle?.sockets.add(ws)
+			ws.data.release = releaseLifecycle
 			if (lifecycle?.closing) {
 				// The open handler never ran, so the close handler must not
 				// tear down state that was never acquired
@@ -1373,11 +1577,17 @@ export function buildGlobalWSHandler(): WebSocketHandler<WSConnectionData> {
 			const open = ws.data.open
 			const result = open && runLifecycle(open, getElysia(ws))
 			if (result instanceof Promise) {
-				const clear = () => {
-					ws.data.opening = undefined
+				const data = ws.data
+				data.opening = new Promise((resolve) => {
+					data.opened = () => {
+						data.opening = data.opened = undefined
+						resolve()
+					}
+				})
+				trackWSSettling(data, result, () => {
+					data.opened?.()
 					releaseLifecycle(ws)
-				}
-				ws.data.opening = result.then(clear, clear)
+				})
 			}
 		},
 		drain(ws) {
@@ -1395,6 +1605,7 @@ export function buildGlobalWSHandler(): WebSocketHandler<WSConnectionData> {
 			drainWaiters(elyWs)
 
 			if (ws.data.closeHandlerInvoked) return releaseLifecycle(ws)
+
 			ws.data.closeHandlerInvoked = true
 
 			let result: void | Promise<void>
@@ -1410,13 +1621,13 @@ export function buildGlobalWSHandler(): WebSocketHandler<WSConnectionData> {
 			}
 		},
 		ping(ws, data) {
-			if (lifecycle?.closing) return
+			if (lifecycle?.closing || ws.data.closeHandlerInvoked) return
 			const ping = ws.data.ping
 			if (!ping || !admit(ws)) return
 			dispatchControl(ws, ping, data)
 		},
 		pong(ws, data) {
-			if (lifecycle?.closing) return
+			if (lifecycle?.closing || ws.data.closeHandlerInvoked) return
 			const pong = ws.data.pong
 			if (!pong || !admit(ws)) return
 			dispatchControl(ws, pong, data)

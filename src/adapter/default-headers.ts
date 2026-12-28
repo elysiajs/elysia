@@ -1,1 +1,1 @@
-export const defaultHeaders = '\0'
+export { defaultHeaders } from '../constants'

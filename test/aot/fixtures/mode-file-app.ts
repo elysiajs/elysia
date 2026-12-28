@@ -1,8 +1,13 @@
-import { Elysia, t } from 'elysia'
+import { Elysia, setFileTypeDetector, t } from 'elysia'
 
-// The external isBlob refinement keeps a t.File body schema wired to TypeBox.
+setFileTypeDetector(async (file) =>
+	new Uint8Array(await file.arrayBuffer())[0] === 137
+		? 'image/png'
+		: 'text/plain'
+)
+
 export const app = new Elysia().post(
 	'/upload',
-	{ body: t.Object({ file: t.File() }) },
+	{ body: t.Object({ file: t.File({ type: 'image/png' }) }) },
 	({ body }) => ({ received: true, name: body.file.name })
 )
