@@ -32,6 +32,7 @@ afterAll(() => {
 	encodeSpy.mockRestore()
 	injectTypebox({
 		value: defaultOps,
+		guard: defaultOps,
 		schema: {
 			...TBSchema,
 			Compile: defaultOps.SchemaCompile,

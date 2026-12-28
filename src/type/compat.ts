@@ -92,7 +92,9 @@ export function setupTypebox(options?: {
 		Ref,
 		Check,
 		Errors,
-		IsMultipleOf,
+		get IsMultipleOf() {
+			return IsMultipleOf
+		},
 		warmTypebox,
 		preloadTypebox
 	})

@@ -130,20 +130,12 @@ export let Stack: typeof StackType = stub(() => Stack)
 
 export let Compile: typeof CompileType = stub(() => Compile)
 
-let isMultipleOfImpl:
-	| typeof import('typebox/guard').Guard.IsMultipleOf
-	| undefined
-
-// `undefined` when the injected namespaces carry no guard: the bridge
-// falls back to its own formula then
-export function IsMultipleOf(
+// A guard-less injection lets the bridge use its fallback.
+const noGuard = () => undefined
+export let IsMultipleOf: (
 	dividend: number,
 	divisor: number
-): boolean | undefined {
-	if (!loaded) load()
-
-	return isMultipleOfImpl?.(dividend, divisor)
-}
+) => boolean | undefined = stub(() => IsMultipleOf)
 
 export function injectTypebox(typebox: TypeboxNamespaces) {
 	// throws when it is missing, before anything is set
@@ -166,5 +158,5 @@ export function injectTypebox(typebox: TypeboxNamespaces) {
 	} = typebox.value)
 	;({ Compile: SchemaCompile, Build, NextStack, Stack } = typebox.schema)
 	Compile = typebox.compile.Compile
-	isMultipleOfImpl = typebox.guard?.IsMultipleOf
+	IsMultipleOf = typebox.guard?.IsMultipleOf ?? noGuard
 }
