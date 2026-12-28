@@ -145,6 +145,24 @@ describe('array query parameters', () => {
 		expect(await response.json()).toEqual(['a', 'b'])
 	})
 
+	it('splits scalar items when intersected unions also accept objects', async () => {
+		const item = t.Intersect([
+			t.Union([t.String(), t.Object({ x: t.Number() })]),
+			t.Union([t.String(), t.Object({ y: t.Number() })])
+		])
+		const app = new Elysia().get(
+			'/',
+			{ query: t.Object({ ids: t.Array(item) }) },
+			({ query }) => query.ids
+		)
+
+		const repeated = await app.handle('/?ids=a&ids=b,c')
+		expect(await repeated.json()).toEqual(['a', 'b', 'c'])
+
+		const encoded = await app.handle('/?ids=a&ids=b%2Cc,d')
+		expect(await encoded.json()).toEqual(['a', 'b,c', 'd'])
+	})
+
 	it('treats an empty array literal as an empty array', async () => {
 		await expect(run('ids=[]')).resolves.toEqual([])
 	})

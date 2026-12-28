@@ -4,11 +4,12 @@ import { isObj } from './shared'
 
 const schemaBranches = ['anyOf', 'allOf', 'oneOf'] as const
 const anyOfOnly = ['anyOf'] as const
+const allOfOnly = ['allOf'] as const
 
 function walkSchemaBranches(
 	node: any,
 	visit: (n: any) => any,
-	allBranches: boolean,
+	keys: readonly (typeof schemaBranches)[number][],
 	seen?: WeakSet<object>
 ): any {
 	if (!isObj(node) || seen?.has(node)) return
@@ -17,14 +18,13 @@ function walkSchemaBranches(
 	const hit = visit(node)
 	if (hit) return hit
 
-	const keys = allBranches ? schemaBranches : anyOfOnly
 	for (const key of keys) {
 		const arr = node[key]
 		if (isArray(arr)) {
 			seen ??= new WeakSet()
 			seen.add(node)
 			for (const x of arr) {
-				const r = walkSchemaBranches(x, visit, allBranches, seen)
+				const r = walkSchemaBranches(x, visit, keys, seen)
 				if (r) return r
 			}
 		}
@@ -35,7 +35,7 @@ const arrayItemSchema = (v: any) =>
 	walkSchemaBranches(
 		v,
 		(n) => (n.type === 'array' || n['~kind'] === 'Array') && n.items,
-		false
+		anyOfOnly
 	)
 
 const isArraySchema = (n: any) =>
@@ -55,11 +55,14 @@ const needsJsonItems = (v: any, root: boolean) => {
 	return !!walkSchemaBranches(
 		item,
 		(n) => n.type === 'object' || n['~kind'] === 'Object',
-		direct && !!item.allOf
+		// An object alternative inside an intersection can still allow
+		// scalar items. Only follow required branches of the intersection.
+		direct && item.allOf ? allOfOnly : anyOfOnly
 	)
 }
 
-const containsArray = (v: any) => !!walkSchemaBranches(v, isArraySchema, true)
+const containsArray = (v: any) =>
+	!!walkSchemaBranches(v, isArraySchema, schemaBranches)
 
 export interface QueryWalkState {
 	array: Record<string, 1> | undefined
@@ -100,7 +103,7 @@ export function getQueryParseChannels(
 					(state.object ??= nullObject())[k] = 1
 			}
 		},
-		true,
+		schemaBranches,
 		new WeakSet()
 	)
 
