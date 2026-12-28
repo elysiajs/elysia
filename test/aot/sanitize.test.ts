@@ -193,6 +193,14 @@ describe('sanitize in a frozen manifest without string code', () => {
 // One sanitizer pass per string, the live JIT is the reference for each row.
 // `&` also proves a route isn't passing through untouched
 describe('frozen sanitize equals the live JIT', () => {
+	const id = t.Object({ id: t.String() })
+	const name = t.Object({ name: t.String() })
+	const nest = (
+		depth: number,
+		leaf: any,
+		wrap: (inner: any) => any = (inner) => t.Object({ c: inner })
+	): any => (depth ? wrap(nest(depth - 1, leaf, wrap)) : leaf)
+
 	const cases: [
 		name: string,
 		schema: () => any,
@@ -277,6 +285,71 @@ describe('frozen sanitize equals the live JIT', () => {
 			() => t.Object({ o: t.ArrayString(t.Object({ s: t.String() })) }),
 			{ o: '[{"s":"&"}]' },
 			'{"o":[{"s":"&amp;"}]}'
+		],
+		// exact-mirror hands these shapes back as they are, so they came out
+		// neither escaped nor stripped
+		[
+			'and strips a list of intersections',
+			() => t.Array(t.Intersect([id, name])),
+			[{ id: '1', name: '&', isAdmin: true }],
+			'[{"id":"1","name":"&amp;"}]'
+		],
+		[
+			'a string two members of an intersection declare, once',
+			() => t.Array(t.Intersect([name, t.Object({ name: t.String() })])),
+			[{ name: '&' }],
+			'[{"name":"&amp;"}]'
+		],
+		[
+			'a string in a list of intersections with a codec',
+			() => t.Array(t.Intersect([name, t.Object({ n: t.Numeric() })])),
+			[{ name: '&', n: '1' }],
+			'[{"name":"&amp;","n":1}]'
+		],
+		[
+			'the strings of unknown keys with a schema',
+			() => t.Object({}, { additionalProperties: t.String() }),
+			{ a: '&' },
+			'{"a":"&amp;"}'
+		],
+		[
+			'and strips a string below eight levels',
+			() => nest(10, name),
+			nest(10, { name: '&', isAdmin: true }, (c) => ({ c })),
+			JSON.stringify(nest(10, { name: '&amp;' }, (c) => ({ c })))
+		],
+		[
+			'a list of recursive objects',
+			() =>
+				t.Array(
+					(t as any).Cyclic(
+						{
+							Node: t.Object({
+								name: t.String(),
+								next: t.Optional(t.Ref('Node'))
+							})
+						},
+						'Node'
+					)
+				),
+			[{ name: '&', next: { name: '&', isAdmin: true } }],
+			'[{"name":"&amp;","next":{"name":"&amp;"}}]'
+		],
+		[
+			'no literal, trusted or undeclared string',
+			() =>
+				t.Array(
+					t.Intersect([
+						name,
+						t.Object({
+							kind: t.Literal('&'),
+							html: t.String({ trusted: true }),
+							raw: t.Any()
+						})
+					])
+				),
+			[{ name: '&', kind: '&', html: '&', raw: { name: '&' } }],
+			'[{"name":"&amp;","kind":"&","html":"&","raw":{"name":"&"}}]'
 		]
 	]
 
@@ -351,6 +424,12 @@ describe('frozen sanitize equals the live JIT', () => {
 			() => t.Object({ n: t.Numeric(), s: t.String() }),
 			{ n: 1, s: '&' },
 			'{"n":1,"s":"&amp;"}'
+		],
+		[
+			'and strips a list of intersections in a response',
+			() => t.Array(t.Intersect([id, name])),
+			[{ id: '1', name: '&', passwordHash: 'x' }],
+			'[{"id":"1","name":"&amp;"}]'
 		]
 	]
 

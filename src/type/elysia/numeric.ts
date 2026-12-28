@@ -2,14 +2,14 @@ import { Decode, Refine } from '../typebox-type'
 import type { Type } from 'typebox'
 import type { TNumberOptions, TSchema } from 'typebox'
 
-import { isEmpty } from '../../utils'
+import { freeze, isEmpty, isStr } from '../../utils'
 import { Errors } from '../bridge'
 import { ELYSIA_TYPES } from '../constants'
 import { pureRefine } from '../shared'
 import { NumberType } from './number'
 import { StringType } from './string'
 import { Union } from './union'
-import { elyType, getMeta } from './utils'
+import { elyType, getMeta, isAllowed } from './utils'
 
 // A finite decimal numeric string: optional sign + digits/decimal point
 // Rejects hex (`0x10`), binary/octal, scientific (`1e3`) and `Infinity`/`NaN`
@@ -90,57 +90,63 @@ export function numericString(
 	emptyBase: () => TSchema
 ) {
 	let empty: TSchema | undefined
+	const stringBranch = () =>
+		Decode(
+			Refine(StringType(), grammar, () => message),
+			(value) => +value
+		)
 
 	return (property?: TNumberOptions) => {
 		if (!property || isEmpty(property))
-			return (empty ??= Object.freeze(
-				elyType(
-					tag,
-					Union([
-						emptyBase(),
-						pureRefine(
-							Decode(
-								Refine(StringType(), grammar, () => message),
-								(value) => +value
-							)
-						)
-					])
-				)
+			return (empty ??= freeze(
+				elyType(tag, Union([emptyBase(), pureRefine(stringBranch())]))
 			))
 
 		const [constraints, meta] = getMeta(property)
 		const c = constraints as TNumberOptions
-
 		const number = base(constraints)
 
-		const node: any = Refine(
-			Union(
-				[
-					number,
-					Decode(
-						Refine(StringType(), grammar, () => message),
-						(value) => +value
-					)
-				] as any,
-				meta
-			),
-			(value) => typeof value !== 'string' || inRange(+value, c),
-			// failure only: TypeBox words the range, in its active locale
-			(value) => {
-				try {
-					return Errors(number, +value)[0]?.message ?? message
-				} catch {
-					return message
-				}
-			}
+		// pure: reads only `c`, which is never mutated after `getMeta`
+		return coerced(
+			tag,
+			number,
+			stringBranch(),
+			meta,
+			Number,
+			(value) => inRange(value, c) && isAllowed(value, c),
+			message
 		)
-
-		// after `Refine`, which clones the branches. Pure: reads only `c`,
-		// which is never mutated after `getMeta`
-		pureRefine(node.anyOf[1])
-
-		return elyType(tag, pureRefine(node))
 	}
+}
+
+// `base` or its string form: the string decodes to a value `base` never
+// checks, so `allows` does
+export function coerced<Value>(
+	tag: ELYSIA_TYPES[keyof ELYSIA_TYPES],
+	base: TSchema,
+	stringBranch: TSchema,
+	meta: object | undefined,
+	decode: (value: string) => Value,
+	allows: (value: Value) => boolean,
+	message: string
+) {
+	const node: any = Refine(
+		Union([base, stringBranch] as any, meta as any),
+		(value) => !isStr(value) || allows(decode(value)),
+		// failure only: TypeBox words the constraint, in its active locale
+		(value) => {
+			try {
+				return Errors(base, decode(value))[0]?.message ?? message
+			} catch {
+				return message
+			}
+		}
+	)
+
+	// after `Refine`, which clones the branches
+	pureRefine(node.anyOf[1])
+
+	return elyType(tag, pureRefine(node))
 }
 
 type NumericSchema = Type.TUnion<

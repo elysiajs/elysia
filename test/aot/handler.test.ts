@@ -7,7 +7,12 @@ import {
 	endHandlerCapture
 } from '../../src/compile/aot-capture'
 import { compileToSource } from '../../src/plugin/aot/source'
-import { materialise, materialiseHandlers, registerManifest } from './_manifest'
+import {
+	compileFromFrozenHandler,
+	materialise,
+	materialiseHandlers,
+	registerManifest
+} from './_manifest'
 import { post, json } from '../utils'
 
 /** Captured handlers bind emitted factories without request-time evaluation. */
@@ -81,8 +86,63 @@ describe('AOT handler freeze', () => {
 		await expect(jit.json()).resolves.toEqual({ ok: true, n: 5 })
 	})
 
-	// The production mask lives in the shared `fallbackResponse` (`fbr`), so a
-	// manifest frozen in development must still mask a 5xx once NODE_ENV flips
+	// a build without function source would infer that every route reads the url
+	it('carries whether a route reads the url', async () => {
+		// only the captured hook leaves the url alone, so this process cannot infer it
+		const frozen = await compileFromFrozenHandler(() =>
+			new Elysia()
+				.onBeforeHandle(
+					process.env.ELYSIA_AOT_BUILD
+						? () => {}
+						: ({ path }) => void path
+				)
+				.get('/:id', () => 'ok')
+		)
+		expect(frozen['compiled']![0]!['~light']).toBeTruthy()
+	})
+
+	it('does not take whether it reads the url from a polluted prototype', async () => {
+		Object.defineProperty(Object.prototype, 'l', {
+			value: true,
+			configurable: true
+		})
+		try {
+			const frozen = await compileFromFrozenHandler(() =>
+				new Elysia()
+					.onBeforeHandle(({ path }) => void path)
+					.get('/', () => 'ok')
+			)
+			expect(frozen['compiled']![0]!['~light']).toBeUndefined()
+		} finally {
+			delete (Object.prototype as any).l
+		}
+	})
+
+	it.each([
+		[true, () => new Elysia().get('/', ({ params }) => params)],
+		[
+			undefined,
+			() =>
+				new Elysia().get('/', function () {
+					return arguments.length
+				})
+		],
+		[
+			undefined,
+			() => new Elysia().get('/', (...all: unknown[]) => all.length)
+		]
+	] as [boolean | undefined, () => Elysia][])(
+		'carries whether a handler can hold the whole context: %p, %p',
+		async (light, build) => {
+			const frozen = await compileFromFrozenHandler(build)
+
+			expect(frozen['compiled']![0]!['~light']).toBe(light)
+		}
+	)
+
+	// The production mask lives in the shared settlement the route's error
+	// hooks resume (`aes`, then `fre`), so a manifest frozen in development
+	// must still mask a 5xx once NODE_ENV flips
 	it('binds runtime isProduction when reconstructing the error tail', async () => {
 		const previousNodeEnv = process.env.NODE_ENV
 		const buildError = () =>
@@ -101,7 +161,7 @@ describe('AOT handler freeze', () => {
 			endValidatorCapture()
 
 			expect(handlers).toHaveLength(1)
-			expect(handlers[0]!.alias.split(',')).toContain('fbr')
+			expect(handlers[0]!.alias.split(',')).toContain('aes')
 			registerManifest({ handlers: materialiseHandlers(handlers) })
 
 			delete process.env.ELYSIA_AOT_BUILD
@@ -178,8 +238,11 @@ describe('AOT handler emit dedup', () => {
 		expect((src.match(/const _h\d+ =/g) ?? []).length).toBe(1)
 		expect((src.match(/const _a\d+ =/g) ?? []).length).toBe(1)
 		expect(
-			(src.match(/const _w\d+ = \{ a: _a0, f: _h0, k: \d+ \}/g) ?? [])
-				.length
+			(
+				src.match(
+					/const _w\d+ = \{ a: _a0, f: _h0, k: \d+, l: true \}/g
+				) ?? []
+			).length
 		).toBe(3)
 
 		// the same schema three times is one shape: one wrapper

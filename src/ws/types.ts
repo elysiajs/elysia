@@ -1,6 +1,8 @@
 import type { AnyElysia } from '../base'
 import type { Context } from '../context'
+import type { WSConnectionData } from './context'
 import type {
+	AppHook,
 	BaseMacro,
 	DocumentDecoration,
 	ErrorHandler,
@@ -61,6 +63,7 @@ export interface ServerWebSocket<T = undefined> {
 	readonly readyState: WebSocketReadyState
 	binaryType?: 'nodebuffer' | 'arraybuffer' | 'uint8array'
 	data: T
+	getBufferedAmount(): number
 }
 
 export type WebSocketCompressor =
@@ -138,6 +141,7 @@ export interface ElysiaWSLike<
 	readonly remoteAddress: string
 	readonly readyState: WebSocketReadyState
 	readonly id: string
+	readonly raw: ServerWebSocket<WSConnectionData>
 	body: Route['body']
 }
 
@@ -268,6 +272,22 @@ export type WSLocalHook<
 
 export type AnyWSLocalHook = WSLocalHook<any, any, any>
 
+// a macro's socket lifecycle runs beside the route's own, with the same socket
+export interface WSLifecycleHooks<
+	Schema extends RouteSchema,
+	Singleton extends SingletonBase
+> {
+	open?(ws: WSContext<Schema, Singleton>): unknown
+	close?(
+		ws: WSContext<Schema, Singleton>,
+		code?: number,
+		reason?: string
+	): unknown
+	drain?(ws: WSContext<Schema, Singleton>): unknown
+	ping?(ws: WSContext<Schema, Singleton>, data: Buffer | string): unknown
+	pong?(ws: WSContext<Schema, Singleton>, data: Buffer | string): unknown
+}
+
 export type WSMessageHandler<
 	Schema extends RouteSchema,
 	Singleton extends SingletonBase
@@ -311,6 +331,25 @@ export interface WSOptionsEntry {
 	origin: string
 }
 
+export type WSMatcher = (
+	context: Context,
+	request: Request,
+	path: string,
+	method: string
+) => MaybePromise<Response> | undefined
+
+/** Schedules `afterResponse` of an upgrade answered with HTTP. */
+export type WSAfterResponse = (
+	context: Context,
+	status?: number,
+	afterResponses?: AppHook['afterResponse'] | null
+) => void
+
+export type WSUpgradeHandler = (
+	context: Context,
+	afterResponse?: WSAfterResponse
+) => Promise<Response | undefined> | Response | undefined
+
 /**
  * Runtime WebSocket capability provider, an immutable module-level singleton
  * produced by `elysia/websocket` and stored on `~ext.capability.ws.provider`.
@@ -326,9 +365,7 @@ export interface WSCapability {
 		route: InternalRoute,
 		app: AnyElysia
 	): [
-		fetch: (
-			context: Context
-		) => Promise<Response | undefined> | Response | undefined,
+		fetch: WSUpgradeHandler,
 		options: Partial<WebSocketHandler<any>>
 	]
 	buildGlobalWSHandler(): WebSocketHandler<any>

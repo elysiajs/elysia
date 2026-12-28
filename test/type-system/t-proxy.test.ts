@@ -81,7 +81,7 @@ describe('t namespace proxy', () => {
 					`t.Integer()\n` +
 					`Bun.gc(true)\n` +
 					`const before = heapStats().heapSize\n` +
-					`t.Unsafe({ type: 'string' })\n` +
+					`t.TemplateLiteral([t.Literal('a')])\n` +
 					`Bun.gc(true)\n` +
 					`console.log(heapStats().heapSize - before)`
 			)

@@ -259,4 +259,99 @@ describe('mergeDeep', () => {
 				.then((r) => r.text())
 		).toBe('1000')
 	})
+
+	// An ordinary class instance (a database client) keeps private state its
+	// public fields must agree with. Writing one instance's fields into
+	// another left a client that reported one database and queried the other,
+	// and changed the object for every other app holding it
+	describe('class instances under one name', () => {
+		class Db {
+			#secret: string
+			constructor(public url: string) {
+				this.#secret = url
+			}
+			where() {
+				return `public ${this.url}, private ${this.#secret}`
+			}
+		}
+
+		const read = (app: { handle: Elysia['handle'] }) =>
+			app.handle(new Request('http://localhost/')).then((r) => r.text())
+
+		it('mergeDeep replaces the instance, or keeps it when not overriding', () => {
+			const primary = new Db('primary')
+			const replica = new Db('replica')
+
+			expect(mergeDeep({ db: primary }, { db: replica }).db).toBe(replica)
+			expect(
+				mergeDeep({ db: primary }, { db: replica }, undefined, false).db
+			).toBe(primary)
+			expect(primary.where()).toBe('public primary, private primary')
+		})
+
+		it('mergeDeep never writes a plain object into an instance, or an instance into a plain object', () => {
+			const primary = new Db('primary')
+			const patch = { url: 'patched' }
+			const plain = { url: 'plain' }
+
+			expect(mergeDeep({ db: primary }, { db: patch }).db).toBe(patch)
+			expect(mergeDeep({ db: plain }, { db: primary }).db).toBe(primary)
+			expect(primary.where()).toBe('public primary, private primary')
+			expect(plain).toEqual({ url: 'plain' })
+		})
+
+		it("a plugin's instance replaces the other plugin's whole, in this app only", async () => {
+			const primary = new Db('primary')
+			const a = new Elysia({ name: 'a' }).decorate('db', primary)
+			const b = new Elysia({ name: 'b' }).decorate(
+				'db',
+				new Db('replica')
+			)
+
+			const both = new Elysia()
+				.use(a)
+				.use(b)
+				.get('/', ({ db }) => db.where())
+			const onlyA = new Elysia().use(a).get('/', ({ db }) => db.where())
+
+			expect(await read(both)).toBe('public replica, private replica')
+			expect(await read(onlyA)).toBe('public primary, private primary')
+			expect(primary.where()).toBe('public primary, private primary')
+		})
+
+		it('.state() through a plugin keeps both instances whole', async () => {
+			const primary = new Db('primary')
+			const app = new Elysia()
+				.state('db', primary)
+				.use(new Elysia().state('db', new Db('replica')))
+				.get('/', ({ store }) => store.db.where())
+
+			expect(await read(app)).toBe('public replica, private replica')
+			expect(primary.where()).toBe('public primary, private primary')
+		})
+
+		it("decorate('override', name, instance) replaces the instance", async () => {
+			const primary = new Db('primary')
+			const app = new Elysia()
+				.decorate('db', primary)
+				.decorate('override', 'db', new Db('replica'))
+				.get('/', ({ db }) => db.where())
+
+			expect(await read(app)).toBe('public replica, private replica')
+			expect(primary.where()).toBe('public primary, private primary')
+		})
+
+		it('a second decorate(name, instance) leaves the first untouched', () => {
+			class Cache {
+				size = 10
+			}
+			const primary = new Db('primary')
+			const app = new Elysia()
+				.decorate('db', primary)
+				.decorate('db', new Cache() as any)
+
+			expect(app['~ext']?.decorator?.db).toBe(primary)
+			expect('size' in primary).toBe(false)
+		})
+	})
 })

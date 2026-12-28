@@ -10,13 +10,16 @@ import type {
 
 import { ValidationError, ElysiaStatus } from '../error'
 import type { RouteSchema } from '../types'
-import { requestId } from '../utils'
+import { assignOwn, requestId } from '../utils'
+import { hasClosedObject, stripRejected } from '../type/validator/clean-safe'
 
 export const isBufferSource = (value: unknown): value is BufferSource =>
-	ArrayBuffer.isView(value) ||
-	value instanceof ArrayBuffer ||
-	(typeof SharedArrayBuffer !== 'undefined' &&
-		value instanceof SharedArrayBuffer)
+	typeof value === 'object' &&
+	value !== null &&
+	(ArrayBuffer.isView(value) ||
+		value instanceof ArrayBuffer ||
+		(typeof SharedArrayBuffer !== 'undefined' &&
+			value instanceof SharedArrayBuffer))
 
 type WSFrame = string | BufferSource | null
 
@@ -31,6 +34,7 @@ const serialize = (
 		})
 
 	if (value === undefined) return null
+	if (typeof value === 'string') return value
 	if (isBufferSource(value)) return value
 	if (typeof value === 'object') return JSON.stringify(value)
 
@@ -54,10 +58,14 @@ export interface WSConnectionData {
 	pong?: (elysia: ElysiaWS<any>, data: Buffer) => void | Promise<void>
 
 	closeHandlerInvoked?: boolean
+	/** the socket may close before the hook that `ws.close()` runs has settled */
+	release?: (ws: ServerWebSocket<WSConnectionData>) => void
 	/** in-flight message, ping and pong handlers */
 	inflight?: number
 	/** settles when an async `open` hook finished; dispatch chains onto it */
 	opening?: Promise<void>
+	/** ends `opening` early: a generator that yields is a feed, its setup is done */
+	opened?: () => void
 	/** async socket lifecycle callbacks other than message/open */
 	settling?: number
 	elysia?: ElysiaWS<any>
@@ -125,17 +133,9 @@ export class ElysiaWS<Route extends RouteSchema = {}> {
 			for (const key in context) {
 				if (key === 'ws' || key === 'body') continue
 
-				if (key === '__proto__') {
-					Object.defineProperty(this, key, {
-						value: context[key],
-						writable: true,
-						enumerable: true,
-						configurable: true
-					})
-					continue
-				}
-
-				;(this as any)[key] = context[key]
+				if (key === '__proto__')
+					assignOwn(this, { [key]: context[key] })
+				else (this as any)[key] = context[key]
 			}
 
 			// `for..in` skips symbol keys, which a derive may return
@@ -234,9 +234,10 @@ export class ElysiaWS<Route extends RouteSchema = {}> {
 	#frame(data: unknown): WSFrame | ValidationError
 	#frame(
 		data: unknown,
-		allowAsync: true
+		allowAsync: true,
+		answerStatus?: number
 	): WSFrame | ValidationError | Promise<WSFrame | ValidationError>
-	#frame(data: unknown, allowAsync?: true) {
+	#frame(data: unknown, allowAsync?: true, answerStatus?: number) {
 		const connectionData = this.raw.data
 		const validators = connectionData?.validator as any
 		const defaultValidator = connectionData?.defaultValidator
@@ -244,14 +245,16 @@ export class ElysiaWS<Route extends RouteSchema = {}> {
 		const status = data instanceof ElysiaStatus ? data : undefined
 		const v: WSValidatorLike | undefined =
 			validators &&
-			(status ? validators.get(+status.status) : defaultValidator)
+			(status || answerStatus
+				? validators.get(+(status ? status.status : answerStatus!))
+				: defaultValidator)
 		let value = status ? status.response : data
 
 		if (v) {
 			if ((v as any).mayReturnPromise) {
 				let transformed: unknown
 				try {
-					transformed = (v as any).From(value, 'message', true)
+					transformed = (v as any).EncodeFrom(value, 'message', true)
 				} catch (error) {
 					if (error instanceof ValidationError) return error
 					throw error
@@ -291,20 +294,40 @@ export class ElysiaWS<Route extends RouteSchema = {}> {
 					if (error instanceof ValidationError) return error
 					throw error
 				}
-			else if (!v.Check(value))
-				return new ValidationError('message', value, v.Errors(value))
-			else if (v.Clean) value = v.Clean(value)
+			else {
+				let valid = v.Check(value)
+
+				// Under normalize a closed object strips what its Check
+				// rejects. Clean may work in place, on a copy here
+				if (!valid && v.Clean && hasClosedObject((v as any).schema)) {
+					value =
+						stripRejected(
+							(value) => v.Clean!(structuredClone(value)),
+							value
+						) ?? value
+					valid = v.Check(value)
+				}
+
+				if (!valid)
+					return new ValidationError(
+						'message',
+						value,
+						v.Errors(value)
+					)
+
+				if (v.Clean) value = v.Clean(value)
+			}
 		}
 
 		return serialize(value, status)
 	}
 
 	/** @internal Prepare one handler response without sending it. */
-	async ['~frame'](data: unknown) {
+	async ['~frame'](data: unknown, answerStatus?: number) {
 		if (data === undefined) return null
 
 		const self = (this.raw.data.elysia as ElysiaWS<Route>) ?? this
-		const frame = await self.#frame(data, true)
+		const frame = await self.#frame(data, true, answerStatus)
 
 		return frame instanceof ValidationError ? frame.message : frame
 	}
@@ -314,7 +337,8 @@ export class ElysiaWS<Route extends RouteSchema = {}> {
 		compress?: boolean
 	): ServerWebSocketSendStatus {
 		if (data === undefined) return 0
-		if (isBufferSource(data)) return this.raw.send(data, compress)
+		if (typeof data !== 'string' && isBufferSource(data))
+			return this.raw.send(data, compress)
 
 		const frame = this.#frame(data)
 		if (frame instanceof ValidationError)
@@ -329,7 +353,8 @@ export class ElysiaWS<Route extends RouteSchema = {}> {
 		data?: WSResponsePayload<Route['response']> | BufferSource
 	): ServerWebSocketSendStatus {
 		if (data === undefined) return this.raw[kind]()
-		if (isBufferSource(data)) return this.raw[kind](data)
+		if (typeof data !== 'string' && isBufferSource(data))
+			return this.raw[kind](data)
 
 		const frame = this.#frame(data)
 		if (frame instanceof ValidationError)
@@ -345,7 +370,8 @@ export class ElysiaWS<Route extends RouteSchema = {}> {
 		compress?: boolean
 	): ServerWebSocketSendStatus {
 		if (data === undefined) return 0
-		if (isBufferSource(data)) return this.raw.publish(topic, data, compress)
+		if (typeof data !== 'string' && isBufferSource(data))
+			return this.raw.publish(topic, data, compress)
 
 		// validate before stringifying (matches #control)
 		const frame = this.#frame(data)
@@ -357,6 +383,10 @@ export class ElysiaWS<Route extends RouteSchema = {}> {
 	}
 
 	#close(code?: number, reason?: string): void {
+		// Bun refuses it too, but only after the `close` hook has run
+		if (code !== undefined && typeof code !== 'number')
+			throw new TypeError('ws.close() requires a numeric code')
+
 		const data = this.raw.data
 		if (!data.closeHandlerInvoked && data.close) {
 			data.closeHandlerInvoked = true
@@ -377,13 +407,14 @@ export class ElysiaWS<Route extends RouteSchema = {}> {
 					: close(this, code ?? 1000, reason ?? '')
 				if (result instanceof Promise) {
 					const closing = result.catch(() => {})
-					trackWSSettling(data, closing)
+					trackWSSettling(data, closing, () =>
+						data.release?.(this.raw)
+					)
 					closing
 						.then(() => this.raw.close(code, reason))
 						.catch(() => this.raw.close(code, reason))
+					return
 				}
-
-				return
 			} catch {}
 		}
 		this.raw.close(code, reason)
@@ -412,11 +443,9 @@ for (const key of rawPassthroughKeys)
 			const raw = this.raw
 			const value = (raw as any)[key]
 
-			return memoize(
-				this,
-				key,
-				typeof value === 'function' ? value.bind(raw) : value
-			)
+			return typeof value === 'function'
+				? memoize(this, key, value.bind(raw))
+				: value
 		}
 	})
 

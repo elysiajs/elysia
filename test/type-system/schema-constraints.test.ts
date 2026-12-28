@@ -30,6 +30,24 @@ describe('t.Date timestamp boundaries', () => {
 		expect(Value.Check(d, new Date(ts))).toBe(false)
 		expect(Value.Check(d, new Date(ts - 1))).toBe(true)
 	})
+
+	it('reports every broken constraint with its own message', () => {
+		const d = t.Date({
+			minimumTimestamp: 1000,
+			multipleOfTimestamp: 1000
+		} as any)
+		const messages = (value: number) =>
+			[...Value.Errors(d, new Date(value))].map((e) => e.message)
+
+		expect(messages(500)).toEqual([
+			'date must be after or equal to 1970-01-01T00:00:01.000Z',
+			'date timestamp must be a multiple of 1000'
+		])
+		expect(messages(1500)).toEqual([
+			'date timestamp must be a multiple of 1000'
+		])
+		expect(messages(2000)).toEqual([])
+	})
 })
 
 describe('t.Date timestamp multiples', () => {

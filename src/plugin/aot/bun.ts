@@ -44,7 +44,10 @@ export const aot = (entry?: string, options?: ElysiaAotOptions): BunPlugin => {
 				build,
 				entry === undefined
 					? createTypeboxWiringHooks()
-					: createAotPluginHooks(entry, options),
+					: createAotPluginHooks(entry, {
+							...options,
+							define: options?.define ?? build.config?.define
+						}),
 				(path) => Bun.file(path).text()
 			)
 		}

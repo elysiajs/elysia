@@ -1,7 +1,9 @@
 import { Decode, Refine } from '../typebox-type'
 import type { TSchemaOptions, Type } from 'typebox'
 
+import { isStr } from '../../utils'
 import { ELYSIA_TYPES } from '../constants'
+import { objValues } from '../shared'
 import { NumberType } from './number'
 import { StringType } from './string'
 import { Union } from './union'
@@ -34,7 +36,7 @@ export function NumericEnum<T extends AssertNumericEnum<T>>(
 	property?: TSchemaOptions
 ): Readonly<NumericEnumSchema<T>> {
 	const allowed = new Set(
-		Object.values(item as Record<string, string | number>).filter(
+		objValues(item as Record<string, string | number>).filter(
 			(v) => typeof v === 'number'
 		)
 	)
@@ -43,8 +45,7 @@ export function NumericEnum<T extends AssertNumericEnum<T>>(
 		Refine(
 			Union([StringType({ format: 'numeric' }), NumberType()], property),
 			(value) => {
-				if (typeof value === 'string' && value.trim() === '')
-					return false
+				if (isStr(value) && value.trim() === '') return false
 
 				const n = +value
 				return !isNaN(n) && allowed.has(n)

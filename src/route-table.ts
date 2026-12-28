@@ -4,12 +4,19 @@ import type { AnyElysia } from './base'
 import type { AnyLocalHook, InternalRoute } from './types'
 import type { ChainNode } from './utils'
 
+export const ROUTE_WS = 1
+export const ROUTE_DYNAMIC = 2
+export const ROUTE_ENCODE = 4
+export const ROUTE_EXACT_DUPLICATE = 8
+export const ROUTE_JIT_COLD = 16
+export const ROUTE_LOOSE = 32
+
 export const RouteFlag = {
-	WS: 1,
-	Dynamic: 2,
-	Encode: 4,
-	ExactDuplicate: 8,
-	JITCold: 16
+	WS: ROUTE_WS,
+	Dynamic: ROUTE_DYNAMIC,
+	Encode: ROUTE_ENCODE,
+	ExactDuplicate: ROUTE_EXACT_DUPLICATE,
+	JITCold: ROUTE_JIT_COLD
 } as const
 
 export interface RouteTable {
@@ -24,6 +31,8 @@ export interface RouteTable {
 	readonly flags: number[]
 	/** any static route path is '' or ends with '/' (loose-alias candidate) */
 	readonly hasLoose: boolean
+	/** any route carries localHook, appHook, or inheritedChain */
+	readonly hasHooks: boolean
 	readonly macroScope?: Map<number, AnyElysia> // route[7]
 }
 
@@ -40,6 +49,7 @@ export function buildRouteTable(
 	const inheritedChain = new Array<ChainNode | undefined>(length)
 	const flags = new Array<number>(length)
 	let hasLoose = false
+	let hasHooks = false
 	let macroScope: Map<number, AnyElysia> | undefined
 
 	for (let i = 0; i < length; i++) {
@@ -54,14 +64,18 @@ export function buildRouteTable(
 		inheritedChain[i] = route[6]
 
 		const isDynamic = p.indexOf(':') !== -1 || p.indexOf('*') !== -1
+		const isLoose =
+			!isDynamic && (p.length === 0 || p.charCodeAt(p.length - 1) === 47)
 
 		flags[i] =
-			(route[0] === 'WS' ? RouteFlag.WS : 0) |
-			(isDynamic ? RouteFlag.Dynamic : 0) |
-			(needEncodeRegex.test(p) ? RouteFlag.Encode : 0)
+			(route[0] === 'WS' ? ROUTE_WS : 0) |
+			(isDynamic ? ROUTE_DYNAMIC : 0) |
+			(needEncodeRegex.test(p) ? ROUTE_ENCODE : 0) |
+			(isLoose ? ROUTE_LOOSE : 0)
 
-		if (!isDynamic && (p.length === 0 || p.charCodeAt(p.length - 1) === 47))
-			hasLoose = true
+		if (isLoose) hasLoose = true
+
+		if (route[4] || route[5] || route[6]) hasHooks = true
 
 		if (route[7])
 			(macroScope ??= new Map<number, AnyElysia>()).set(
@@ -81,6 +95,7 @@ export function buildRouteTable(
 		inheritedChain,
 		flags,
 		hasLoose,
+		hasHooks,
 		macroScope
 	}
 }

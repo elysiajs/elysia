@@ -143,6 +143,61 @@ export interface ElysiaAotOptions {
 	 * @default undefined
 	 */
 	verbose?: boolean
+
+	/**
+	 * Build-time constants the entry reads as bare identifiers, as given to
+	 * the bundler's `define` (each value is JSON source). The entry is
+	 * evaluated at build to capture its routes, before the bundler replaces
+	 * anything, so they are globals for that evaluation only: a read through
+	 * `globalThis` sees them there and not in the bundle, code the entry
+	 * leaves running (a timer) no longer does, and so does an entry without
+	 * `define` captured at the same time
+	 *
+	 * The Bun plugin reads `Bun.build`'s own `define` when this is unset
+	 */
+	define?: Record<string, string>
+}
+
+const bareIdentifier = /^[\p{ID_Start}$_][\p{ID_Continue}$]*$/u
+
+type HeldDefine = [key: string, previous: PropertyDescriptor | undefined][]
+
+// held before a `define` can name them
+const root = globalThis as Record<string, unknown>
+const { defineProperty, getOwnPropertyDescriptor } = Object
+const { parse } = JSON
+
+// one capture holds the constants at a time: two would restore each other's
+let defineTurn: Promise<void> = Promise.resolve()
+
+// A dotted key (`process.env.X`) reads as undefined instead of throwing, and
+// a value that is not JSON has no build-time value to give. A global of the
+// same name gives way, as it does in the bundle
+function installDefine(define: Record<string, string> | undefined) {
+	const held: HeldDefine = []
+	if (!define) return held
+
+	for (const key of Object.keys(define)) {
+		if (!bareIdentifier.test(key)) continue
+
+		try {
+			const value = parse(define[key])
+			const previous = getOwnPropertyDescriptor(root, key)
+
+			root[key] = value
+			held.push([key, previous])
+		} catch {}
+	}
+
+	return held
+}
+
+function restoreDefine(held: HeldDefine) {
+	for (const [key, previous] of held)
+		try {
+			if (previous) defineProperty(root, key, previous)
+			else delete root[key]
+		} catch {}
 }
 
 function findPackageRoot(from: string = process.cwd()) {
@@ -288,10 +343,11 @@ export interface StubPlan {
 
 	/**
 	 * With `cookie`, also stub the jar class (`cookie/cookie`) and the
-	 * serializer (`cookie/serialize` + `cookie/lib`) when every replayed
-	 * handler is compact (`rc`: no set, cookie, error, afterResponse or trace
-	 * effect), there is no WS route, trace or mount, and no root hook reads
-	 * `set` or `cookie` (the 404 path serializes `set.cookie` hooks wrote)
+	 * serializer (`cookie/serialize` + `cookie/lib`) when no replayed handler
+	 * can write `set.cookie` (no set, cookie, error, afterResponse or trace
+	 * effect; a response validator alone does not count), there is no WS
+	 * route, trace or mount, and no root hook reads `set` or `cookie` (the
+	 * 404 path serializes `set.cookie` hooks wrote)
 	 */
 	cookieJar: boolean
 
@@ -491,7 +547,7 @@ export function planFromReport(
 			cookieJar:
 				cookie &&
 				quiet &&
-				evidence!.allCompact &&
+				evidence!.noSetCookie &&
 				!evidence!.rootReads.set &&
 				!evidence!.rootReads.cookie,
 			params: [...aliases].sort(),
@@ -503,12 +559,6 @@ export function planFromReport(
 	}
 }
 
-/**
- * A WS route emits no `cc` alias, so the stub plan follows what each route
- * recorded at capture (`CapturedHandler.cookie`). Fail safe: a path with no
- * entry marked `false` keeps the cookie modules. The capture keeps one entry
- * per path, yet every WS route under a duplicate path builds
- */
 export const wsNeedsCookie = (paths: string[], handlers: CapturedHandler[]) =>
 	paths.some(
 		(path, i) =>
@@ -525,16 +575,25 @@ export const wsNeedsCookie = (paths: string[], handlers: CapturedHandler[]) =>
 export interface StubEvidence {
 	/** no route path contains `:` or `*` */
 	staticPaths: boolean
+
 	/** no schema reached a snapshot call, no route schema slot, no model */
 	schemaFree: boolean
-	/** every captured HTTP handler aliases the compact response mapper `rc` */
-	allCompact: boolean
+
+	/**
+	 * no captured HTTP handler can write `set.cookie`: it aliases the compact
+	 * mapper `rc`, or recorded `setCookie: false` at capture
+	 */
+	noSetCookie: boolean
+
 	/** a route forwards to a mounted handler */
 	hasMount: boolean
+
 	/** sucrose over the root hook chain, the hooks a 404 / error runs */
 	rootReads: { query: boolean; set: boolean; cookie: boolean }
+
 	/** the root hook chain holds a trace handler, see `createFetchHandler` */
 	rootTrace: boolean
+
 	/** a WS route built a cookie config, or the capture has no record of it */
 	wsCookie: boolean
 }
@@ -645,11 +704,14 @@ export const ADAPTER_BUN_FILTER =
 export const IS_PRODUCTION_FILTER =
 	/[\\/]elysia[\\/](dist|src)[\\/]universal[\\/]is-production\.(m?js|ts)$/
 
+export const TYPE_EXPORTS_FILTER =
+	/[\\/]elysia[\\/](dist|src)[\\/]type[\\/]exports\.(m?js|ts)$/
+
 export const TYPEBOX_TYPE_FILTER =
 	/[\\/]elysia[\\/](dist|src)[\\/]type[\\/]typebox-type\.(m?js|ts)$/
 
-export const TYPEBOX_SYSTEM_LITE_FILTER =
-	/[\\/]elysia[\\/](dist|src)[\\/]type[\\/]typebox-system-lite\.(m?js|ts)$/
+export const TYPEBOX_SYSTEM_REQUIRE_FILTER =
+	/[\\/]elysia[\\/](dist|src)[\\/]type[\\/]typebox-system-require\.(m?js|ts)$/
 
 export const TYPEBOX_REQUIRE_FILTER =
 	/[\\/]elysia[\\/](dist|src)[\\/]type[\\/]typebox-value-require\.(m?js|ts)$/
@@ -672,7 +734,11 @@ export const TYPED_TYPEBOX_STUBS = {
 		`import type { TypeboxTypeNamespaces } from './typebox-type'\n` +
 		`export const requireTypebox = (): TypeboxNamespaces | undefined => undefined\n` +
 		`export const importTypebox = (): Promise<[TypeboxTypeNamespaces, TypeboxNamespaces]> | undefined => undefined\n`,
-	exactMirrorRequire: `export const requireExactMirror = (): unknown => undefined\n`
+	exactMirrorRequire: `export const requireExactMirror = (): unknown => undefined\n`,
+	systemRequire:
+		`import { Locale, type System } from 'typebox/system'\n` +
+		`import type { TypeboxTypeNamespaces } from './typebox-type'\n` +
+		`export const typeSystem = (system: TypeboxTypeNamespaces['system']): typeof System => system.System ?? { Arguments: system.Arguments, Environment: system.Environment, Hashing: system.Hashing, Locale, Memory: system.Memory, Settings: system.Settings }\n`
 }
 
 export const ELYSIA_MODULE_FILTER =
@@ -788,6 +854,8 @@ export const STUB_SOURCES: Record<
 				// no lane: the live compile that follows throws
 				`export function compactBeforeHandleLane(){}\n` +
 				`export function setCaptureHeaderShorthand(){}\n` +
+				// the live recompile before it throws, see `compileHandler`
+				`export function warnAotDrift(){return e()}\n` +
 				// a stripped bundle never captures, so it targets the runtime
 				`export const targetsBun=()=>typeof Bun!=="undefined"\n`
 		},
@@ -831,6 +899,11 @@ export const STUB_SOURCES: Record<
 	],
 	cookie: [
 		{
+			// read only by `cookie/config`, stubbed below
+			filter: /[\\/]elysia[\\/](dist|src)[\\/]type[\\/]cookie-config\.(m?js|ts)$/,
+			source: `export function gatherCookieConfig(){throw new Error("[elysia-aot] cookie support was stripped (strip mode) but a route used cookies. Rebuild with strip:false.")}\n`
+		},
+		{
 			filter: /[\\/]elysia[\\/](dist|src)[\\/]cookie[\\/]crypto\.(m?js|ts)$/,
 			source:
 				// dist imports `hasSyncHmac` from here, src through `cookie/utils`
@@ -843,10 +916,8 @@ export const STUB_SOURCES: Record<
 				`const e=()=>{throw new Error("[elysia-aot] cookie support was stripped (strip mode) but a route used cookies. Rebuild with strip:false.")}\n` +
 				`export const hasSyncHmac=false\n` +
 				`export function parseCookieRaw(){return e()}\n` +
-				`export function parseCookieRawSync(){return e()}\n` +
 				`export function parseCookieRawSigned(){return e()}\n` +
 				`export function parseCookieRawLazy(){return e()}\n` +
-				`export function parseCookieRawDeferred(){return e()}\n` +
 				`export function buildCookieJar(){return e()}\n` +
 				`export function signCookieValues(){return e()}\n`
 		},
@@ -894,10 +965,12 @@ export const STUB_SOURCES: Record<
 			filter: /[\\/]elysia[\\/](dist|src)[\\/]memory\.(m?js|ts)$/,
 			source:
 				`import { clearContextCache } from './context'\n` +
+				`import { clearSchemaInternCache } from './schema-snapshot'\n` +
 				`import { isBun } from './universal/constants'\n` +
 				`import { Validator } from './validator'\n` +
 				`export function flushMemory() {\n` +
 				`	clearContextCache()\n` +
+				`	clearSchemaInternCache()\n` +
 				`	Validator.clear()\n` +
 				`	if (isBun) Bun.gc()\n` +
 				`	else globalThis.gc?.()\n` +
@@ -932,6 +1005,7 @@ export const STUB_SOURCES: Record<
 				`export function snapshotHookSchemas(h){return h&&(s(h)||Array.isArray(h.schemas)&&h.schemas.some(s))?e():h}\n` +
 				// a direct validator built after the build keeps the caller's schema
 				`export const ownSchema=(v)=>v\n` +
+				`export function clearSchemaInternCache(){}\n` +
 				// imported by the AOT plugin, which a bundle may keep
 				`export let snapshotCalls=0\n`
 		}
@@ -971,41 +1045,40 @@ export const STUB_SOURCES: Record<
 			source: `export * from './bridge-live'\n`,
 			// the bridge's own types; `declare` emits nothing, so the values stay `-live`'s
 			typed:
-				`import type { TAny, TSchema, Ref as RefType } from 'typebox/type'\n` +
+				`import type { Ref as RefType } from 'typebox/type'\n` +
 				`import type { Compile as CompileType } from 'typebox/compile'\n` +
-				`import type { Create as CreateType, Decode as DecodeType, HasCodec as HasCodecType, Clone as CloneType, Check as CheckType, Errors as ErrorsType } from 'typebox/value'\n` +
-				`import type { applyCoercions as applyCoercionsType, coerceFormData as coerceFormDataType, coerceQuery as coerceQueryType, coerceRoot as coerceRootType, coerceStringToStructure as coerceStringToStructureType, coerceBody as coerceBodyType } from './coerce'\n` +
-				`import type { TypeBoxValidator as TypeBoxValidatorType, TypeBoxValidatorCache as TypeBoxValidatorCacheType, mayHaveFileType as mayHaveFileTypeType } from './validator'\n` +
-				`import type { Intersect as IntersectType } from './elysia/intersect'\n` +
-				`import type { hasTypes as hasTypesType } from './utils'\n` +
+				`import type { Decode as DecodeType, Check as CheckType, Errors as ErrorsType } from 'typebox/value'\n` +
+				`import type { createTypeBoxValidator as createTypeBoxValidatorType } from './create-validator'\n` +
+				`import type { compileMultiTypeBoxMember as compileMultiTypeBoxMemberType } from './multi'\n` +
+				`import type { coercesForSlot as coercesForSlotType } from './route-coerce'\n` +
+				`import type { expectedForSchema as expectedForSchemaType } from './expected'\n` +
+				`import type { gatherCookieConfig as gatherCookieConfigType } from './cookie-config'\n` +
+				`import type { collapseCoercionErrors as collapseCoercionErrorsType, findSchemaError as findSchemaErrorType } from './validation-error'\n` +
+				`import type { snapshotSchema as snapshotSchemaType, snapshotHookSchemas as snapshotHookSchemasType } from '../schema-snapshot'\n` +
+				`import type { getQueryParseChannels as getQueryParseChannelsType, schemaMediaKind as schemaMediaKindType, isMaybeEmptySchema as isMaybeEmptySchemaType } from './jit-schema'\n` +
 				`interface TypeboxModule {\n` +
 				`\tCompile: typeof CompileType\n` +
-				`\tCreate: typeof CreateType\n` +
 				`\tDecode: typeof DecodeType\n` +
-				`\tapplyCoercions: typeof applyCoercionsType\n` +
-				`\tTypeBoxValidator: typeof TypeBoxValidatorType\n` +
-				`\tTypeBoxValidatorCache: typeof TypeBoxValidatorCacheType\n` +
-				`\tcoerceFormData: typeof coerceFormDataType\n` +
-				`\tcoerceQuery: typeof coerceQueryType\n` +
-				`\tcoerceRoot: typeof coerceRootType\n` +
-				`\tcoerceStringToStructure: typeof coerceStringToStructureType\n` +
-				`\tcoerceBody: typeof coerceBodyType\n` +
-				`\thasTypes: typeof hasTypesType\n` +
-				`\tmayHaveFileType: typeof mayHaveFileTypeType\n` +
-				`\tHasCodec: typeof HasCodecType\n` +
-				`\tIntersect: typeof IntersectType\n` +
+				`\tcreateTypeBoxValidator: typeof createTypeBoxValidatorType\n` +
+				`\tcoercesForSlot: typeof coercesForSlotType\n` +
+				`\tcompileMultiTypeBoxMember: typeof compileMultiTypeBoxMemberType\n` +
+				`\texpectedForSchema: typeof expectedForSchemaType\n` +
+				`\tgatherCookieConfig: typeof gatherCookieConfigType\n` +
+				`\tfindSchemaError: typeof findSchemaErrorType\n` +
+				`\tcollapseCoercionErrors: typeof collapseCoercionErrorsType\n` +
+				`\tsnapshotSchema: typeof snapshotSchemaType\n` +
+				`\tsnapshotHookSchemas: typeof snapshotHookSchemasType\n` +
+				`\tgetQueryParseChannels: typeof getQueryParseChannelsType\n` +
+				`\tschemaMediaKind: typeof schemaMediaKindType\n` +
+				`\tisMaybeEmptySchema: typeof isMaybeEmptySchemaType\n` +
+				`\tclearTypeboxCaches: () => void\n` +
 				`\tRef: typeof RefType\n` +
-				`\tClone: typeof CloneType\n` +
 				`\tCheck: typeof CheckType\n` +
 				`\tErrors: typeof ErrorsType\n` +
 				`\twarmTypebox: () => void\n` +
 				`\tpreloadTypebox: () => Promise<void> | undefined\n` +
 				`}\n` +
 				`export * from './bridge-live'\n` +
-				`export declare let TypeBoxValidator: typeof TypeBoxValidatorType\n` +
-				`export type TypeBoxValidator<T extends TSchema = TAny> = TypeBoxValidatorType<T>\n` +
-				`export declare let TypeBoxValidatorCache: typeof TypeBoxValidatorCacheType\n` +
-				`export type TypeBoxValidatorCache = TypeBoxValidatorCacheType\n` +
 				`export declare function useTypebox(mod: TypeboxModule): void\n`
 		}
 	],
@@ -1018,7 +1091,7 @@ export const STUB_SOURCES: Record<
 				`export * from './typebox-value-live'\n` +
 				`export interface TypeboxNamespaces {\n` +
 				`\tvalue: Pick<typeof import('typebox/value'), 'Check' | 'Clean' | 'Clone' | 'Create' | 'Decode' | 'DecodeUnsafe' | 'Default' | 'Encode' | 'EncodeUnsafe' | 'Errors' | 'HasCodec'>\n` +
-				`\tschema: Pick<typeof import('typebox/schema'), 'Compile' | 'Build'>\n` +
+				`\tschema: Pick<typeof import('typebox/schema'), 'Compile' | 'Build' | 'NextStack' | 'Stack'> & { Resolve: Pick<typeof import('typebox/schema').Resolve, 'Ref'> }\n` +
 				`\tcompile: Pick<typeof import('typebox/compile'), 'Compile'>\n` +
 				`}\n`
 		}
@@ -1151,14 +1224,15 @@ const resolveSpecifier = (
 	return requireFromHere.resolve(specifier)
 }
 
-export async function generateVirtualType(
+/**
+ * Contents served for `elysia/type`, without `setupTypebox`. The leaves are
+ * relative so they come from the copy of Elysia the bundler picked: a path taken
+ * from this plugin's own copy would bundle a second one with its own state
+ */
+export async function generateTypeExports(
 	moduleCondition?: AotModuleCondition
 ) {
-	const typePath = resolveSpecifier('elysia/type', moduleCondition)
 	const typeboxPath = resolveSpecifier('typebox/type', moduleCondition)
-
-	const ext = typePath.slice(typePath.lastIndexOf('.'))
-	const leafDir = join(dirname(typePath), 'elysia')
 
 	const typebox = (await import(pathToFileURL(typeboxPath).href)) as Record<
 		string,
@@ -1169,24 +1243,19 @@ export async function generateVirtualType(
 		(name) => !overrideNames.has(name)
 	)
 
+	let source = `// Generated by Elysia build plugin. 'elysia/type' re-export surface.\n`
 	// use correct posix (fucking Windows)
-	const toSpecifier = (p: string): string =>
-		JSON.stringify(p.replace(/\\/g, '/'))
-
-	let source = `// Generated by Elysia build plugin. Virtual 'elysia/type' re-export surface.\n`
-	source += `export { ${passthrough.join(', ')} } from ${toSpecifier(
-		typeboxPath
+	source += `export { ${passthrough.join(', ')} } from ${JSON.stringify(
+		typeboxPath.replace(/\\/g, '/')
 	)}\n`
 
 	for (const [name, { leaf, export: exported }] of Object.entries(
 		OVERRIDE_MAP
-	)) {
-		const spec = toSpecifier(join(leafDir, leaf + ext))
+	))
 		source +=
 			exported === name
-				? `export { ${name} } from ${spec}\n`
-				: `export { ${exported} as ${name} } from ${spec}\n`
-	}
+				? `export { ${name} } from './elysia/${leaf}'\n`
+				: `export { ${exported} as ${name} } from './elysia/${leaf}'\n`
 
 	return source
 }
@@ -1201,11 +1270,11 @@ export interface CompiledArtifacts {
 	mode: BridgeMode
 
 	/**
-	 * Virtual `elysia/type` module source (re-export surface, no `setupTypebox`).
-	 * Served for `elysia/type` in both sealed and wired modes so unused `t.*`
-	 * constructors tree-shake. `undefined` when the bridge is left wired (`off`).
+	 * Replacement for `elysia/type` (re-export surface, no `setupTypebox`),
+	 * in both sealed and wired modes so unused `t.*` constructors tree-shake.
+	 * `undefined` when the bridge is left wired (`off`).
 	 */
-	virtualType?: string
+	typeExports?: string
 }
 
 const _importedEntries = new Set<string>()
@@ -1321,6 +1390,13 @@ export async function generateCompiledArtifacts(
 			`[elysia-aot] entry uses the ${moduleCondition === 'cjs' ? 'CommonJS "require"' : 'ESM "import"'} package condition, but the AOT build plugin was loaded through ${loadedModuleCondition === 'cjs' ? 'CommonJS "require"' : 'ESM "import"'}; entry: ${JSON.stringify(resolveEntry(file))}. Load the plugin through ${moduleCondition === 'cjs' ? 'require()' : 'import'} so capture and generated registration share one Elysia module instance.`
 		)
 
+	const turn = defineTurn
+	let endTurn: (() => void) | undefined
+	if (options?.define) {
+		defineTurn = new Promise((resolve) => (endTurn = resolve))
+		await turn
+	}
+
 	const previousAotBuild = process.env.ELYSIA_AOT_BUILD
 	process.env.ELYSIA_AOT_BUILD = '1'
 
@@ -1328,6 +1404,8 @@ export async function generateCompiledArtifacts(
 	if (options?.verbose) process.env.ELYSIA_AOT_VERBOSE = '1'
 	// unset option: leave ELYSIA_AOT_VERBOSE as the user set it
 	else if (options?.verbose === false) delete process.env.ELYSIA_AOT_VERBOSE
+
+	const defined = installDefine(options?.define)
 
 	try {
 		const entry = resolveEntry(file)
@@ -1610,9 +1688,10 @@ export async function generateCompiledArtifacts(
 				{
 					staticPaths,
 					schemaFree: schemaFree && !hasMount,
-					allCompact: artifacts.handlers.every(
+					noSetCookie: artifacts.handlers.every(
 						(handler) =>
 							!handler.code ||
+							handler.setCookie === false ||
 							handler.alias.split(',').includes('rc')
 					),
 					hasMount,
@@ -1689,24 +1768,32 @@ export async function generateCompiledArtifacts(
 
 		const { plan: stub, mode } = mergePlans(plans, exactMirror)
 
-		const virtualType =
+		const typeExports =
 			mode === 'off'
 				? undefined
-				: await generateVirtualType(moduleCondition)
+				: await generateTypeExports(moduleCondition)
 
 		return {
 			source,
 			stub,
 			mode,
-			virtualType
+			typeExports
 		}
 	} finally {
-		if (previousAotBuild === undefined) delete process.env.ELYSIA_AOT_BUILD
-		else process.env.ELYSIA_AOT_BUILD = previousAotBuild
+		try {
+			// first: `process` may be one of them
+			restoreDefine(defined)
 
-		if (previousAotVerbose === undefined)
-			delete process.env.ELYSIA_AOT_VERBOSE
-		else process.env.ELYSIA_AOT_VERBOSE = previousAotVerbose
+			if (previousAotBuild === undefined)
+				delete process.env.ELYSIA_AOT_BUILD
+			else process.env.ELYSIA_AOT_BUILD = previousAotBuild
+
+			if (previousAotVerbose === undefined)
+				delete process.env.ELYSIA_AOT_VERBOSE
+			else process.env.ELYSIA_AOT_VERBOSE = previousAotVerbose
+		} finally {
+			endTurn?.()
+		}
 	}
 }
 

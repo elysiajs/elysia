@@ -258,3 +258,71 @@ new Elysia().get(
 		(typeof route)['~Routes']['get']['response']
 	>()
 }
+
+// #2061: a macro that returns nothing must not erase the statuses another
+// macro selected on the same route can answer with
+{
+	const access = new Elysia({ name: 'access' }).macro({
+		access: (level: 'login' | 'admin') => ({
+			derive({ problem }) {
+				if (level === 'admin') return problem('Forbidden')
+
+				return { user: 'u' }
+			}
+		})
+	})
+
+	const billing = new Elysia({ name: 'billing' }).macro({
+		paid: {
+			derive({ problem }) {
+				if (Math.random() > 0.5) return problem('Payment Required')
+
+				return { plan: 'pro' }
+			}
+		}
+	})
+
+	const cleanup = new Elysia({ name: 'cleanup' }).macro({
+		cleanup: { afterResponse() {} },
+		audit: { afterResponse() {} }
+	})
+
+	const alone = new Elysia()
+		.use(access)
+		.get('/', { access: 'admin' }, () => 'ok' as const)
+
+	const withSilent = new Elysia()
+		.use(access)
+		.use(cleanup)
+		.get('/', { access: 'admin', cleanup: true }, () => 'ok' as const)
+
+	expectTypeOf<
+		(typeof withSilent)['~Routes']['get']['response']
+	>().toEqualTypeOf<(typeof alone)['~Routes']['get']['response']>()
+
+	expectTypeOf<
+		keyof (typeof withSilent)['~Routes']['get']['response']
+	>().toEqualTypeOf<200 | 403>()
+
+	const both = new Elysia()
+		.use(access)
+		.use(billing)
+		.use(cleanup)
+		.get(
+			'/',
+			{ access: 'admin', paid: true, cleanup: true },
+			() => 'ok' as const
+		)
+
+	expectTypeOf<
+		keyof (typeof both)['~Routes']['get']['response']
+	>().toEqualTypeOf<200 | 402 | 403>()
+
+	const onlySilent = new Elysia()
+		.use(cleanup)
+		.get('/', { cleanup: true, audit: true }, () => 'ok' as const)
+
+	expectTypeOf<
+		(typeof onlySilent)['~Routes']['get']['response']
+	>().toEqualTypeOf<{ 200: 'ok' }>()
+}

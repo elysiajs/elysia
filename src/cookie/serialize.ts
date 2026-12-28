@@ -1,5 +1,5 @@
 import { serialize } from './lib'
-import { isNotEmpty } from '../utils'
+import { isStr, keys } from '../utils'
 
 import type { Context } from '../context'
 import type { BaseCookie } from './types'
@@ -27,31 +27,22 @@ export function cookieWire(cookies: object, key: string, property: BaseCookie) {
 }
 
 export function serializeCookie(cookies: Context['set']['cookie']) {
-	if (!cookies || !isNotEmpty(cookies)) return
+	if (!cookies) return
 
 	let set: string | string[] | undefined
-	let isArray = false
 
-	for (const key of Object.keys(cookies)) {
-		if (!key) continue
-
-		const property = cookies[key]
-		if (!property) continue
-
-		if (property.value === undefined || property.value === null) continue
+	for (const key of keys(cookies)) {
+		const property = key && cookies[key]
+		if (!property || property.value == null) continue
 
 		const value = cookieWire(cookies, key, property)
 		if (value === undefined) continue
 
 		const v = serialize(key, value as string, property)
 
-		if (set) {
-			if (isArray) (set as string[]).push(v)
-			else {
-				set = [set as string, v]
-				isArray = true
-			}
-		} else set = v
+		if (!set) set = v
+		else if (isStr(set)) set = [set, v]
+		else set.push(v)
 	}
 
 	return set

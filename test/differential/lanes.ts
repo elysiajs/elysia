@@ -3,6 +3,10 @@
 
 import '../../src/compile/aot-capture' // installs captureImpl (side effect)
 import { existsSync, readFileSync, readdirSync, readlinkSync } from 'node:fs'
+import { Format } from 'typebox/format'
+import { Guard } from 'typebox/guard'
+import { CheckContext } from 'typebox/schema'
+import { Hashing } from 'typebox/system'
 import { Elysia, type AnyElysia } from '../../src'
 import { Compiled, type CompiledSnapshot } from '../../src/compile/aot'
 import {
@@ -241,6 +245,10 @@ const evalManifest = (source: string): void => {
 		'installReplay',
 		'resolveHandlerParams',
 		'buildFrozenRouteValidator',
+		'CheckContext',
+		'Guard',
+		'Format',
+		'Hashing',
 		body
 	)(
 		Compiled,
@@ -249,7 +257,11 @@ const evalManifest = (source: string): void => {
 		routeShape,
 		installReplay,
 		resolveHandlerParams,
-		buildFrozenRouteValidator
+		buildFrozenRouteValidator,
+		CheckContext,
+		Guard,
+		Format,
+		Hashing
 	)
 }
 

@@ -1,49 +1,56 @@
-import type { TAny, TSchema, Ref as RefType } from 'typebox/type'
+import type { Ref as RefType } from 'typebox/type'
 import type { Compile as CompileType } from 'typebox/compile'
 import type {
-	Create as CreateType,
 	Decode as DecodeType,
-	HasCodec as HasCodecType,
-	Clone as CloneType,
 	Check as CheckType,
 	Errors as ErrorsType
 } from 'typebox/value'
 
-import type { applyCoercions as applyCoercionsType } from './coerce'
+import type { createTypeBoxValidator as createTypeBoxValidatorType } from './create-validator'
 import type {
-	TypeBoxValidator as TypeBoxValidatorType,
-	TypeBoxValidatorCache as TypeBoxValidatorCacheType,
-	mayHaveFileType as mayHaveFileTypeType
-} from './validator'
+	compileMultiTypeBoxMember as compileMultiTypeBoxMemberType,
+	CompiledMultiTypeBoxMember
+} from './multi'
+import type {
+	coercesForSlot as coercesForSlotType,
+	CoerceSlot
+} from './route-coerce'
+import type { expectedForSchema as expectedForSchemaType } from './expected'
+import type { gatherCookieConfig as gatherCookieConfigType } from './cookie-config'
+import type {
+	collapseCoercionErrors as collapseCoercionErrorsType,
+	findSchemaError as findSchemaErrorType
+} from './validation-error'
+import type {
+	snapshotSchema as snapshotSchemaType,
+	snapshotHookSchemas as snapshotHookSchemasType
+} from '../schema-snapshot'
+import type {
+	getQueryParseChannels as getQueryParseChannelsType,
+	schemaMediaKind as schemaMediaKindType,
+	isMaybeEmptySchema as isMaybeEmptySchemaType
+} from './jit-schema'
+import { getReconstruct } from '../compile/aot'
 
-import type { Intersect as IntersectType } from './elysia/intersect'
-import type {
-	coerceFormData as coerceFormDataType,
-	coerceQuery as coerceQueryType,
-	coerceRoot as coerceRootType,
-	coerceStringToStructure as coerceStringToStructureType,
-	coerceBody as coerceBodyType
-} from './coerce'
-import type { hasTypes as hasTypesType } from './utils'
+export type { CoerceSlot, CompiledMultiTypeBoxMember }
 
 interface TypeboxModule {
 	Compile: typeof CompileType
-	Create: typeof CreateType
 	Decode: typeof DecodeType
-	applyCoercions: typeof applyCoercionsType
-	TypeBoxValidator: typeof TypeBoxValidatorType
-	TypeBoxValidatorCache: typeof TypeBoxValidatorCacheType
-	coerceFormData: typeof coerceFormDataType
-	coerceQuery: typeof coerceQueryType
-	coerceRoot: typeof coerceRootType
-	coerceStringToStructure: typeof coerceStringToStructureType
-	coerceBody: typeof coerceBodyType
-	hasTypes: typeof hasTypesType
-	mayHaveFileType: typeof mayHaveFileTypeType
-	HasCodec: typeof HasCodecType
-	Intersect: typeof IntersectType
+	createTypeBoxValidator: typeof createTypeBoxValidatorType
+	coercesForSlot: typeof coercesForSlotType
+	compileMultiTypeBoxMember: typeof compileMultiTypeBoxMemberType
+	expectedForSchema: typeof expectedForSchemaType
+	gatherCookieConfig: typeof gatherCookieConfigType
+	findSchemaError: typeof findSchemaErrorType
+	collapseCoercionErrors: typeof collapseCoercionErrorsType
+	snapshotSchema: typeof snapshotSchemaType
+	snapshotHookSchemas: typeof snapshotHookSchemasType
+	getQueryParseChannels: typeof getQueryParseChannelsType
+	schemaMediaKind: typeof schemaMediaKindType
+	isMaybeEmptySchema: typeof isMaybeEmptySchemaType
+	clearTypeboxCaches: () => void
 	Ref: typeof RefType
-	Clone: typeof CloneType
 	Check: typeof CheckType
 	Errors: typeof ErrorsType
 	warmTypebox: () => void
@@ -51,14 +58,29 @@ interface TypeboxModule {
 }
 
 let live: TypeboxModule | undefined
+let loader: (() => void) | undefined
+let isUsedCheck: (() => boolean) | undefined
 
-function ensure() {
-	if (!live)
-		throw new Error(
-			"Typebox module isn't initialized. Call `setupTypebox` from 'elysia' before the app handles requests: 'elysia/base' skips the automatic registration, and a bundler drops it when `t` is never read."
-		)
+const noop = () => {}
+
+function tryLoad(): TypeboxModule | undefined {
+	if (!live && loader) {
+		const fn = loader
+		loader = undefined
+		fn()
+	}
 
 	return live
+}
+
+function ensure() {
+	const m = tryLoad()
+	if (!m)
+		throw new Error(
+			"Typebox module isn't initialized. Call setupTypebox or build with strip: false."
+		)
+
+	return m
 }
 
 /*#__NO_SIDE_EFFECTS__*/
@@ -68,75 +90,154 @@ function stub(name: keyof TypeboxModule) {
 	} as any
 }
 
-/*#__NO_SIDE_EFFECTS__*/
-function stubClass(name: keyof TypeboxModule) {
-	return class {
-		constructor(...args: unknown[]) {
-			return new (ensure()[name] as unknown as new (
-				...args: unknown[]
-			) => object)(...args)
-		}
-	} as any
-}
+const hasSchemaSlot = (h: any): boolean =>
+	h != null &&
+	((h.body ?? h.query ?? h.params ?? h.headers ?? h.cookie ?? h.response) !=
+		null ||
+		(Array.isArray(h.schemas) && h.schemas.some(hasSchemaSlot)))
+
+const isTypeboxObj = (s: unknown) =>
+	s != null && typeof s === 'object' && !('~standard' in s)
+
+const guard = <K extends keyof TypeboxModule>(
+	name: K,
+	ok: (...args: any[]) => unknown,
+	fallback?: (...args: any[]) => unknown
+): TypeboxModule[K] =>
+	((...args: any[]) => {
+		const fn = ok(...args)
+			? ((tryLoad()?.[name] ?? (getReconstruct() as any)?.[name]) as
+					| Function
+					| undefined)
+			: undefined
+		return fn ? fn(...args) : fallback?.(...args)
+	}) as any
 
 export let Compile: typeof CompileType = stub('Compile')
-export let Create: typeof CreateType = stub('Create')
 export let Decode: typeof DecodeType = stub('Decode')
 
-export let applyCoercions: typeof applyCoercionsType = stub('applyCoercions')
-
-export let TypeBoxValidator: typeof TypeBoxValidatorType =
-	stubClass('TypeBoxValidator')
-export type TypeBoxValidator<T extends TSchema = TAny> = TypeBoxValidatorType<T>
-
-export let TypeBoxValidatorCache: typeof TypeBoxValidatorCacheType = stubClass(
-	'TypeBoxValidatorCache'
+export let createTypeBoxValidator: typeof createTypeBoxValidatorType = stub(
+	'createTypeBoxValidator'
 )
-export type TypeBoxValidatorCache = TypeBoxValidatorCacheType
 
-export let coerceFormData: typeof coerceFormDataType = stub('coerceFormData')
-export let coerceQuery: typeof coerceQueryType = stub('coerceQuery')
-export let coerceRoot: typeof coerceRootType = stub('coerceRoot')
-export let coerceStringToStructure: typeof coerceStringToStructureType = stub(
-	'coerceStringToStructure'
-)
-export let coerceBody: typeof coerceBodyType = stub('coerceBody')
+export let coercesForSlot: typeof coercesForSlotType = stub('coercesForSlot')
+export let compileMultiTypeBoxMember: typeof compileMultiTypeBoxMemberType =
+	stub('compileMultiTypeBoxMember')
+export let expectedForSchema: typeof expectedForSchemaType = noop as any
+export let gatherCookieConfig: typeof gatherCookieConfigType | undefined
+export let findSchemaError: typeof findSchemaErrorType | undefined
+export let collapseCoercionErrors: typeof collapseCoercionErrorsType | undefined
+export let snapshotSchema: typeof snapshotSchemaType | undefined
+export let snapshotHookSchemas: typeof snapshotHookSchemasType | undefined
+export let getQueryParseChannels: typeof getQueryParseChannelsType | undefined
+export let schemaMediaKind: typeof schemaMediaKindType | undefined
+export let isMaybeEmptySchema: typeof isMaybeEmptySchemaType | undefined
+export let clearTypeboxCaches: () => void = noop
 
-export let hasTypes: typeof hasTypesType = stub('hasTypes')
-export let mayHaveFileType: typeof mayHaveFileTypeType = stub('mayHaveFileType')
-export let HasCodec: typeof HasCodecType = stub('HasCodec')
-export let Intersect: typeof IntersectType = stub('Intersect')
 export let Ref: typeof RefType = stub('Ref')
-export let Clone: typeof CloneType = stub('Clone')
 export let Check: typeof CheckType = stub('Check')
 export let Errors: typeof ErrorsType = stub('Errors')
 export let warmTypebox: () => void = stub('warmTypebox')
-export let preloadTypebox: () => Promise<void> | undefined = () => undefined
+export let preloadTypebox: () => Promise<void> | undefined = noop as () => undefined
 
 export const isBridgeLive = () => live !== undefined
 
+export function registerTypeboxLoader(
+	fn: () => void,
+	isUsed?: () => boolean,
+	loadSnapshot?: () => {
+		snapshotSchema: typeof snapshotSchemaType
+		snapshotHookSchemas: typeof snapshotHookSchemasType
+	}
+) {
+	if (live) return
+
+	loader = () => {
+		fn()
+		if (!live) {
+			expectedForSchema = preloadTypebox = noop as any
+			warmTypebox = noop
+			gatherCookieConfig =
+				findSchemaError =
+				collapseCoercionErrors =
+				snapshotSchema =
+				snapshotHookSchemas =
+				getQueryParseChannels =
+				schemaMediaKind =
+				isMaybeEmptySchema =
+					undefined
+		}
+	}
+	isUsedCheck = isUsed
+
+	const resolveSnapshot = () => {
+		if (live) return live
+		if (loadSnapshot) {
+			const mod = loadSnapshot()
+			snapshotSchema = mod.snapshotSchema
+			snapshotHookSchemas = mod.snapshotHookSchemas
+			return mod
+		}
+		return tryLoad() ?? getReconstruct()
+	}
+
+	snapshotHookSchemas = (hook, models) =>
+		hasSchemaSlot(hook)
+			? (resolveSnapshot()?.snapshotHookSchemas?.(hook, models) ?? hook)
+			: hook
+	snapshotSchema = (schema, name) =>
+		isTypeboxObj(schema)
+			? (resolveSnapshot()?.snapshotSchema?.(schema, name) ?? schema)
+			: schema
+	gatherCookieConfig = guard(
+		'gatherCookieConfig',
+		(s, _, list) => s != null || list?.some((x: any) => x?.cookie != null)
+	)
+	getQueryParseChannels = guard('getQueryParseChannels', isTypeboxObj)
+	schemaMediaKind = guard('schemaMediaKind', isTypeboxObj)
+	isMaybeEmptySchema = guard('isMaybeEmptySchema', isTypeboxObj, () => false)
+	findSchemaError = guard('findSchemaError', Boolean)
+	collapseCoercionErrors = guard(
+		'collapseCoercionErrors',
+		(s, e) => s && e.length,
+		(_, e) => e
+	)
+	expectedForSchema = guard('expectedForSchema', Boolean)
+	warmTypebox = () => {
+		tryLoad()?.warmTypebox()
+	}
+	preloadTypebox = () =>
+		live
+			? live.preloadTypebox()
+			: isUsedCheck?.()
+				? tryLoad()?.preloadTypebox()
+				: undefined
+}
+
 export function useTypebox(mod: TypeboxModule) {
 	live = mod
-
-	Compile = mod.Compile
-	Create = mod.Create
-	Decode = mod.Decode
-	applyCoercions = mod.applyCoercions
-	TypeBoxValidator = mod.TypeBoxValidator
-	TypeBoxValidatorCache = mod.TypeBoxValidatorCache
-	coerceFormData = mod.coerceFormData
-	coerceQuery = mod.coerceQuery
-	coerceRoot = mod.coerceRoot
-	coerceStringToStructure = mod.coerceStringToStructure
-	coerceBody = mod.coerceBody
-	hasTypes = mod.hasTypes
-	mayHaveFileType = mod.mayHaveFileType
-	HasCodec = mod.HasCodec
-	Intersect = mod.Intersect
-	Ref = mod.Ref
-	Clone = mod.Clone
-	Check = mod.Check
-	Errors = mod.Errors
-	warmTypebox = mod.warmTypebox
-	preloadTypebox = mod.preloadTypebox
+	loader = undefined
+	isUsedCheck = undefined
+	;({
+		Compile,
+		Decode,
+		createTypeBoxValidator,
+		coercesForSlot,
+		compileMultiTypeBoxMember,
+		expectedForSchema,
+		gatherCookieConfig,
+		findSchemaError,
+		collapseCoercionErrors,
+		snapshotSchema,
+		snapshotHookSchemas,
+		getQueryParseChannels,
+		schemaMediaKind,
+		isMaybeEmptySchema,
+		clearTypeboxCaches,
+		Ref,
+		Check,
+		Errors,
+		warmTypebox,
+		preloadTypebox
+	} = mod)
 }

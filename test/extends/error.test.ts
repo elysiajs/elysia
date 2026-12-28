@@ -514,12 +514,17 @@ describe('returned error class instance', () => {
 		}
 	})
 
-	// An arrow has no prototype: as a class, `instanceof` would throw on
-	// every later error dispatch, so it must fail at registration
-	it('rejects a prototype-less function as an error class', () => {
-		expect(() => new Elysia().onError((() => 1) as any, () => 'x')).toThrow(
-			/Invalid hook scope/
-		)
+	// An arrow has no prototype: taken as a class, `instanceof` would throw on
+	// every later error dispatch
+	it('does not take a prototype-less function as an error class', async () => {
+		const response = await new Elysia()
+			.onError((() => 1) as any, () => 'handled')
+			.get('/', () => {
+				throw new Error('a')
+			})
+			.handle('/')
+
+		expect(await response.text()).toBe('handled')
 
 		expect(() => new Elysia().onError(z.ZodError, () => 'x')).not.toThrow()
 	})

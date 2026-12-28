@@ -11,8 +11,9 @@ import {
 	ADAPTER_CONSTANTS_FILTER,
 	ADAPTER_BUN_FILTER,
 	IS_PRODUCTION_FILTER,
+	TYPE_EXPORTS_FILTER,
 	TYPEBOX_TYPE_FILTER,
-	TYPEBOX_SYSTEM_LITE_FILTER,
+	TYPEBOX_SYSTEM_REQUIRE_FILTER,
 	TYPEBOX_REQUIRE_FILTER,
 	EXACT_MIRROR_REQUIRE_FILTER,
 	TYPED_TYPEBOX_STUBS,
@@ -37,7 +38,6 @@ import { rewriteTypeImport } from './treeshake'
 const toPosix = (path: string): string => path.replace(/\\/g, '/')
 
 const VIRTUAL = '\0elysia/compiled'
-const VIRTUAL_TYPE = '\0elysia/type'
 const VIRTUAL_ROUTER = '\0elysia/router'
 const VIRTUAL_DEURI = '\0elysia/deuri'
 
@@ -91,7 +91,7 @@ export const createAotPluginHooks = (
 
 	const treeShake = options?.treeShake ?? true
 	let source = ''
-	let virtualType: string | undefined
+	let typeExports: string | undefined
 	let stub: StubPlan = { ...NO_STUB }
 	const isElysiaModule = makeIsElysiaModule(resolveElysiaRoot(entryPath))
 
@@ -105,7 +105,7 @@ export const createAotPluginHooks = (
 
 			source = generated.source
 			stub = generated.stub
-			virtualType = generated.virtualType
+			typeExports = generated.typeExports
 		},
 		buildEnd() {
 			if (!entryMatched)
@@ -129,13 +129,9 @@ export const createAotPluginHooks = (
 				if (id === 'deuri' && DEURI_IMPORTER_FILTER.test(from))
 					return VIRTUAL_DEURI
 			}
-
-			if (id === 'elysia/type' && virtualType !== undefined)
-				return VIRTUAL_TYPE
 		},
 		load(id) {
 			if (id === VIRTUAL) return source
-			if (id === VIRTUAL_TYPE) return virtualType
 			if (id === VIRTUAL_ROUTER) return routerStubSource
 			if (id === VIRTUAL_DEURI) return deuriStubSource
 		},
@@ -158,6 +154,13 @@ export const createAotPluginHooks = (
 					if (filter.test(cleanId))
 						return stubFor(cleanId, asTypeScript, stubSource, typed)
 			}
+
+			if (
+				elysia &&
+				typeExports !== undefined &&
+				TYPE_EXPORTS_FILTER.test(cleanId)
+			)
+				return stubFor(cleanId, asTypeScript, typeExports)
 
 			if (elysia && stub.params && PARAM_TABLE_FILTER.test(cleanId))
 				return stubFor(
@@ -191,9 +194,15 @@ export const createAotPluginHooks = (
 					TYPED_TYPEBOX_STUBS.type
 				)
 
-			// Full AOT keeps every Locale table so TypeSystem.Locale works.
-			if (TYPEBOX_SYSTEM_LITE_FILTER.test(cleanId))
-				return `export * from 'typebox/system'\n`
+			// Only `TypeSystem` reaches the Locale tables: ESM output that never
+			// imports it drops them
+			if (TYPEBOX_SYSTEM_REQUIRE_FILTER.test(cleanId))
+				return stubFor(
+					cleanId,
+					asTypeScript,
+					`import { Locale } from 'typebox/system'\nexport const typeSystem = (system) => system.System ?? { Arguments: system.Arguments, Environment: system.Environment, Hashing: system.Hashing, Locale, Memory: system.Memory, Settings: system.Settings }\n`,
+					TYPED_TYPEBOX_STUBS.systemRequire
+				)
 
 			if (
 				elysia &&
@@ -333,17 +342,6 @@ export async function setupAotOnLoad(
 	build.onLoad(
 		{ filter: /.*/, namespace: 'elysia-aot' },
 		virtualLoad(VIRTUAL)
-	)
-
-	build.onResolve({ filter: /^elysia\/type$/ }, () =>
-		hooks.resolveId('elysia/type') !== undefined
-			? { path: 'elysia-type', namespace: 'elysia-aot-type' }
-			: undefined
-	)
-
-	build.onLoad(
-		{ filter: /.*/, namespace: 'elysia-aot-type' },
-		virtualLoad(VIRTUAL_TYPE)
 	)
 
 	build.onResolve(

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from 'bun:test'
 import { Check } from 'typebox/value'
 
 import { t } from '../../src'
+import { setupTypebox } from '../../src/type/compat'
 import { ELYSIA_TYPES } from '../../src/type/constants'
 import {
 	buildCoercedFromPlan,
@@ -11,6 +12,9 @@ import {
 } from '../../src/type/coerce-plan'
 import { Validator } from '../../src/validator'
 import { flushMemory } from '../../src/memory'
+
+// `Validator.clear` is a no-op until this
+setupTypebox()
 
 const original = t.Object({ value: t.Number() })
 const plan = (minimum: number): CoercePlan => ({

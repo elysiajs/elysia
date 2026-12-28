@@ -1,9 +1,16 @@
 import { Elysia, inAotBuild, Manifest, t } from '../src'
 
+const q = new Elysia()
+	.decorate("a", "A")
+
 const app = new Elysia()
+	.guard({
+		derive: () => ({ b: 'b' })
+	})
 	.get(
 		'/',
 		{
+			derive: () => ({ c: 'c' }),
 			cookie: t.Optional(
 				t.Object({
 					a: t
@@ -13,6 +20,7 @@ const app = new Elysia()
 				})
 			)
 		},
-		({ cookie: { a } }) => a.value = 'yes'
-	)
+		({ cookie: { a } }) => (a.value = 'yes')
+)
+	.get('/b', ({ status }) => status(401))
 	.listen(3000)

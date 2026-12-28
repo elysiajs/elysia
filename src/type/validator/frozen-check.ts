@@ -1,7 +1,7 @@
 import { Build } from '../typebox-value'
 import type { CapturedValidator, CheckBuildResult } from '../../compile/aot'
 import { alignBuildExternals, reconstructCheck } from '../../compile/aot-emit'
-import { collectCustomErrorNodes } from './custom-error'
+import { collectCustomErrorNodes, customErrorSchemas } from './custom-error'
 
 export function buildFrozenCheck(
 	build: CheckBuildResult | undefined,
@@ -40,19 +40,12 @@ export function captureCustomErrors(
 	)
 	if (!ceNodes.length) return
 
-	const entries: NonNullable<CapturedValidator['customErrors']> = []
-	for (const { path, node, union, segments } of ceNodes) {
-		// union-branch and array-item nodes are handled at runtime only
-		if (union || segments.some((s) => typeof s === 'object')) continue
-
+	return customErrorSchemas(ceNodes).map((node) => {
 		try {
-			const cf = buildFrozenCheck(
+			return buildFrozenCheck(
 				Build(node) as unknown as CheckBuildResult,
 				node
 			)
-			if (cf) entries.push({ path, ...cf })
 		} catch {}
-	}
-
-	return entries.length ? entries : undefined
+	})
 }

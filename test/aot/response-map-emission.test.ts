@@ -3,7 +3,7 @@ import { Elysia, t } from '../../src'
 import { Validator } from '../../src/validator'
 import { Compiled } from '../../src/compile/aot'
 import { compileHandler } from '../../src/compile/handler'
-import { post, json } from '../utils'
+import { emittedSource, post, json } from '../utils'
 
 /** Body parsing materializes all headers only when route code needs them. */
 
@@ -15,7 +15,7 @@ afterEach(() => {
 const compileRoute = (app: any, index = 0) => {
 	const route = (app as Elysia)['~routes']![index]
 	const fn = compileHandler(route as any, app)
-	return { fn, name: fn.constructor.name, source: fn.toString() }
+	return { fn, name: fn.constructor.name, source: emittedSource(app, index) }
 }
 
 describe('body parsing without full header access', () => {

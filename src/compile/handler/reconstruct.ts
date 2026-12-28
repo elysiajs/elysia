@@ -4,7 +4,7 @@ import {
 	frozenRootOf,
 	resolvedTraceOf,
 	traceCapabilityRequired
-} from '../../generation'
+} from '../../utils'
 import { isBridgeLive } from '../../type/bridge'
 import { frozenRouteValidator, isBridgeNotInitialized } from '../aot'
 
@@ -39,16 +39,11 @@ export abstract class Reconstruct {
 				eager: frozenRoot['~config']?.precompile
 			})
 		} catch (error) {
-			if (!isBridgeNotInitialized(error)) throw error
-
-			if (liveOnly)
+			if (liveOnly && isBridgeNotInitialized(error))
 				throw new Error(
 					'Route requires live compilation but the TypeBox bridge is not initialized',
 					{ cause: error }
 				)
-
-			const frozen = frozenRouteValidator(hook, root, method, path)
-			if (frozen) return frozen as any
 
 			throw error
 		}

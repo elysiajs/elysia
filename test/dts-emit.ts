@@ -44,7 +44,7 @@ const cases: Record<string, string> = {
 	validation: `new Elysia().post('/', { body: t.Object({ a: t.String() }) }, ({ body }) => body)${next}`,
 	handled: `new Elysia().onError(Lib, () => status(418, 'handled' as const)).get('/', () => new Lib())${next}`,
 	catchAll: `new Elysia().onError(() => status(503, 'down' as const)).get('/', () => new Lib())${next}`,
-	catchAllGlobal: `new Elysia().onError({ as: 'global' }, () => status(503, 'down' as const)).get('/', () => 'ok' as const)`,
+	catchAllGlobal: `new Elysia().onError('global', () => status(503, 'down' as const)).get('/', () => 'ok' as const)`,
 	routeError: `new Elysia().get('/', { error: () => status(500, 'error' as const) }, () => new Lib())${next}`,
 	catchAllPlain: `new Elysia().onError(() => 'local' as const).onError('global', () => 'global' as const).get('/', () => new Lib())${next}`,
 	catchAllError: `new Elysia().onError(() => new Lib()).get('/', () => new OutOfCredit())${next}`,

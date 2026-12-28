@@ -96,14 +96,23 @@ describe('schema shape at registration', () => {
 			).toThrow('[Elysia] GET /bad: "response" is not a schema')
 		})
 
-		it('accepts a `default` keyed record', () => {
-			const app = new Elysia()
-				.model({ user: t.Object({ name: t.String() }) })
-				.get('/d', { response: { default: 'user' } } as any, () => ({
-					name: 'a'
-				}))
+		// a `default` nobody validates broke the map around it: OpenAPI lost
+		// every status, and merging it with another map failed valid responses
+		it('rejects `default`, on its own or beside a status', () => {
+			for (const response of [
+				{ default: t.String() },
+				{ 200: t.String(), default: t.String() }
+			]) {
+				expect(() =>
+					new Elysia().get('/d', { response } as any, () => 'a')
+				).toThrow(
+					'[Elysia] GET /d: "response" is not a schema — use t.Object({ ... }) or { 200: schema }'
+				)
 
-			expect(app.routes.length).toBe(1)
+				expect(() => new Elysia().guard({ response } as any)).toThrow(
+					'[Elysia] .guard(): "response" is not a schema'
+				)
+			}
 		})
 	})
 
