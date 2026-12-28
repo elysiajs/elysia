@@ -5707,6 +5707,12 @@ export class Elysia<
 		// been the auth gate, a later one must not reopen the app
 		this.#pending++
 
+		// Observe an early rejection now. The queue still reports it in order.
+		if (this.ready) {
+			promise = Promise.resolve(promise)
+			void promise.catch(() => {})
+		}
+
 		const fail = (err: unknown) => {
 			this._error ??= { error: err }
 			console.error(err)
