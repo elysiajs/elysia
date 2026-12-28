@@ -737,6 +737,7 @@ describe('trace', () => {
 		const events: string[] = []
 
 		const app = new Elysia()
+			.use(trace())
 			.trace(({ onRequest }) => {
 				onRequest(({ onEvent, onStop }) => {
 					onEvent((child) => {
