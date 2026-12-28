@@ -112,6 +112,28 @@ describe('Macro handler', () => {
 		expect(await (await app.handle('/nested')).text()).toBe('[<[ok]>]')
 	})
 
+	it.each([
+		[false, false, 'ok'],
+		[true, false, '[ok]'],
+		[false, true, '[ok]'],
+		[true, true, '[[ok]]']
+	] as const)(
+		'skips absent wrappers (inner: %s, outer: %s)',
+		async (inner, outer, expected) => {
+			const bracket = (handler: Function) => (context: unknown) =>
+				`[${handler(context)}]`
+			const optional = (enabled: boolean) => ({
+				handler: enabled ? bracket : undefined
+			})
+
+			const app = new Elysia()
+				.macro({ inner: optional, outer: optional })
+				.get('/', { inner, outer }, () => 'ok')
+
+			expect(await (await app.handle('/')).text()).toBe(expected)
+		}
+	)
+
 	it('runs lifecycle hooks around the wrapper, a macro without handler is unchanged', async () => {
 		const order: string[] = []
 
