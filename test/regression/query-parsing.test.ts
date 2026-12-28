@@ -76,6 +76,75 @@ describe('array query parameters', () => {
 		])
 	})
 
+	it('preserves the rows of a JSON array of arrays', async () => {
+		const grid = new Elysia().get(
+			'/',
+			{ query: t.Object({ rows: t.Array(t.Array(t.Number())) }) },
+			({ query }) => query.rows
+		)
+		const rows = [[1, 2], [], [3, 4]]
+		const params = new URLSearchParams({ rows: JSON.stringify(rows) })
+		const response = await grid.handle(`/?${params}`)
+
+		expect(response.status).toBe(200)
+		expect(await response.json()).toEqual(rows)
+		expect((await grid.handle('/?rows=[[1,"bad"]]')).status).toBe(422)
+	})
+
+	const point = t.Intersect([
+		t.Object({ x: t.Number() }),
+		t.Object({ y: t.Number() })
+	])
+
+	it('parses JSON objects when the array item is an intersection', async () => {
+		const points = new Elysia().get(
+			'/',
+			{ query: t.Object({ at: t.Array(point) }) },
+			({ query }) => query.at
+		)
+		const response = await points.handle(
+			'/?at={"x":1,"y":2}&at={"x":3,"y":4}'
+		)
+
+		expect(response.status).toBe(200)
+		expect(await response.json()).toEqual([
+			{ x: 1, y: 2 },
+			{ x: 3, y: 4 }
+		])
+	})
+
+	it('keeps comma splitting when a union accepts scalar items', async () => {
+		const numbers = t.Array(t.Number())
+		const matrix = t.Array(numbers)
+		const cases = [
+			t.Object({ ids: t.Array(t.Union([t.Number(), numbers])) }),
+			t.Object({ ids: t.Union([matrix, numbers]) }),
+			t.Object({ ids: t.Union([t.Array(point), numbers]) }),
+			t.Union([t.Object({ ids: matrix }), t.Object({ ids: numbers })])
+		]
+
+		for (const query of cases) {
+			const app = new Elysia().get(
+				'/',
+				{ query },
+				({ query }) => query.ids
+			)
+			const response = await app.handle('/?ids=1&ids=2,3')
+			expect(response.status).toBe(200)
+			expect(await response.json()).toEqual([1, 2, 3])
+		}
+
+		const app = new Elysia().get(
+			'/',
+			{
+				query: t.Object({ ids: t.Union([matrix, t.Array(t.String())]) })
+			},
+			({ query }) => query.ids
+		)
+		const response = await app.handle('/?ids=a,b')
+		expect(await response.json()).toEqual(['a', 'b'])
+	})
+
 	it('treats an empty array literal as an empty array', async () => {
 		await expect(run('ids=[]')).resolves.toEqual([])
 	})

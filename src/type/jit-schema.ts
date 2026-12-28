@@ -38,22 +38,28 @@ const arrayItemSchema = (v: any) =>
 		false
 	)
 
-const containsObjectSchema = (v: any) =>
-	!!walkSchemaBranches(
-		v,
-		(n) => n.type === 'object' || n['~kind'] === 'Object',
-		false
-	)
+const isArraySchema = (n: any) =>
+	n.type === 'array' ||
+	n['~kind'] === 'Array' ||
+	n['~elyTyp'] === ELYSIA_TYPES.ArrayString
 
-const containsArray = (v: any) =>
-	!!walkSchemaBranches(
-		v,
-		(n) =>
-			n.type === 'array' ||
-			n['~kind'] === 'Array' ||
-			n['~elyTyp'] === ELYSIA_TYPES.ArrayString,
-		true
+const needsJsonItems = (v: any, root: boolean) => {
+	const item = arrayItemSchema(v)
+	if (!item) return false
+
+	// A union of queries or arrays can also accept comma-separated scalars.
+	// Only the directly declared array can opt into these extra JSON shapes.
+	const direct = root && isArraySchema(v)
+	if (direct && isArraySchema(item)) return true
+
+	return !!walkSchemaBranches(
+		item,
+		(n) => n.type === 'object' || n['~kind'] === 'Object',
+		direct && !!item.allOf
 	)
+}
+
+const containsArray = (v: any) => !!walkSchemaBranches(v, isArraySchema, true)
 
 export interface QueryWalkState {
 	array: Record<string, 1> | undefined
@@ -88,7 +94,7 @@ export function getQueryParseChannels(
 
 				if (isArray) (state.array ??= nullObject())[k] = 1
 				if (
-					(isArray && containsObjectSchema(arrayItemSchema(v))) ||
+					(isArray && needsJsonItems(v, node === querySchema)) ||
 					v?.['~elyTyp'] === ELYSIA_TYPES.ObjectString
 				)
 					(state.object ??= nullObject())[k] = 1
