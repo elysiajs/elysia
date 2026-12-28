@@ -11,11 +11,12 @@ const state = globalThis as typeof globalThis & {
 	__elysiaEsbuildPluginLifecycleEvaluations?: number
 }
 
-it('reuses setup artifacts for the initial build and regenerates on rebuild', async () => {
+it('captures once at the first build and regenerates on rebuild', async () => {
 	const warnings: string[] = []
 	const warn = console.warn
 	const previousMarker = process.env.ELYSIA_AOT_LIFECYCLE_MARKER
-	let context: esbuild.BuildContext | undefined
+	const evaluations = () => state.__elysiaEsbuildPluginLifecycleEvaluations
+	let context: esbuild.BuildContext<{ write: false }> | undefined
 
 	delete state.__elysiaEsbuildPluginLifecycleEvaluations
 	process.env.ELYSIA_AOT_LIFECYCLE_MARKER = 'initial'
@@ -33,12 +34,12 @@ it('reuses setup artifacts for the initial build and regenerates on rebuild', as
 			plugins: [aot(APP)]
 		})
 
-		expect(state.__elysiaEsbuildPluginLifecycleEvaluations).toBe(1)
+		expect(evaluations()).toBeUndefined()
 
 		const initial = await context.rebuild()
 		expect(initial.outputFiles.length).toBeGreaterThan(0)
 		expect(initial.outputFiles[0]?.text).toContain('/initial')
-		expect(state.__elysiaEsbuildPluginLifecycleEvaluations).toBe(1)
+		expect(evaluations()).toBe(1)
 		expect(
 			warnings.filter((value) => value.includes('isolated worker'))
 		).toEqual([])
@@ -47,7 +48,7 @@ it('reuses setup artifacts for the initial build and regenerates on rebuild', as
 		const rebuilt = await context.rebuild()
 		expect(rebuilt.outputFiles.length).toBeGreaterThan(0)
 		expect(rebuilt.outputFiles[0]?.text).toContain('/rebuilt')
-		expect(state.__elysiaEsbuildPluginLifecycleEvaluations).toBe(1)
+		expect(evaluations()).toBe(1)
 		expect(
 			warnings.filter((value) => value.includes('isolated worker'))
 		).toHaveLength(1)
@@ -58,6 +59,52 @@ it('reuses setup artifacts for the initial build and regenerates on rebuild', as
 			delete process.env.ELYSIA_AOT_LIFECYCLE_MARKER
 		else process.env.ELYSIA_AOT_LIFECYCLE_MARKER = previousMarker
 		delete state.__elysiaEsbuildPluginLifecycleEvaluations
+	}
+})
+
+it('captures route edits between context creation and the first build', async () => {
+	const { aot } = await import('elysia/plugin/aot/esbuild')
+	const dir = await mkdtemp(resolve(import.meta.dir, '_first-build-'))
+	const entry = resolve(dir, 'app.ts')
+	const routes = resolve(dir, 'routes.ts')
+	const outfile = resolve(dir, 'bundle.mjs')
+	const writeRoutes = (path: string) =>
+		writeFile(
+			routes,
+			`import { Elysia } from 'elysia'
+			export const routes = new Elysia().get('/${path}/:id', ({ params }) => params.id)`
+		)
+	let context: esbuild.BuildContext | undefined
+
+	try {
+		await writeFile(
+			entry,
+			`import { Elysia } from 'elysia'
+			import { routes } from './routes'
+			export const app = new Elysia().use(routes)`
+		)
+		await writeRoutes('old')
+		context = await esbuild.context({
+			entryPoints: [entry],
+			bundle: true,
+			outfile,
+			format: 'esm',
+			platform: 'node',
+			logLevel: 'silent',
+			plugins: [aot(entry, { target: 'node' })]
+		})
+
+		// The first rebuild reads the edited module. A stale manifest leaves
+		// its new route without a handler when the JIT has been stripped.
+		await writeRoutes('current')
+		await context.rebuild()
+		const { app } = await import(outfile)
+		const response = await app.handle('/current/42')
+		expect(response.status).toBe(200)
+		expect(await response.text()).toBe('42')
+	} finally {
+		await context?.dispose()
+		await rm(dir, { recursive: true, force: true })
 	}
 })
 

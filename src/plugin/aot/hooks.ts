@@ -321,16 +321,19 @@ export async function setupAotOnLoad(
 	// per-adapter reader: `Bun.file().text()` strips a UTF-8 BOM, `readFile` keeps it
 	readText: (path: string) => Promise<string>,
 	// esbuild needs `dirname(entryPath)` so relative imports in the manifest resolve
-	resolveDir?: string
+	esbuild?: { resolveDir: string }
 ) {
-	await hooks.buildStart()
+	// An esbuild context can sit idle after setup. Capture at the start of
+	// each build, including the first, so edits are in the manifest.
+	if (esbuild) build.onStart(hooks.buildStart)
+	else await hooks.buildStart()
 
 	// Read `hooks.load` at load time so watch rebuilds serve fresh artifacts.
 	const virtualLoad = (id: string) => () =>
 		({
 			contents: hooks.load(id)!,
 			loader: 'js',
-			...(resolveDir !== undefined ? { resolveDir } : {})
+			...esbuild
 		}) as { contents: string; loader: string; resolveDir?: string }
 
 	build.onResolve({ filter: /^elysia\/compiled$/ }, () =>
