@@ -4727,6 +4727,9 @@ export class Elysia<
 						const at = insertions.get(k) ?? 0
 						input[k] = existing.toSpliced(at, 0, ...incoming)
 						insertions.set(k, at + incoming.length)
+					} else if (k === 'handler' && k in input) {
+						// A later macro wraps outside an earlier one, even with the same function.
+						input[k] = list(v).concat(list(input[k]))
 					} else if (k in input) {
 						if (isArray(input[k])) {
 							for (const item of list(v))
