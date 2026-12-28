@@ -7,7 +7,6 @@ import {
 	hmacProvider,
 	hasSyncHmac,
 	signCookieBun,
-	signCookieNode,
 	signCookieSyncImpl,
 	signCookieSubtle,
 	signCookieSync,
@@ -44,13 +43,10 @@ describe('cookie HMAC provider selection', () => {
 		expect(signCookieSyncImpl).toBe(signCookieBun)
 	})
 
-	it('Bun.CryptoHasher and node:crypto paths produce IDENTICAL signature strings', () => {
+	it('Bun.CryptoHasher path produces the signature strings of node:crypto', () => {
 		for (const secret of secrets)
 			for (const value of values) {
 				const viaBun = signCookieBun(value, secret)
-				const viaNode = signCookieNode(value, secret)
-
-				expect(viaBun).toBe(viaNode)
 
 				// independent reference: raw node:crypto computed in-test,
 				// not through the module under test
@@ -64,14 +60,13 @@ describe('cookie HMAC provider selection', () => {
 			}
 	})
 
-	it('subtle (WebCrypto) path is byte-identical to both sync providers', async () => {
+	it('subtle (WebCrypto) path is byte-identical to the Bun provider', async () => {
 		// signCookieSubtle is directly testable under Bun (crypto.subtle exists)
 		for (const secret of secrets)
 			for (const value of values) {
 				const viaSubtle = await signCookieSubtle(value, secret)
 
 				expect(viaSubtle).toBe(signCookieBun(value, secret))
-				expect(viaSubtle).toBe(signCookieNode(value, secret))
 			}
 	})
 

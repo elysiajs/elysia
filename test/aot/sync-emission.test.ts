@@ -62,10 +62,30 @@ describe('synchronous route emission', () => {
 		await expect((await app.handle('/')).text()).resolves.toBe('hi')
 	})
 
-	it('sync GET + async error hook stays AsyncFunction', () => {
-		const app = new Elysia().onError(async () => {}).get('/', () => 'hi')
+	it('sync GET + async error hook keeps happy path sync and hoists async _ce', async () => {
+		const app = new Elysia()
+			.onError(async ({ error }) => {
+				await Promise.resolve()
+				return 'caught:' + (error as Error).message
+			})
+			.get(
+				'/',
+				{
+					query: t.Object({ q: t.Optional(t.String()) })
+				},
+				({ query }) => {
+					if (query.q === 'boom') throw new Error('bad')
+					return 'hi'
+				}
+			)
 
-		expect(isAsync(app)).toBe(true)
+		const { fn, source } = compileRoute(app)
+		expect(fn.constructor.name).toBe('Function')
+		expect(source).toContain('async function _ce(')
+		await expect((await app.handle('/')).text()).resolves.toBe('hi')
+		await expect((await app.handle('/?q=boom')).text()).resolves.toBe(
+			'caught:bad'
+		)
 	})
 
 	it('sync GET + sync afterResponse is a plain Function', async () => {
@@ -312,9 +332,15 @@ describe('Promise rejection from synchronous handlers', () => {
 				set.status = 400
 				return (error as Error).message
 			})
-			.get('/', () => {
-				throw new Error('nope')
-			})
+			.get(
+				'/',
+				{
+					query: t.Object({ q: t.Optional(t.String()) })
+				},
+				() => {
+					throw new Error('nope')
+				}
+			)
 
 		expect(isAsync(app)).toBe(true)
 		const res = await app.handle('/')

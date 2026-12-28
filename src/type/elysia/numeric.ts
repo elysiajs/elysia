@@ -2,13 +2,14 @@ import { Decode, Refine } from '../typebox-type'
 import type { Type } from 'typebox'
 import type { TNumberOptions, TSchema } from 'typebox'
 
-import { isEmpty } from '../../utils'
+import { freeze, isEmpty, isStr } from '../../utils'
+import { Errors } from '../bridge'
 import { ELYSIA_TYPES } from '../constants'
 import { pureRefine } from '../shared'
 import { NumberType } from './number'
 import { StringType } from './string'
 import { Union } from './union'
-import { elyType, getMeta } from './utils'
+import { elyType, getMeta, isAllowed } from './utils'
 
 // A finite decimal numeric string: optional sign + digits/decimal point
 // Rejects hex (`0x10`), binary/octal, scientific (`1e3`) and `Infinity`/`NaN`
@@ -56,16 +57,28 @@ function isDecimalString(value: string) {
 	return digits < 309 || Number.isFinite(+value)
 }
 
-function inRange(n: number, c: TNumberOptions) {
-	if (typeof c.minimum === 'number' && n < c.minimum) return false
-	if (typeof c.maximum === 'number' && n > c.maximum) return false
-	if (typeof c.exclusiveMinimum === 'number' && n <= c.exclusiveMinimum)
-		return false
-	if (typeof c.exclusiveMaximum === 'number' && n >= c.exclusiveMaximum)
-		return false
-	if (typeof c.multipleOf === 'number' && n % c.multipleOf !== 0) return false
+// TypeBox takes a number or a bigint limit, compared natively
+const isLimit = (limit: unknown): limit is number | bigint =>
+	typeof limit === 'number' || typeof limit === 'bigint'
 
-	return true
+// TypeBox's range check, without its message: a fraction fails a bigint
+// `multipleOf` (TypeBox's `BigInt(n)` would throw)
+function inRange(n: number, c: TNumberOptions) {
+	if (isLimit(c.exclusiveMaximum) && n >= c.exclusiveMaximum) return false
+	if (isLimit(c.exclusiveMinimum) && n <= c.exclusiveMinimum) return false
+	if (isLimit(c.maximum) && n > c.maximum) return false
+	if (isLimit(c.minimum) && n < c.minimum) return false
+
+	const d = c.multipleOf as unknown
+	if (typeof d === 'bigint')
+		return Number.isInteger(n) && BigInt(n) % d === 0n
+
+	if (typeof d !== 'number' || (Number.isInteger(n) && (1 / d) % 1 === 0))
+		return true
+
+	// TypeBox's float tolerance: 0.3 is a multiple of 0.1
+	const mod = n % d
+	return Math.min(Math.abs(mod), Math.abs(mod - d)) < 1e-10
 }
 
 // `base` or a numeric string matching `grammar`, decoded to a number
@@ -77,41 +90,63 @@ export function numericString(
 	emptyBase: () => TSchema
 ) {
 	let empty: TSchema | undefined
+	const stringBranch = () =>
+		Decode(
+			Refine(StringType(), grammar, () => message),
+			(value) => +value
+		)
 
 	return (property?: TNumberOptions) => {
 		if (!property || isEmpty(property))
-			return (empty ??= Object.freeze(
-				elyType(
-					tag,
-					Union([
-						emptyBase(),
-						pureRefine(
-							Decode(
-								Refine(StringType(), grammar, () => message),
-								(value) => +value
-							)
-						)
-					])
-				)
+			return (empty ??= freeze(
+				elyType(tag, Union([emptyBase(), pureRefine(stringBranch())]))
 			))
 
 		const [constraints, meta] = getMeta(property)
 		const c = constraints as TNumberOptions
 		const number = base(constraints)
-		const stringified = Decode(
-			Refine(
-				StringType(),
-				(value) => grammar(value) && inRange(+value, c),
-				() => message
-			),
-			(value) => +value
-		)
 
 		// pure: reads only `c`, which is never mutated after `getMeta`
-		pureRefine(stringified)
-
-		return elyType(tag, Union([number, stringified] as any, meta))
+		return coerced(
+			tag,
+			number,
+			stringBranch(),
+			meta,
+			Number,
+			(value) => inRange(value, c) && isAllowed(value, c),
+			message
+		)
 	}
+}
+
+// `base` or its string form: the string decodes to a value `base` never
+// checks, so `allows` does
+export function coerced<Value>(
+	tag: ELYSIA_TYPES[keyof ELYSIA_TYPES],
+	base: TSchema,
+	stringBranch: TSchema,
+	meta: object | undefined,
+	decode: (value: string) => Value,
+	allows: (value: Value) => boolean,
+	message: string
+) {
+	const node: any = Refine(
+		Union([base, stringBranch] as any, meta as any),
+		(value) => !isStr(value) || allows(decode(value)),
+		// failure only: TypeBox words the constraint, in its active locale
+		(value) => {
+			try {
+				return Errors(base, decode(value))[0]?.message ?? message
+			} catch {
+				return message
+			}
+		}
+	)
+
+	// after `Refine`, which clones the branches
+	pureRefine(node.anyOf[1])
+
+	return elyType(tag, pureRefine(node))
 }
 
 type NumericSchema = Type.TUnion<

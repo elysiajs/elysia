@@ -1,8 +1,8 @@
 import { type createReadStream as CreateReadStream } from 'fs'
-import { type stat as Stat } from 'fs/promises'
+import { type readFile as ReadFile, type stat as Stat } from 'fs/promises'
 import type { BunFile } from 'bun'
 
-import { isBun } from './constants'
+import { isBun, isElysiaFile, markElysiaFile } from '../constants'
 
 const text = 'text/'
 const application = 'application/'
@@ -67,6 +67,7 @@ export const file = (path: string) => new ElysiaFile(path)
 
 let createReadStream: typeof CreateReadStream
 let stat: typeof Stat
+let readFile: typeof ReadFile
 
 function warnMissing() {
 	console.warn(
@@ -77,9 +78,14 @@ function warnMissing() {
 }
 
 export class ElysiaFile {
+	static {
+		Object.defineProperty(this, 'name', { value: 'ElysiaFile' })
+	}
+
 	readonly #value?: BunFile
 
 	constructor(public path: string) {
+		markElysiaFile(this)
 		if (isBun) this.#value = Bun.file(path)
 		else {
 			// Browser
@@ -110,16 +116,17 @@ export class ElysiaFile {
 
 				createReadStream = fs.createReadStream
 				stat = fs.promises.stat
+				readFile = fs.promises.readFile
 			}
 		}
 	}
 
 	/**
-	 * Brand check on the private field: true for subclasses, and unlike
+	 * Brand check on the WeakSet: true for subclasses, and unlike
 	 * `instanceof` it never walks the prototype chain, so no user trap runs
 	 */
 	static isElysiaFile(value: unknown): value is ElysiaFile {
-		return typeof value === 'object' && value !== null && #value in value
+		return isElysiaFile(value)
 	}
 
 	get stats() {
@@ -138,6 +145,14 @@ export class ElysiaFile {
 		stream?.on?.('error', () => {})
 
 		return stream
+	}
+
+	async read() {
+		return new File(
+			[await readFile(this.path)],
+			this.path.split(/[\\/]/).pop()!,
+			{ type: this.type }
+		)
 	}
 
 	slice(start: number, end: number) {
@@ -163,5 +178,3 @@ export class ElysiaFile {
 		)
 	}
 }
-
-Object.defineProperty(ElysiaFile, 'name', { value: 'ElysiaFile' })

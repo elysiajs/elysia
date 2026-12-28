@@ -1,10 +1,25 @@
-import { nullObject } from '../utils'
+import { EmptyObject, assign, nullObject } from '../utils'
 import { dangerousKeys } from '../constants'
 import { InvalidCookie } from './error'
 import type { CookieOptions } from './types'
 
+function trimSlice(str: string, start: number, end: number) {
+	let c: number
+
+	while (start < end && ((c = str.charCodeAt(start)) === 0x20 || c === 0x09))
+		start++
+
+	while (
+		end > start &&
+		((c = str.charCodeAt(end - 1)) === 0x20 || c === 0x09)
+	)
+		end--
+
+	return str.slice(start, end)
+}
+
 export function parse(str: string): Record<string, string | undefined> {
-	const obj = nullObject()
+	const obj = new EmptyObject()
 	const len = str.length
 
 	if (len < 2) return obj
@@ -23,34 +38,9 @@ export function parse(str: string): Record<string, string | undefined> {
 			continue
 		}
 
-		// trim key [i, eq)
-		let ks = i,
-			ke = eq,
-			c
-
-		while (ks < ke && ((c = str.charCodeAt(ks)) === 0x20 || c === 0x09))
-			ks++
-
-		while (ke > ks && ((c = str.charCodeAt(ke - 1)) === 0x20 || c === 0x09))
-			ke--
-
-		const key = str.slice(ks, ke)
-		if (obj[key] === undefined && !dangerousKeys.has(key)) {
-			// trim value [eq+1, semi)
-			let vs = eq + 1,
-				ve = semi
-
-			while (vs < ve && ((c = str.charCodeAt(vs)) === 0x20 || c === 0x09))
-				vs++
-
-			while (
-				ve > vs &&
-				((c = str.charCodeAt(ve - 1)) === 0x20 || c === 0x09)
-			)
-				ve--
-
-			obj[key] = str.slice(vs, ve)
-		}
+		const key = trimSlice(str, i, eq)
+		if (obj[key] === undefined && !dangerousKeys.has(key))
+			obj[key] = trimSlice(str, eq + 1, semi)
 
 		i = semi + 1
 	}
@@ -58,8 +48,17 @@ export function parse(str: string): Record<string, string | undefined> {
 	return obj
 }
 
-const PRIORITY = '; Priority='
-const SAMESITE = '; SameSite='
+const PRIORITIES: Record<string, string> = assign(nullObject(), {
+	low: 'Low',
+	medium: 'Medium',
+	high: 'High'
+})
+
+const SAMESITES: Record<string, string> = assign(nullObject(), {
+	strict: 'Strict',
+	lax: 'Lax',
+	none: 'None'
+})
 
 // Name is an RFC 6265 token (no separators/whitespace/CTL); attributes just
 // must not carry the `;` separator or control chars.
@@ -68,15 +67,41 @@ const COOKIE_NAME_INVALID = /[\x00-\x1F\x7F()<>@,;:\\"/[\]?={} \t]/
 // eslint-disable-next-line no-control-regex
 const COOKIE_ATTR_INVALID = /[\x00-\x1F\x7F;]/
 
+const badAttr = (label: string, val?: unknown): never => {
+	throw new InvalidCookie(
+		val === undefined
+			? `Invalid cookie ${label}.`
+			: `Invalid cookie ${label} ${JSON.stringify(val)}.`
+	)
+}
+
+function formatAttr(label: string, val: string | undefined) {
+	if (!val) return ''
+	if (COOKIE_ATTR_INVALID.test(val)) badAttr(label, val)
+
+	return `; ${label}=${val}`
+}
+
+// a misspelled SameSite would send the cookie without its protection
+function formatKeyword(
+	label: string,
+	keywords: Record<string, string>,
+	val: unknown
+) {
+	if (!val) return ''
+
+	const keyword = keywords[String(val).toLowerCase()]
+	if (!keyword) badAttr(label, val)
+
+	return `; ${label}=${keyword}`
+}
+
 export function serialize(
 	name: string,
 	value: string = '',
 	options: CookieOptions
 ) {
-	if (COOKIE_NAME_INVALID.test(name))
-		throw new InvalidCookie(
-			`[Elysia] Invalid cookie name ${JSON.stringify(name)}. Cookie names cannot contain separators, whitespace, or control characters.`
-		)
+	if (COOKIE_NAME_INVALID.test(name)) badAttr('name', name)
 
 	if (value) value = encodeURIComponent(value)
 
@@ -85,55 +110,32 @@ export function serialize(
 	const maxAge = options.maxAge
 	if (maxAge !== undefined) {
 		const age = Math.floor(maxAge as number)
-		if (!Number.isFinite(age))
-			throw new InvalidCookie(
-				`Invalid cookie Max-Age ${JSON.stringify(maxAge)}.`
-			)
+		if (!isFinite(age)) badAttr('Max-Age', maxAge)
 
 		str += '; Max-Age=' + age
 	}
 
-	const domain = options.domain
-	if (domain) {
-		if (COOKIE_ATTR_INVALID.test(domain))
-			throw new InvalidCookie(
-				`Invalid cookie Domain ${JSON.stringify(domain)}.`
-			)
-
-		str += '; Domain=' + domain
-	}
-
-	const path = options.path
-	if (path) {
-		if (COOKIE_ATTR_INVALID.test(path))
-			throw new InvalidCookie(
-				`Invalid cookie Path ${JSON.stringify(path)}.`
-			)
-
-		str += '; Path=' + path
-	}
+	str +=
+		formatAttr('Domain', options.domain) + formatAttr('Path', options.path)
 
 	const expires = options.expires
-	if (expires) str += '; Expires=' + expires.toUTCString()
+	if (expires) {
+		if (isNaN(+expires)) badAttr('Expires')
+
+		str += '; Expires=' + expires.toUTCString()
+	}
 
 	if (options.httpOnly) str += '; HttpOnly'
 	if (options.secure) str += '; Secure'
 	if (options.partitioned) str += '; Partitioned'
 
-	const priority = options.priority
-	if (priority) {
-		if (priority === 'low') str += `${PRIORITY}Low`
-		else if (priority === 'medium') str += `${PRIORITY}Medium`
-		else if (priority === 'high') str += `${PRIORITY}High`
-	}
-
-	const sameSite = options.sameSite
-	if (sameSite) {
-		if (sameSite === true || sameSite === 'strict')
-			str += `${SAMESITE}Strict`
-		else if (sameSite === 'lax') str += `${SAMESITE}Lax`
-		else if (sameSite === 'none') str += `${SAMESITE}None`
-	}
-
-	return str
+	return (
+		str +
+		formatKeyword('Priority', PRIORITIES, options.priority) +
+		formatKeyword(
+			'SameSite',
+			SAMESITES,
+			options.sameSite === true ? 'strict' : options.sameSite
+		)
+	)
 }

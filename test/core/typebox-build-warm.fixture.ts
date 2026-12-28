@@ -175,7 +175,8 @@ switch (arm) {
 				{ body: t.Object({ name: t.String() }) },
 				({ body }) => body
 			)
-			.listen(0)
+			// macOS shares a wildcard port with a program on 127.0.0.1
+			.listen({ port: 0, hostname: '127.0.0.1' })
 
 		const port = app.server!.port
 
@@ -188,12 +189,9 @@ switch (arm) {
 			last = now
 		}, 5)
 
-		const perRequest: number[] = []
-
-		// Open the keep-alive connection on a 404 first: the timed request
-		// then pays only server work, not connection setup (up to 140 ms on
-		// macOS). The `loaded:*` arms prove TypeBox loads at build, so this
-		// cannot mask a lazy load.
+		// Start Bun's client on a 404 first: its setup is not our lag. The
+		// `loaded:*` arms prove TypeBox loads at build, so this cannot mask a
+		// lazy load.
 		await (await fetch(`http://127.0.0.1:${port}/warm`)).text()
 
 		// Exclude the interval's first tick.
@@ -202,14 +200,12 @@ switch (arm) {
 		last = Bun.nanoseconds()
 
 		for (let i = 0; i < 5; i++) {
-			const started = Bun.nanoseconds()
 			const response = await fetch(`http://127.0.0.1:${port}/`, {
 				method: 'POST',
 				headers: { 'content-type': 'application/json' },
 				body: JSON.stringify({ name: 'elysia' })
 			})
 			await response.text()
-			perRequest.push((Bun.nanoseconds() - started) / 1e6)
 
 			if (response.status !== 200)
 				throw new Error(`request ${i + 1} answered ${response.status}`)
@@ -218,7 +214,7 @@ switch (arm) {
 		clearInterval(timer)
 		await app.stop()
 
-		console.log(JSON.stringify({ maxLag, perRequest }))
+		console.log(JSON.stringify({ maxLag }))
 		break
 	}
 

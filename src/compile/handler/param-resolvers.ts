@@ -1,18 +1,17 @@
-import { ElysiaStatus, ParseError, ValidationError } from '../../error'
+import { ElysiaStatus, ParseError } from '../../error'
 import { parseQueryFromURL } from '../../parse-query'
 import {
 	parseCookieRaw,
-	parseCookieRawSync,
 	parseCookieRawSigned,
 	parseCookieRawLazy,
-	parseCookieRawDeferred,
 	buildCookieJar,
 	signCookieValues
 } from '../../cookie/utils'
 import { requestId } from '../../utils'
 import { StatusMap } from '../../constants'
-import { adoptErrorType, fallbackResponse } from '../../handler/error'
+import { applyErrorStatus } from '../../handler/error'
 import {
+	drainDeferred,
 	drainDisposables,
 	emptyResponse,
 	finalizeRouteErrorOf,
@@ -28,11 +27,13 @@ import {
 	observeStream,
 	tee as teeStream
 } from '../../adapter/utils'
+import { getReconstruct } from '../aot'
+import { getQueryParseChannels } from '../../type/bridge'
 import {
 	cloneResponse,
-	getQueryParseChannels,
 	hasRequestBody,
 	replaceDeriveContext,
+	mergeDerive,
 	armEntryAbort
 } from './utils'
 
@@ -66,9 +67,13 @@ export const pd: Resolver = (c) => c.parse.default
 export const nc: Resolver = () => normalizeContentType
 export const hb: Resolver = () => hasRequestBody
 export const qa: Resolver = (c) =>
-	getQueryParseChannels((c.vali as any)?.query?.schema)?.array
+	(getQueryParseChannels ?? getReconstruct()?.getQueryParseChannels)?.(
+		(c.vali as any)?.query?.schema
+	)?.array
 export const qo: Resolver = (c) =>
-	getQueryParseChannels((c.vali as any)?.query?.schema)?.object
+	(getQueryParseChannels ?? getReconstruct()?.getQueryParseChannels)?.(
+		(c.vali as any)?.query?.schema
+	)?.object
 // response adapter
 export const rm: Resolver = (c) => c.res.map
 export const rc: Resolver = (c) => c.res.compact
@@ -80,22 +85,20 @@ export const es: Resolver = () => ElysiaStatus
 export const sm: Resolver = () => StatusMap
 export const rdc: Resolver = () => replaceDeriveContext
 export const dsp: Resolver = () => registerDeriveDisposable
+export const mdr: Resolver = () => mergeDerive
+export const ddf: Resolver = () => drainDeferred
 export const dds: Resolver = () => drainDisposables
 export const emp: Resolver = () => emptyResponse
 // route-entry abort probe
 export const ea: Resolver = () => armEntryAbort
-// allowUnsafeValidationDetails opt-in: `e instanceof verr` in the error catch
-export const verr: Resolver = () => ValidationError
 export const tee: Resolver = () => teeStream
 export const obs: Resolver = () => observeStream
 export const msh: Resolver = () => materializeSetHeaders
 export const cr: Resolver = () => cloneResponse
 export { staticCloneResolver as scl } from './static-clone-resolver'
 export const pcr: Resolver = () => parseCookieRaw
-export const pcrs: Resolver = () => parseCookieRawSync
 export const pcrsg: Resolver = () => parseCookieRawSigned
 export const pcrl: Resolver = () => parseCookieRawLazy
-export const pcrd: Resolver = () => parseCookieRawDeferred
 export const bcj: Resolver = () => buildCookieJar
 // `scv` cookie sign (async WebCrypto path; sync `node:crypto` path when
 // `hasSyncHmac`, resolved internally by `signCookieValues`).
@@ -113,10 +116,8 @@ export const ie: Resolver = (c) => {
 export const ec: Resolver = (c) => returnedErrorClasses(c.hook as any)
 // route-level error boundary
 export const fre: Resolver = (c) => finalizeRouteErrorOf(c.hook as any)
-// shared error fallback, reached once every error hook has declined
-export const fbr: Resolver = () => fallbackResponse
-// adopts the error's `type` into an unspecified problem a hook returned
-export const aet: Resolver = () => adoptErrorType
+// the status an error sets before its hooks run
+export const aes: Resolver = () => applyErrorStatus
 export const rt: Resolver = (c) => c.root
 // route hook
 export const ho: Resolver = (c) => c.hook

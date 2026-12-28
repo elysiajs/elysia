@@ -18,7 +18,14 @@ import {
 } from '../../src/compile/aot-capture'
 import { isAsyncPredicate } from '../../src/type/elysia/file-type'
 
-import { claimManifest, materialise } from './_manifest'
+import { compileToSource } from '../../src/plugin/aot/source'
+
+import {
+	claimManifest,
+	evalRegistration,
+	materialise,
+	requireFormat
+} from './_manifest'
 
 /**
  * TypeBox 1.3.31 passes a lone refinement as `~refine[0]` instead of the
@@ -26,9 +33,9 @@ import { claimManifest, materialise } from './_manifest'
  * (`collectExternals`) without TypeBox, so the capture maps that layout onto
  * the build's. The mapping must never change what the check accepts.
  *
- * 1.3.31 also passes each registered format check as an external function.
- * That cannot be rebuilt from the schema without trusting the runtime format
- * registry, so such a build is never frozen.
+ * 1.3.31 also passes each registered format check as an external function. The
+ * frozen check looks it up by name again when the validator is built, as TypeBox
+ * does, and throws when it is missing: skipping it would accept anything.
  *
  * The hand-written builds below are in the 1.3.31 shape, so they hold on
  * whatever TypeBox the lockfile installs
@@ -39,10 +46,10 @@ const freeze = (build: any, schema: unknown) => {
 	const { defs, value } = reconstructCheck(build)
 
 	return new Function(
-		'Format',
+		'requireFormat',
 		build.external.identifier,
 		`${defs}; return ${value}`
-	)(Format, collectExternals(schema)) as (value: unknown) => boolean
+	)(requireFormat, collectExternals(schema)) as (value: unknown) => boolean
 }
 
 const shape = (functions: string, variables: unknown[]) => ({
@@ -85,21 +92,41 @@ describe('TypeBox build external layout', () => {
 		expect(check({ ...valid, c: 9 })).toBe(false)
 	})
 
-	// The frozen check would look the format up in whatever registry the
-	// runtime has: a missing or replaced registration flips what it accepts
-	it('never freezes a 1.3.31 format check', () => {
+	describe('format function', () => {
 		const email = t.Object({ a: t.String({ format: 'email' }) }) as any
-
-		expect(
+		const formatBuild = (check: unknown) =>
 			alignBuildExternals(
 				shape(
 					'const check_0 = (value) => (typeof value === "object" && value !== null' +
 						' && External[0](value.a))',
-					[Format.Get('email')]
+					[check]
 				),
 				email
 			)
-		).toBeUndefined()
+
+		it('is looked up in the registry by name', () => {
+			const check = freeze(formatBuild(Format.Get('email')), email)
+
+			expect(check({ a: 'a@b.co' })).toBe(true)
+			expect(check({ a: 'nope' })).toBe(false)
+		})
+
+		// frozen under the first name, re-registering that name would change
+		// what the other accepts
+		it('is not frozen when two names share it', () => {
+			const check = Format.Get('email')!
+			Format.Set('elysia-alias', check)
+
+			try {
+				expect(formatBuild(check)).toBeUndefined()
+			} finally {
+				Format.Reset()
+			}
+		})
+
+		it('is not frozen when the registry does not hold it', () => {
+			expect(formatBuild(() => true)).toBeUndefined()
+		})
 	})
 
 	// A property named like the externals identifier: `value.External[1]` is
@@ -143,11 +170,24 @@ describe('TypeBox build external layout', () => {
 		const [b, c] = build.external.variables
 
 		// an extra value, a refinement the schema does not hold, a function
-		expect(foreign([b, c, /x/])).toBeUndefined()
+		expect(foreign([b, c, {}])).toBeUndefined()
 		expect(
 			foreign([{ check: () => true, error: () => '' }, c])
 		).toBeUndefined()
 		expect(foreign([() => true, b, c])).toBeUndefined()
+	})
+
+	// TypeBox's own, e.g. the allowed keys of a closed object: rebuilt from its
+	// source, so it needs no slot in the schema
+	it('writes a RegExp the schema does not hold into the check', () => {
+		const [b, c] = build.external.variables
+		const aligned = alignBuildExternals(
+			shape(build.functions[0], [b, c, /^x"$/u]),
+			schema
+		)!
+
+		expect(aligned.functions[0]).toContain('new RegExp("^x\\"$","u")')
+		expect(aligned.external.variables).toHaveLength(2)
 	})
 
 	// a lone async refinement would otherwise read as synchronous, and the
@@ -194,14 +234,6 @@ describe('frozen check parity with the installed TypeBox', () => {
 				const build = Build(schema) as any
 				const canonical = alignBuildExternals(build, schema)
 
-				// a build that passes a format check as an external is not frozen
-				if (
-					build.external.variables.some(
-						(v: unknown) => typeof v === 'function'
-					)
-				)
-					return expect(canonical).toBeUndefined()
-
 				expect(canonical).toBeDefined()
 
 				const frozen = freeze(canonical, schema)
@@ -222,8 +254,7 @@ describe('frozen check parity with the installed TypeBox', () => {
 		}
 })
 
-// End to end on the installed TypeBox: whether or not the format check could
-// be frozen, the captured route must still reject a bad email
+// End to end on the installed TypeBox
 describe('format route through the AOT capture', () => {
 	afterEach(() => {
 		delete process.env.ELYSIA_AOT_BUILD
@@ -231,7 +262,7 @@ describe('format route through the AOT capture', () => {
 		Validator.clear()
 	})
 
-	it('validates the format on the frozen or the TypeBox path', () => {
+	it('validates the format on the frozen path', () => {
 		const schema = t.Object({ email: t.String({ format: 'email' }) })
 
 		process.env.ELYSIA_AOT_BUILD = '1'
@@ -248,11 +279,7 @@ describe('format route through the AOT capture', () => {
 		delete process.env.ELYSIA_AOT_BUILD
 
 		const query = captured.find((c) => c.slot === 'query')!
-		const externalized = (Build(schema) as any).external.variables.some(
-			(v: unknown) => typeof v === 'function'
-		)
-		// 1.3.31+ is never frozen; older TypeBox freezes `Format.Test(...)`
-		expect(query.checkValue === undefined).toBe(externalized)
+		expect(query.checkValue).toBeDefined()
 
 		Compiled.clear()
 		Validator.clear()
@@ -266,5 +293,38 @@ describe('format route through the AOT capture', () => {
 			email: 'a@b.co'
 		})
 		expect(() => validator.query.From({ email: 'nope' }, 'query')).toThrow()
+	})
+
+	// a second TypeBox copy, or a registration that never ran: `Format.Test`
+	// would return true and let everything through
+	it('throws for a custom format the runtime did not register', async () => {
+		Format.Set('elysia-even', (value) => value.length % 2 === 0)
+
+		try {
+			const source = await compileToSource(
+				new Elysia().post(
+					'/x',
+					{
+						body: t.Object({
+							a: t.String({ format: 'elysia-even' })
+						})
+					},
+					({ body }) => body
+				)
+			)
+			const { validators } = evalRegistration(source) as any
+			const slot = validators.POST['/x'].body
+
+			const { check } = slot.cm([], {})
+			expect(check({ a: 'ab' })).toBe(true)
+			expect(check({ a: 'abc' })).toBe(false)
+
+			Format.Reset()
+			expect(() => slot.cm([], {})).toThrow(
+				'format "elysia-even" is not registered'
+			)
+		} finally {
+			Format.Reset()
+		}
 	})
 })

@@ -57,6 +57,71 @@ describe('TypeBox query coercion with Standard Schema guards', () => {
 	})
 })
 
+// a guard must not change what the route's own schema accepts
+describe('normalize: false with Standard Schema guards', () => {
+	const route = (slot: string, schema: any, guarded: boolean): any => {
+		const app: any = new Elysia({ normalize: false })
+		if (guarded) app.guard({ schema: 'merge', [slot]: passthrough })
+
+		return app.post('/', { [slot]: schema }, (c: any) => c.body ?? 'ok')
+	}
+
+	const Dated = t.Object({ a: t.Date() })
+	const unions = {
+		plain: t.Union([
+			t.Object({ a: t.String() }),
+			t.Object({ a: t.String(), b: t.Number() })
+		]),
+		codec: t.Union([Dated, t.Object({ a: t.Date(), b: t.Number() })])
+	}
+
+	for (const guarded of [false, true]) {
+		const suffix = guarded ? 'with a guard' : 'without a guard'
+
+		for (const [name, schema] of Object.entries(unions))
+			it(`keeps every key of the matched ${name} union member ${suffix}`, async () => {
+				const body = { a: '1970-01-01T00:00:00.005Z', b: 2 }
+				const res = await route('body', schema, guarded).handle(
+					post('/', body)
+				)
+
+				expect(res.status).toBe(200)
+				expect(await res.json()).toEqual(body)
+
+				const nested = await route(
+					'body',
+					t.Object({ u: schema }),
+					guarded
+				).handle(post('/', { u: body }))
+
+				expect(nested.status).toBe(200)
+				expect(await nested.json()).toEqual({ u: body })
+			})
+
+		it(`rejects an unknown key next to a codec ${suffix}`, async () => {
+			const res = await route('body', Dated, guarded).handle(
+				post('/', { a: 5, unknown: 1 })
+			)
+
+			expect(res.status).toBe(422)
+		})
+
+		for (const slot of ['headers', 'cookie'])
+			for (const [name, schema] of Object.entries({
+				plain: t.Object({ n: t.String() }),
+				codec: t.Object({ n: t.Number() })
+			}))
+				it(`accepts undeclared ${slot} next to a ${name} schema ${suffix}`, async () => {
+					const res = await route(slot, schema, guarded).handle('/', {
+						method: 'POST',
+						headers: { n: '1', other: 'x', cookie: 'n=1; other=2' }
+					})
+
+					expect(res.status).toBe(200)
+				})
+	}
+})
+
 describe('TypeBox defaults with Standard Schema guards', () => {
 	it('applies defaults without a guard', async () => {
 		const app = new Elysia().get(

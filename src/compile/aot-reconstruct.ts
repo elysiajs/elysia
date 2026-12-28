@@ -12,7 +12,18 @@
  * The build-only source emitters/verifiers live in `aot-emit.ts`.
  */
 import { ELYSIA_TYPES } from '../type/constants'
-import { originalFunction, replaceFunction } from '../type/shared'
+import { gatherCookieConfig } from '../type/cookie-config'
+import { guardCheck, originalFunction, replaceFunction } from '../type/shared'
+import {
+	collapseCoercionErrors,
+	findSchemaError
+} from '../type/validation-error'
+import { snapshotHookSchemas, snapshotSchema } from '../schema-snapshot'
+import {
+	getQueryParseChannels,
+	isMaybeEmptySchema,
+	schemaMediaKind
+} from '../type/jit-schema'
 import {
 	EMPTY_EXTERNALS,
 	type FrozenCheckFactory,
@@ -22,6 +33,7 @@ import {
 	type ReconstructImpl,
 	type StringCodecNode
 } from './aot'
+import type { ValidatorOptions } from '../validator'
 
 const isValueLikeExternal = (v: unknown) =>
 	v === null || (typeof v !== 'object' && typeof v !== 'function')
@@ -72,6 +84,22 @@ export function collectExternals(schema: any, out: unknown[] = []) {
 
 	return out
 }
+
+/**
+ * `collectExternals` for a check about to run. A live validator guarded its
+ * refinements already, a sealed one gets guarded copies here
+ */
+const runtimeExternals = (schema: unknown) =>
+	collectExternals(schema).map((external) =>
+		Array.isArray(external) &&
+		external.every((entry) => typeof entry?.check === 'function')
+			? external.map((refinement) => {
+					const check = guardCheck(refinement)
+
+					return check ? { ...refinement, check } : refinement
+				})
+			: external
+	)
 
 export function collectMirrorUnions(schema: any, out: unknown[][] = []) {
 	if (!schema || typeof schema !== 'object') return out
@@ -131,50 +159,68 @@ function buildUnions(u: FrozenCheckFactory[][], schema: unknown) {
 
 	return u.map((branches, ui) =>
 		branches.map((factory, i) => ({
-			Check: factory(collectExternals(branchSchemas[ui]![i]))
+			Check: factory(runtimeExternals(branchSchemas[ui]![i]))
 		}))
 	)
 }
 
+function mirrorDeps(
+	u: FrozenMirror['u'],
+	schema: unknown,
+	sanitize: ValidatorOptions['sanitize']
+) {
+	let d: Record<string, unknown> | undefined
+	if (u) d = { unions: buildUnions(u, schema) }
+
+	const hof = typeof sanitize === 'function' ? [sanitize] : sanitize
+	if (hof?.length) {
+		d ??= {}
+
+		for (let i = 0; i < hof.length; i++) d[`h${i}`] = hof[i]
+	}
+
+	return d
+}
+
 export function instantiateFrozenMirror(
 	frozen: FrozenMirror,
-	schema: unknown
+	schema: unknown,
+	sanitize?: ValidatorOptions['sanitize']
 ): (value: unknown) => unknown {
-	// Plain mirror: `s` is the cleaner itself (no factory wrapper to call).
-	if (!frozen.u) return frozen.s as (value: unknown) => unknown
+	const d = mirrorDeps(frozen.u, schema, sanitize)
 
-	return (frozen.s as FrozenMirrorFactory)({
-		unions: buildUnions(frozen.u, schema)
-	})
+	// Plain mirror: `s` is the cleaner itself (no factory wrapper to call).
+	return d
+		? (frozen.s as FrozenMirrorFactory)(d)
+		: (frozen.s as (value: unknown) => unknown)
 }
 
 // Codec mirror: `d.codecs` are the live schema's `~codec.decode` (request) or
-// `~codec.encode` (response) leaves; `d.unions` when the schema has unions.
+// `~codec.encode` (response) leaves, plus `mirrorDeps`.
 export function instantiateFrozenDecodeMirror(
 	frozen: FrozenMirror,
 	schema: unknown,
+	sanitize?: ValidatorOptions['sanitize'],
 	dir: 'decode' | 'encode' = 'decode'
 ): (value: unknown) => unknown {
-	const d: { codecs: Function[]; unions?: unknown } = {
+	return (frozen.s as FrozenMirrorFactory)({
+		...mirrorDeps(frozen.u, schema, sanitize),
 		codecs: collectMirrorCodecs(schema, [], dir)
-	}
-
-	if (frozen.u) d.unions = buildUnions(frozen.u, schema)
-
-	return (frozen.s as FrozenMirrorFactory)(d)
+	})
 }
 
 export function instantiateFrozenBoth(
 	frozen: FrozenValidator,
 	checkSchema: unknown,
-	mirrorSchema: unknown
+	mirrorSchema: unknown,
+	sanitize?: ValidatorOptions['sanitize']
 ): {
 	check?: (value: unknown) => boolean
 	clean?: (value: unknown) => unknown
 } {
 	return frozen.cm!(
-		frozen.e ? collectExternals(checkSchema) : EMPTY_EXTERNALS,
-		frozen.u ? { unions: buildUnions(frozen.u, mirrorSchema) } : undefined
+		frozen.e ? runtimeExternals(checkSchema) : EMPTY_EXTERNALS,
+		mirrorDeps(frozen.u, mirrorSchema, sanitize)
 	)
 }
 
@@ -236,7 +282,7 @@ export function reconstructInnerCodecs(
 		if (!entry || !node) continue
 
 		const innerSchema = node.inner
-		const innerCheck = entry.c(entry.e ? collectExternals(innerSchema) : [])
+		const innerCheck = entry.c(entry.e ? runtimeExternals(innerSchema) : [])
 		const innerMirror = entry.d.x
 			? instantiateFrozenDecodeMirror(entry.d, innerSchema)
 			: (entry.d.s as (value: unknown) => unknown)
@@ -263,11 +309,19 @@ export function reconstructInnerCodecs(
 
 /** Runtime reconstruction table the generated manifest module registers. */
 export const Reconstruct: ReconstructImpl = {
-	collectExternals,
+	collectExternals: runtimeExternals,
 	collectMirrorUnions,
 	collectStringCodecNodes,
 	instantiateFrozenMirror,
 	instantiateFrozenDecodeMirror,
 	instantiateFrozenBoth,
-	reconstructInnerCodecs
+	reconstructInnerCodecs,
+	gatherCookieConfig,
+	findSchemaError,
+	collapseCoercionErrors,
+	snapshotSchema,
+	snapshotHookSchemas,
+	getQueryParseChannels,
+	schemaMediaKind,
+	isMaybeEmptySchema
 }

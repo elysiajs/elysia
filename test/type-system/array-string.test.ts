@@ -2,7 +2,7 @@ import Elysia, { t } from '../../src'
 import { describe, expect, it } from 'bun:test'
 import { Value } from 'typebox/value'
 import { req, parseCount } from '../utils'
-import { TypeBoxValidator } from '../../src/type/bridge'
+import { TypeBoxValidator } from '../../src/type/validator'
 
 describe('TypeSystem - ArrayString', () => {
 	it('creates an empty array unless a default is provided', () => {

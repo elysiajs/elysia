@@ -14,7 +14,7 @@ export const getExactMirror = () => {
 	try {
 		const module =
 			requireExactMirror() ??
-			syncRequire(import.meta, import.meta.url)?.('exact-mirror')
+			syncRequire(import.meta.url)?.('exact-mirror')
 		const mirror = module?.default ?? module
 
 		if (typeof mirror === 'function') exactMirror = mirror
@@ -32,5 +32,5 @@ export const setExactMirror = (mirror: CreateMirror | undefined) => {
 
 export const exactMirrorRequired = () =>
 	new Error(
-		"exact-mirror is required when using normalize: 'exactMirror' or sanitize. Install it and, if the runtime cannot load CommonJS modules, register it with setupTypebox({ exactMirror }); otherwise use normalize: 'typebox'."
+		"exact-mirror is required for normalize: 'exactMirror' or sanitize. Install it or call setupTypebox({ exactMirror })."
 	)

@@ -1,6 +1,7 @@
 /* eslint-disable @typescript-eslint/no-unused-vars */
 import { t, Elysia, form, file } from '../../src'
 import { expectTypeOf } from 'expect-type'
+import z from 'zod'
 
 // ? ArrayString
 {
@@ -254,4 +255,160 @@ import { expectTypeOf } from 'expect-type'
 	expectTypeOf<Routes['enum']['get']['query']['c']>().toEqualTypeOf<
 		1 | 2 | '1' | '2'
 	>()
+}
+
+// BooleanString, Numeric and IntegerString build their constrained form with
+// one shared helper that returns `any`; the declared return type of each is
+// all that keeps a handler's value typed
+{
+	new Elysia().get(
+		'/',
+		{
+			query: t.Object({
+				flag: t.Optional(t.BooleanString()),
+				only: t.BooleanString({ const: true }),
+				n: t.Numeric({ minimum: 1 }),
+				i: t.IntegerString({ minimum: 1 })
+			})
+		},
+		({ query }) => {
+			expectTypeOf(query.flag).toEqualTypeOf<boolean | undefined>()
+			expectTypeOf(query.only).toEqualTypeOf<boolean>()
+			expectTypeOf(query.n).toEqualTypeOf<number>()
+			expectTypeOf(query.i).toEqualTypeOf<number>()
+		}
+	)
+}
+
+// A builder Elysia adds to `t` is typed by hand: one that returns `any` still
+// compiles, and every handler value it feeds turns `any` without an error
+{
+	type IsAny<T> = 0 extends 1 & T ? true : false
+
+	type Builder =
+		| Exclude<keyof typeof t, keyof typeof import('typebox/type')>
+		// typed by hand as well, under a TypeBox name
+		| 'Array'
+		| 'Boolean'
+		| 'Integer'
+		| 'Intersect'
+		| 'Number'
+		| 'Object'
+		| 'Optional'
+		| 'String'
+		| 'Union'
+
+	expectTypeOf<{
+		[K in Builder]: IsAny<ReturnType<(typeof t)[K]>>
+	}>().toEqualTypeOf<{ [K in Builder]: false }>()
+}
+
+// Accelerate validates a foreign schema's JSON Schema with TypeBox: a handler
+// sees the schema's output side, as the JSON Schema's defaults are applied
+// before it runs
+{
+	new Elysia().post(
+		'/',
+		{
+			body: t.Accelerate(
+				z.object({
+					name: z.string(),
+					role: z.string().default('user')
+				})
+			)
+		},
+		({ body }) => {
+			expectTypeOf<typeof body>().toEqualTypeOf<{
+				name: string
+				role: string
+			}>()
+		}
+	)
+}
+
+// A builder that still compiles but lost its type reaches a handler as
+// `unknown`: one field per builder pins what a handler reads
+{
+	const base = t.Object({ a: t.String(), b: t.Optional(t.Number()) })
+
+	new Elysia().post(
+		'/',
+		{
+			body: t.Object({
+				string: t.String(),
+				number: t.Number(),
+				integer: t.Integer(),
+				boolean: t.Boolean(),
+				array: t.Array(t.String()),
+				object: t.Object({ a: t.String() }),
+				optional: t.Optional(t.String()),
+				union: t.Union([t.String(), t.Number()]),
+				intersect: t.Intersect([
+					t.Object({ a: t.String() }),
+					t.Object({ b: t.Number() })
+				]),
+				date: t.Date(),
+				objectString: t.ObjectString({ a: t.Number() }),
+				unionEnum: t.UnionEnum(['a', 'b']),
+				nullable: t.Nullable(t.String()),
+				maybeEmpty: t.MaybeEmpty(t.String()),
+				noValidate: t.NoValidate(t.Object({ a: t.String() })),
+				composite: t.Composite(
+					t.Object({ a: t.String() }),
+					t.Object({ b: t.Number() })
+				),
+				evaluate: t.Evaluate(
+					t.Intersect([
+						t.Object({ a: t.String() }),
+						t.Object({ b: t.Number() })
+					])
+				),
+				interface: t.Interface([base], { c: t.Boolean() }),
+				mapped: t.Mapped(
+					t.Identifier('K'),
+					t.KeyOf(base),
+					t.Ref('K'),
+					t.Boolean()
+				),
+				omit: t.Omit(base, ['b']),
+				pick: t.Pick(base, ['b']),
+				partial: t.Partial(base),
+				required: t.Required(base),
+				readonlyObject: t.ReadonlyObject(base)
+			}),
+			cookie: t.Object({
+				session: t.Cookie(t.String(), { sign: true })
+			})
+		},
+		({ body, cookie }) => {
+			expectTypeOf<typeof body>().toEqualTypeOf<{
+				string: string
+				number: number
+				integer: number
+				boolean: boolean
+				array: string[]
+				object: { a: string }
+				optional?: string
+				union: string | number
+				intersect: { a: string } & { b: number }
+				date: Date
+				objectString: { a: number }
+				unionEnum: 'a' | 'b'
+				nullable: string | null
+				maybeEmpty?: string | null
+				noValidate: { a: string }
+				composite: { a: string; b: number }
+				evaluate: { a: string; b: number }
+				interface: { a: string; b?: number; c: boolean }
+				mapped: { a: boolean; b: boolean }
+				omit: { a: string }
+				pick: { b?: number }
+				partial: { a?: string; b?: number }
+				required: { a: string; b: number }
+				readonlyObject: { readonly a: string; readonly b?: number }
+			}>()
+
+			expectTypeOf(cookie.session.value).toEqualTypeOf<string>()
+		}
+	)
 }

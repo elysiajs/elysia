@@ -22,15 +22,10 @@ const run = (...args: string[]) => {
 }
 
 describe('TypeBox graph is loaded at build', () => {
-	// The loose limit separates normal noise from TypeBox's startup cost.
+	// About 3 ms warm, 25+ ms when a request loads TypeBox. Request time is no
+	// signal: Bun's client alone can wait 60 ms before it reaches the server.
 	it('does not stall the loop on the first validated request', () => {
-		const { maxLag, perRequest } = run('lag') as {
-			maxLag: number
-			perRequest: number[]
-		}
-
-		expect(maxLag).toBeLessThan(25)
-		expect(perRequest[0]).toBeLessThan(40)
+		expect(run('lag').maxLag).toBeLessThan(25)
 	})
 
 	it('leaves TypeBox cold for a schema-less app', () => {

@@ -1,7 +1,14 @@
-import { isAsyncFunction, mayReturnPromise } from '../compile/utils'
-import { isDisposable, isSingleton } from '../utils'
-import { isCloudflareWorker, isFastly } from '../universal/constants'
-import { HTTPError, PROBLEM_JSON, problemTypeOf } from '../error'
+import {
+	isArray,
+	isDisposable,
+	isFn,
+	isSingleton,
+	isThenable,
+	keepURL,
+	list
+} from '../utils'
+import { problemTypeOf } from '../error'
+import { isCloudflareWorker, isFastly, PROBLEM_JSON } from '../constants'
 import { env } from '../universal'
 
 import type { AnyElysia } from '../base'
@@ -12,23 +19,26 @@ const isPreallocateResponseUnsafe =
 	isFastly ||
 	env.ELYSIA_PREALLOCATE_RESPONSE === 'false'
 
-export const emptyResponse = isPreallocateResponseUnsafe
-	? { clone: () => new Response(null) }
-	: new Response(null)
+let _emptyResponse: Response | undefined
+export const emptyResponse = (
+	isPreallocateResponseUnsafe
+		? { clone: () => new Response(null) }
+		: { clone: () => (_emptyResponse ??= new Response(null)).clone() }
+) as { clone(): Response }
 
-// typeBase can change after import, so cache the body and response by base.
-let notFoundBase: string | undefined
+// typeBase can change after import, so cache the body and response by type.
+let notFoundType: string | undefined
 let notFoundBody: string | undefined
 let notFoundResponse: Response | undefined
 
 export function getNotFoundBody() {
-	const base = HTTPError.typeBase
+	const type = problemTypeOf('not-found')
 
-	if (notFoundBody === undefined || base !== notFoundBase) {
-		notFoundBase = base
+	if (notFoundBody === undefined || type !== notFoundType) {
+		notFoundType = type
 		notFoundResponse = undefined
 		notFoundBody = JSON.stringify({
-			type: problemTypeOf('not-found'),
+			type,
 			code: 'not-found',
 			status: 404,
 			title: 'Not Found'
@@ -71,9 +81,9 @@ export function returnedErrorClasses(
 	if (!error) return
 
 	let into: Function[] | undefined
-	const list = Array.isArray(error) ? error : [error]
-	for (let i = 0; i < list.length; i++) {
-		const errorClass = (list[i] as any)?.['~errorClass']
+	const items = list(error)
+	for (let i = 0; i < items.length; i++) {
+		const errorClass = (items[i] as any)?.['~errorClass']
 		if (errorClass && !into?.includes(errorClass))
 			(into ??= []).push(errorClass)
 	}
@@ -97,12 +107,22 @@ export function finalizeRouteError(
 	context: Partial<Context>,
 	error: unknown,
 	sign?: (set: Context['set']) => unknown,
-	route?: RouteErrorHooks
+	route?: RouteErrorHooks,
+	result?: unknown,
+	step?: 1 | 2
 ) {
 	const finalize = app['~finalizeError']
 	if (!finalize) throw error
 
-	return finalize(context as Context, error as Error, sign, false, route)
+	return finalize(
+		context as Context,
+		error as Error,
+		sign,
+		false,
+		route,
+		result,
+		step
+	)
 }
 
 /**
@@ -112,15 +132,33 @@ export function finalizeRouteError(
 export interface RouteErrorHooks {
 	error?: Function[]
 	mapResponse?: Function[]
+	// an exit without a compiled afterResponse scheduler (WS upgrade)
+	runAfterResponse?: Function[]
 }
 
-// a route's `fre`, carrying its own error and `mapResponse` hooks
-export const finalizeRouteErrorOf = (
-	route: RouteErrorHooks | undefined
-): typeof finalizeRouteError =>
-	route?.error?.length || route?.mapResponse?.length
-		? (app, context, error, sign) =>
-				finalizeRouteError(app, context, error, sign, route)
+// a route's `fre`, carrying its own error and `mapResponse` hooks. A route
+// without them only ever passes the error
+export const finalizeRouteErrorOf = (route: RouteErrorHooks | undefined) =>
+	route?.error?.length ||
+	route?.mapResponse?.length ||
+	route?.runAfterResponse?.length
+		? (
+				app: AnyElysia,
+				context: Partial<Context>,
+				error: unknown,
+				sign?: (set: Context['set']) => unknown,
+				result?: unknown,
+				step?: 1 | 2
+			) =>
+				finalizeRouteError(
+					app,
+					context,
+					error,
+					sign,
+					route,
+					result,
+					step
+				)
 		: finalizeRouteError
 
 export function registerDeriveDisposable(
@@ -128,7 +166,12 @@ export function registerDeriveDisposable(
 	value: unknown,
 	scan: any = context
 ) {
-	if (!isDisposable(value)) return
+	if (
+		value == null ||
+		(typeof value !== 'object' && typeof value !== 'function') ||
+		!isDisposable(value)
+	)
+		return
 	if (isSingleton(value as object)) return
 
 	for (const key in scan) if (scan[key] === value) return
@@ -136,41 +179,118 @@ export function registerDeriveDisposable(
 	const stack = (context['~dispose'] ??= [])
 	for (const release of stack) if (release.value === value) return
 
+	keepURL(context.request)
+
 	const disposable = value as Disposable & AsyncDisposable
 	const asyncDispose = disposable[Symbol.asyncDispose]
-	const dispose =
-		typeof asyncDispose === 'function'
-			? asyncDispose
-			: disposable[Symbol.dispose]
+	const dispose = isFn(asyncDispose)
+		? asyncDispose
+		: disposable[Symbol.dispose]
 
 	const release = () => dispose.call(value)
 	release.value = value
 	stack.push(release)
 }
 
-export async function drainDisposables(context: any) {
-	const stack = context['~dispose'] as (() => unknown)[] | undefined
-	if (!stack) return
+type AfterHooks = readonly ((context: any) => unknown)[]
 
-	try {
-		if (!Array.isArray(stack))
-			throw new TypeError('Invalid disposable stack')
-		const errors: unknown[] = []
-		while (stack.length) {
-			try {
-				await stack.pop()!()
-			} catch (error) {
-				errors.push(error)
-			}
+// sync until a hook returns a thenable: usually no Promise is made
+function runAfterHooks(
+	list: AfterHooks,
+	length: number,
+	context: any
+): Promise<void> | undefined {
+	for (let i = 0; i < length; i++)
+		try {
+			const r = list[i](context)
+			if (isThenable(r))
+				return resumeAfterHooks(r, list, length, context, i + 1)
+		} catch (e) {
+			console.error(e)
 		}
-		if (errors.length)
-			throw errors.length === 1
-				? errors[0]
-				: new AggregateError(errors, 'Multiple disposers failed')
-	} catch (error) {
-		console.error(error)
-	}
 }
 
-export const hasAsync = (fns: Function[]) =>
-	fns.some((fn) => isAsyncFunction(fn) || mayReturnPromise(fn))
+async function resumeAfterHooks(
+	pending: PromiseLike<unknown>,
+	list: AfterHooks,
+	length: number,
+	context: any,
+	i: number
+) {
+	try {
+		await pending
+	} catch (e) {
+		console.error(e)
+	}
+
+	for (; i < length; i++)
+		try {
+			const r = list[i](context)
+			if (isThenable(r)) await r
+		} catch (e) {
+			console.error(e)
+		}
+}
+
+export function drainDeferred(
+	context: any,
+	warn?: number | boolean,
+	hooks?: AfterHooks | null
+): Promise<void> | undefined {
+	const pending = hooks && runAfterHooks(hooks, hooks.length, context)
+
+	return pending
+		? pending.then(drainQueue.bind(null, context, warn))
+		: drainQueue(context, warn)
+}
+
+function drainQueue(
+	context: any,
+	warn?: number | boolean
+): Promise<void> | undefined {
+	const queue = context['~afterResponse'] as AfterHooks | undefined
+	if (!queue) return
+
+	const total = queue.length
+	const pending = runAfterHooks(queue, total, context)
+	if (pending)
+		return pending.then(warnLateDefer.bind(null, queue, total, warn))
+
+	warnLateDefer(queue, total, warn)
+}
+
+function warnLateDefer(
+	queue: AfterHooks,
+	total: number,
+	warn?: number | boolean
+) {
+	if (warn && queue.length !== total)
+		console.warn(
+			'[elysia] defer() called from inside the afterResponse drain is ignored'
+		)
+}
+
+export function drainDisposables(context: any): Promise<void> | undefined {
+	const stack = context['~dispose'] as (() => unknown)[] | undefined
+	if (stack) return releaseDisposables(stack)
+}
+
+async function releaseDisposables(stack: (() => unknown)[]) {
+	if (!isArray(stack))
+		return console.error(new TypeError('Invalid disposable stack'))
+
+	const errors: unknown[] = []
+	while (stack.length)
+		try {
+			await stack.pop()!()
+		} catch (error) {
+			errors.push(error)
+		}
+
+	if (errors.length)
+		console.error(
+			errors.length === 1
+				? errors[0]
+				: new AggregateError(errors, 'Multiple disposers failed')
+		)
+}

@@ -8,7 +8,7 @@ import type {
 } from 'typebox'
 
 import { ELYSIA_TYPES } from '../constants'
-import { isElysiaForm } from '../../utils'
+import { freeze, isElysiaForm } from '../../utils'
 import { Intersect } from './intersect'
 import type { ElysiaFormData } from '../../types'
 import { ObjectType } from './object'
@@ -24,7 +24,7 @@ export const Form = <T extends TProperties>(
 	property: T,
 	options?: TObjectOptions
 ) => {
-	BaseForm ??= Object.freeze(
+	BaseForm ??= freeze(
 		Decode(
 			Refine(
 				Unsafe<any>({ '~kind': 'FormData' }),

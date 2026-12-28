@@ -1067,9 +1067,9 @@ describe('WebSocket error hook registered after the route', () => {
 		}
 	})
 
-	// What an upgrade's error hook throws ends with the route's own hooks,
-	// as on HTTP: an earlier handler for the new error still answers
-	it('answers what an error hook throws with the earlier hooks, as on HTTP', async () => {
+	// What an upgrade's error hook throws ends the dispatch, as on HTTP: no
+	// later hook answers it, the request ends in the masked 500
+	it('masks what an error hook throws instead of letting a later hook answer, as on HTTP', async () => {
 		for (const precompile of [false, true]) {
 			const app = new Elysia({ precompile })
 				.use(websocket())
@@ -1092,13 +1092,19 @@ describe('WebSocket error hook registered after the route', () => {
 				return `${response.status} ${await response.text()}`
 			}
 
-			expect({
-				http: await served('/http'),
-				ws: await served('/ws', { upgrade: 'websocket' })
-			}).toEqual({
-				http: '418 caught secondary',
-				ws: '418 caught secondary'
-			})
+			const masked =
+				'500 {"type":"internal-server-error","code":"internal-server-error","title":"Internal Server Error","status":500}'
+
+			const log = console.error
+			console.error = () => {}
+			try {
+				expect({
+					http: await served('/http'),
+					ws: await served('/ws', { upgrade: 'websocket' })
+				}).toEqual({ http: masked, ws: masked })
+			} finally {
+				console.error = log
+			}
 		}
 	})
 })
@@ -1368,4 +1374,152 @@ describe('WebSocket message error status in mapResponse', () => {
 			app.stop()
 		}
 	})
+})
+
+describe('WebSocket error frame fallback without error hooks', () => {
+	// HTTP's error handler gives a status-less error 500 before the ladder
+	// runs, so production masks its message: WS must serve the same mask,
+	// or a status-less HTTPError leaks its message over the socket only
+	it('masks a status-less HTTPError message in production', async () => {
+		process.env.NODE_ENV = 'production'
+
+		class NoStatus extends HTTPError.id('NOSTATUS') {
+			constructor() {
+				super('secret message')
+			}
+		}
+
+		const app = new Elysia()
+			.use(websocket())
+			.ws('/ws', {
+				message() {
+					throw new NoStatus()
+				}
+			})
+			.listen(0)
+
+		let ws: WebSocket | undefined
+
+		try {
+			ws = newWebsocket(app.server!)
+			await wsOpen(ws)
+
+			const msg = wsMessage(ws)
+			ws.send('trigger')
+
+			const { data } = await msg
+
+			expect(String(data)).not.toContain('secret message')
+			expect(JSON.parse(String(data))).toMatchObject({
+				status: 500,
+				detail: 'Internal Server Error'
+			})
+		} finally {
+			if (ws && ws.readyState !== WebSocket.CLOSED) await wsClosed(ws)
+			app.stop()
+		}
+	})
+
+	// HEAD's WS ladder served an invalid status as 500, and HTTP can't build
+	// a Response for one, so both mask it: WS must not leak the message
+	it('masks a message under an invalid status in production', async () => {
+		process.env.NODE_ENV = 'production'
+
+		class Below extends HTTPError.id('BELOW', 99 as any) {
+			constructor() {
+				super('secret message')
+			}
+		}
+		// `HTTPError.id` drops a non-numeric status, so set one on the instance
+		class NotANumber extends HTTPError.id('NAN') {
+			constructor() {
+				super('secret message')
+				;(this as any).status = 'abc'
+			}
+		}
+
+		for (const Invalid of [Below, NotANumber]) {
+			const app = new Elysia()
+				.use(websocket())
+				.ws('/ws', {
+					message() {
+						throw new Invalid()
+					}
+				})
+				.listen(0)
+
+			let ws: WebSocket | undefined
+
+			try {
+				ws = newWebsocket(app.server!)
+				await wsOpen(ws)
+
+				const msg = wsMessage(ws)
+				ws.send('trigger')
+
+				const { data } = await msg
+
+				expect(String(data)).not.toContain('secret message')
+				expect(JSON.parse(String(data))).toMatchObject({ status: 500 })
+			} finally {
+				if (ws && ws.readyState !== WebSocket.CLOSED) await wsClosed(ws)
+				app.stop()
+			}
+		}
+	})
+
+	// A `value` that can't serialize still gets an answer: the client must
+	// learn the message failed, not see silence on an open socket. Sync and
+	// async values fail on different paths, a throwing serializer and one
+	// answering `undefined` differently again, so each pair is pinned
+	const unserializable = {
+		circular: () => {
+			const self: Record<string, unknown> = {}
+			self.self = self
+
+			return self
+		},
+		'undefined toJSON': () => ({ toJSON: () => undefined })
+	}
+
+	for (const [kind, make] of Object.entries(unserializable))
+		for (const async of [false, true])
+			it(`sends the masked 500 when a ${async ? 'promised' : 'sync'} ${kind} value cannot serialize`, async () => {
+				class Circular extends HTTPError.id('CIRCULAR', 400) {
+					value() {
+						return async ? Promise.resolve(make()) : make()
+					}
+				}
+
+				const app = new Elysia()
+					.use(websocket())
+					.ws('/ws', {
+						message() {
+							throw new Circular()
+						}
+					})
+					.listen(0)
+
+				let ws: WebSocket | undefined
+
+				try {
+					ws = newWebsocket(app.server!)
+					await wsOpen(ws)
+
+					const msg = wsMessage(ws)
+					ws.send('trigger')
+
+					await within(msg, 1000, 'error frame')
+					const { data } = await msg
+
+					expect(JSON.parse(String(data))).toMatchObject({
+						type: 'internal-server-error',
+						status: 500
+					})
+				} finally {
+					if (ws && ws.readyState !== WebSocket.CLOSED)
+						await wsClosed(ws)
+					app.stop()
+				}
+			})
 })

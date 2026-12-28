@@ -1,30 +1,34 @@
 import type { useTypebox as bridgeUseTypebox } from './bridge'
 
-import { Compile } from 'typebox/compile'
 import { Ref } from 'typebox/type'
-import { Create, Decode, HasCodec, Clone, Check } from 'typebox/value'
+import { Check, Compile, Decode, Errors } from './typebox-value-ops'
 import { Settings } from 'typebox/system'
 
-import { applyCoercions } from './coerce'
+import { clearTypeboxCaches, createTypeBoxValidator } from './create-validator'
 import {
-	TypeBoxValidator,
-	TypeBoxValidatorCache,
-	mayHaveFileType
-} from './validator'
-
-import { Intersect } from './elysia/intersect'
+	compileMultiTypeBoxMember,
+	type CompiledMultiTypeBoxMember
+} from './multi'
+import { coercesForSlot, type CoerceSlot } from './route-coerce'
+import { expectedForSchema } from './expected'
+import { gatherCookieConfig } from './cookie-config'
+import { collapseCoercionErrors, findSchemaError } from './validation-error'
+import { snapshotHookSchemas, snapshotSchema } from '../schema-snapshot'
 import {
-	coerceFormData,
-	coerceQuery,
-	coerceRoot,
-	coerceStringToStructure,
-	coerceBody
-} from './coerce'
-import { hasTypes } from './utils'
+	getQueryParseChannels,
+	isMaybeEmptySchema,
+	schemaMediaKind
+} from './jit-schema'
 
 Settings.Set({ unionPrioritySort: false })
 
 export function useTypebox(_mod?: Parameters<typeof bridgeUseTypebox>[0]) {}
+
+export function registerTypeboxLoader(
+	_fn?: () => void,
+	_isUsed?: () => boolean,
+	_loadSnapshot?: () => unknown
+) {}
 
 // AOT imports TypeBox eagerly.
 export function warmTypebox() {}
@@ -35,23 +39,25 @@ export function preloadTypebox(): Promise<void> | undefined {
 
 export const isBridgeLive = () => true
 
+export type { CoerceSlot, CompiledMultiTypeBoxMember }
+
 export {
 	Compile,
-	Create,
 	Decode,
-	applyCoercions,
-	TypeBoxValidator,
-	TypeBoxValidatorCache,
-	coerceFormData,
-	coerceQuery,
-	coerceRoot,
-	coerceStringToStructure,
-	coerceBody,
-	hasTypes,
-	mayHaveFileType,
-	HasCodec,
-	Intersect,
+	createTypeBoxValidator,
+	coercesForSlot,
+	compileMultiTypeBoxMember,
+	expectedForSchema,
+	gatherCookieConfig,
+	findSchemaError,
+	collapseCoercionErrors,
+	snapshotSchema,
+	snapshotHookSchemas,
+	getQueryParseChannels,
+	schemaMediaKind,
+	isMaybeEmptySchema,
+	clearTypeboxCaches,
 	Ref,
-	Clone,
-	Check
+	Check,
+	Errors
 }

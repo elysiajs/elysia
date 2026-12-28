@@ -119,6 +119,27 @@ describe('degraded normalization warning', () => {
 	})
 })
 
+it('strips an encoded response when a mirror fails to build', () => {
+	setExactMirror(() => {
+		throw new Error('mirror generation failed')
+	})
+
+	const validator = new TypeBoxValidator(t.Object({ at: t.Date() }), {
+		slot: 'response'
+	} as any)
+
+	const reply = { at: new Date(0), passwordHash: 'x' }
+	const warn = console.warn
+	console.warn = () => {}
+	try {
+		expect(validator.EncodeFrom(reply as any) as unknown).toEqual({
+			at: '1970-01-01T00:00:00.000Z'
+		})
+	} finally {
+		console.warn = warn
+	}
+})
+
 describe('mirror failure diagnostics', () => {
 	// `t.Cookie` parks its HMAC `secrets` on the schema itself, and this warning
 	// goes to stderr — into the log pipeline, where it is durable and widely
@@ -136,7 +157,7 @@ describe('mirror failure diagnostics', () => {
 		}
 
 		try {
-			new TypeBoxValidator(schema)
+			new TypeBoxValidator(schema).Clean?.({})
 		} finally {
 			console.warn = warn
 		}
@@ -398,5 +419,20 @@ describe('lazy exact-mirror resolution', () => {
 					`console.log(JSON.stringify({ mirror: typeof getExactMirror(), loaded: loaded(), required }))`
 			)
 		).toEqual({ mirror: 'undefined', loaded: false, required: true })
+	})
+})
+
+// A closed object is cleaned before it passed Check (elysiajs/elysia#2051),
+// so the installed exact-mirror must not size a copy from a forged length
+describe('exact-mirror on a value nothing checked', () => {
+	it('keeps no item of a non-array', () => {
+		const validator = new TypeBoxValidator(
+			t.Object({
+				list: t.Array(t.Object({ x: t.Optional(t.Number()) }))
+			})
+		)
+
+		expect(validator.Clean!({ list: { length: 3 } })).toEqual({ list: [] })
+		expect(validator.Clean!({ list: 'abc' })).toEqual({ list: [] })
 	})
 })

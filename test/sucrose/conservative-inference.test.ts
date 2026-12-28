@@ -10,7 +10,9 @@ const allContextProperties = {
 	cookie: true,
 	set: true,
 	route: true,
-	afterResponse: true
+	afterResponse: true,
+	url: true,
+	request: true
 }
 
 const queryOnly = {
@@ -106,6 +108,82 @@ describe('context access that cannot be statically identified', () => {
 		)()
 
 		await expect(responseText(handler, 'dot5')).resolves.toBe('2')
+	})
+
+	// A regex opens a statement after a line that ended one, or follows
+	// `extends`: read as a division, its `//` became a comment that
+	// swallowed `context.query`
+	for (const [name, body] of [
+		['let', 'let x\n/[//]/.test(""); return context.query.name'],
+		['var', 'var x\n/[//]/.test(""); return context.query.name'],
+		['debugger', 'debugger\n/[//]/.test(""); return context.query.name'],
+		[
+			'break',
+			'a: { if (Math.random() > 2) break a\n/[//]/.test(""); return context.query.name }'
+		],
+		[
+			'extends',
+			'new (class extends /[//]/.constructor {})(""); return context.query.name'
+		]
+	])
+		it(`keeps query available after a regex following ${name}`, async () => {
+			const handler = new Function(`return (context) => {\n${body}\n}`)()
+
+			await expect(responseText(handler, name)).resolves.toBe(name)
+		})
+
+	// Bun AOT, Node and Deno keep the source as written (Bun reprints it with
+	// `;`): the identifier opening the next statement read as part of the
+	// right-hand side, so the destructure or alias was dropped and query was
+	// never parsed
+	it('keeps query available after a destructure without a semicolon', async () => {
+		const handler = new Function(
+			'return (context) => {\n const { query } = context\n return query.name\n}'
+		)()
+
+		await expect(responseText(handler, 'asi')).resolves.toBe('asi')
+	})
+
+	it('keeps query available after an alias without a semicolon', async () => {
+		const handler = new Function(
+			'return (context) => {\n const c = context\n return c.query.name\n}'
+		)()
+
+		await expect(responseText(handler, 'asi')).resolves.toBe('asi')
+	})
+
+	it('keeps query available in a method with a computed name', async () => {
+		const handler = new Function(
+			'k',
+			'return ({ [String(k)](context) { return context.query.name } })[k]'
+		)('k')
+
+		await expect(responseText(handler, 'computed')).resolves.toBe(
+			'computed'
+		)
+	})
+
+	it('keeps query available behind a string holding a brace', async () => {
+		const handler = new Function(
+			`return ({ body = '{', query }) => query.name`
+		)()
+
+		await expect(responseText(handler, 'brace')).resolves.toBe('brace')
+	})
+
+	it('keeps query available to a method called as a tag or in parentheses', async () => {
+		const consume = function (this: any) {
+			return this.query?.name ?? 'miss'
+		}
+
+		for (const source of ['(c) => c.consume`x`', '(c) => (c.consume)()']) {
+			const response = await new Elysia()
+				.derive(() => ({ consume }))
+				.get('/', new Function(`return ${source}`)())
+				.handle(new Request('http://e.ly/?name=hit'))
+
+			expect(await response.text()).toBe('hit')
+		}
 	})
 
 	it('marks every context property as accessed', () => {

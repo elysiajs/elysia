@@ -223,6 +223,54 @@ describe('Stream', () => {
 		)
 	})
 
+	// A size next to `transfer-encoding` is forbidden (RFC 9112 6.2): Node
+	// sends both and its HTTP clients reject the answer
+	it('does not add transfer-encoding beside a content-length the handler set', async () => {
+		const stream = () =>
+			new ReadableStream({
+				start(controller) {
+					controller.enqueue('hello')
+					controller.close()
+				}
+			})
+
+		const app = new Elysia()
+			.get('/stream', ({ set }) => {
+				set.headers['content-length'] = '5'
+
+				return stream()
+			})
+			.get('/generator', function* ({ set }) {
+				set.headers['Content-Length'] = '5'
+
+				yield 'hello'
+			})
+			.get('/empty', function* ({ set }) {
+				set.headers['content-length'] = 0
+
+				yield ''
+			})
+			.get('/unsized', stream)
+
+		for (const [path, body] of [
+			['/stream', 'hello'],
+			['/generator', 'hello'],
+			['/empty', '']
+		] as const) {
+			const response = await app.handle(path)
+
+			expect(response.headers.get('content-length')).toBe(
+				String(body.length)
+			)
+			expect(response.headers.get('transfer-encoding')).toBeNull()
+			expect(await response.text()).toBe(body)
+		}
+
+		expect(
+			(await app.handle('/unsized')).headers.get('transfer-encoding')
+		).toBe('chunked')
+	})
+
 	it('handle object and array', async () => {
 		const expected = [{ a: 'b' }, ['a'], ['a', 1, { a: 'b' }]]
 		const expectedResponse = JSON.stringify([...expected])

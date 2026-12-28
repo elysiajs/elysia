@@ -1,6 +1,7 @@
 /* eslint-disable @typescript-eslint/no-unused-vars */
 import {
 	Elysia,
+	HTTPError,
 	InternalServerError,
 	InvalidCookie,
 	NotFound,
@@ -9,9 +10,11 @@ import {
 	t,
 	validationDetail
 } from '../../src'
+import { trace } from '../../src/plugin/trace'
 import { describe, expect, it, spyOn } from 'bun:test'
 import { post, json } from '../utils'
 import * as z from 'zod'
+import typeboxPackage from '../../node_modules/typebox/package.json'
 
 import { TypeBoxValidator } from '../../src/type/validator'
 import { claimsProblemType } from '../../src/handler/error'
@@ -97,9 +100,7 @@ describe('Error lifecycle', () => {
 	// TypeBox issues carry `instancePath`, not `path`. Reading only `path`
 	// reported every TypeBox issue as 'root', so a handler building a
 	// per-field error map could not tell which field failed. Only the empty
-	// pointer is the root: '/' is the property named ''. TypeBox does not
-	// escape keys in `instancePath` (the key `a~1b` arrives as '/a~1b'), so a
-	// '~' sequence is part of the key and must pass through undecoded
+	// pointer is the root: '/' is the property named ''
 	it('ValidationError.all reports the path of TypeBox issues', async () => {
 		const app = new Elysia()
 			.onError(({ error }) => {
@@ -118,11 +119,6 @@ describe('Error lifecycle', () => {
 				{ body: t.Object({ '': t.Number() }) },
 				({ body }) => body
 			)
-			.post(
-				'/tilde',
-				{ body: t.Object({ 'a~1b': t.Number() }) },
-				({ body }) => body
-			)
 
 		const nested = await app.handle('/user', json({ user: { name: 1 } }))
 		const root = await app.handle('/user', {
@@ -130,16 +126,57 @@ describe('Error lifecycle', () => {
 			headers: { 'content-type': 'application/json' },
 			body: JSON.stringify('not an object')
 		})
-		const [empty, tilde] = await Promise.all([
-			app.handle('/empty', json({ '': 'bad' })),
-			app.handle('/tilde', json({ 'a~1b': 'bad' }))
-		])
+		const empty = await app.handle('/empty', json({ '': 'bad' }))
 
 		expect(await nested.json()).toEqual(['user.name'])
 		expect(await root.json()).toEqual(['root'])
 		expect(await empty.json()).toEqual([''])
-		expect(await tilde.json()).toEqual(['a~1b'])
 	})
+
+	// TypeBox >= 1.3.35 escapes keys in `instancePath` (RFC 6901: the key
+	// `a~1b` arrives as '/a~01b', `a/b` as '/a~1b'). The path and the custom
+	// error lookup must use the key itself: undecoded, `a~1b` reads back as
+	// `a~01b` and `a/b` misses its own `error`. Older TypeBox passes keys raw,
+	// where '/a/b' cannot be told apart from a nested `b`, so this only holds
+	// on an escaping version
+	it.skipIf(!Bun.semver.satisfies(typeboxPackage.version, '>=1.3.35'))(
+		'ValidationError decodes escaped TypeBox keys',
+		async () => {
+			const app = new Elysia()
+				.onError(({ error }) => {
+					if (error instanceof ValidationError)
+						return {
+							message: error.message,
+							paths: error.all.map((i) => i.path)
+						}
+				})
+				.post(
+					'/tilde',
+					{ body: t.Object({ 'a~1b': t.Number() }) },
+					({ body }) => body
+				)
+				.post(
+					'/slash',
+					{
+						body: t.Object({
+							'a/b': t.Number({ error: 'slash error' })
+						})
+					},
+					({ body }) => body
+				)
+
+			const [tilde, slash] = await Promise.all([
+				app.handle('/tilde', json({ 'a~1b': 'bad' })),
+				app.handle('/slash', json({ 'a/b': 'bad' }))
+			])
+
+			expect((await tilde.json()).paths).toEqual(['a~1b'])
+			expect(await slash.json()).toEqual({
+				message: 'slash error',
+				paths: ['a/b']
+			})
+		}
+	)
 
 	it('inherits plugin', async () => {
 		const plugin = new Elysia().onError('global', () => 'hi')
@@ -367,6 +404,129 @@ describe('Error lifecycle', () => {
 
 		expect(body).toEqual({
 			somePretty: 'json'
+		})
+	})
+
+	// #2037: a hook that returns an error means the same as one that throws it,
+	// on every lane the dispatcher has for onRequest
+	describe('error returned from onRequest', () => {
+		class Limited extends HTTPError.id('LIMITED', 429) {
+			readonly headers = { 'retry-after': '5' }
+		}
+
+		class Banned {
+			reason = 'spam'
+		}
+
+		const lanes = {
+			sync: (app: any, value: () => unknown) =>
+				app.onRequest(() => value() as any),
+			async: (app: any, value: () => unknown) =>
+				app.onRequest(async () => value() as any),
+			traced: (app: any, value: () => unknown) =>
+				app
+					.use(trace())
+					.trace(({ onRequest }) => onRequest(() => {}))
+					.onRequest(() => value() as any),
+			plugin: (app: any, value: () => unknown) =>
+				app.use(new Elysia().onRequest(() => value() as any))
+		}
+
+		for (const [lane, register] of Object.entries(lanes)) {
+			it(`answers with the error's own response (${lane})`, async () => {
+				const seen: unknown[] = []
+				const app = register(
+					new Elysia().onError(({ error }) => {
+						seen.push(error)
+					}),
+					() => new Limited()
+				).get('/', () => 'ok')
+
+				for (const path of ['/', '/missing']) {
+					const response = await app.handle(path)
+
+					expect(response.status).toBe(429)
+					expect(response.headers.get('retry-after')).toBe('5')
+				}
+
+				expect(seen).toHaveLength(2)
+				expect(seen[0]).toBeInstanceOf(Limited)
+			})
+
+			it(`reaches the handler of a registered class (${lane})`, async () => {
+				const app = register(
+					new Elysia().onError(Banned, ({ set }) => {
+						set.status = 403
+						return 'banned'
+					}),
+					() => new Banned()
+				).get('/', () => 'ok')
+
+				const response = await app.handle('/')
+
+				expect(response.status).toBe(403)
+				expect(await response.text()).toBe('banned')
+			})
+		}
+
+		it('fails the request phase of a trace, as a thrown one does', async () => {
+			const reported: Record<string, unknown> = {}
+
+			for (const mode of ['returned', 'thrown']) {
+				const app = new Elysia()
+					.use(trace())
+					.trace(({ onRequest }) =>
+						onRequest(({ onStop }) =>
+							onStop(({ error }) => {
+								reported[mode] = error
+							})
+						)
+					)
+					.onRequest(() => {
+						const error = new Limited()
+						if (mode === 'thrown') throw error
+
+						return error as any
+					})
+					.get('/', () => 'ok')
+
+				await app.handle('/')
+			}
+
+			expect(reported.thrown).toBeInstanceOf(Limited)
+			expect(reported.returned).toBeInstanceOf(Limited)
+		})
+
+		it('answers an aborted request the same with and without a trace', async () => {
+			const answer = async (traced: boolean) => {
+				let handled = 0
+				const controller = new AbortController()
+
+				const app = new Elysia().onError(() => {
+					handled++
+				})
+				if (traced)
+					app.use(trace()).trace(({ onRequest }) =>
+						onRequest(() => {})
+					)
+
+				app.onRequest(async () => {
+					controller.abort()
+					await Bun.sleep(1)
+
+					return new Limited() as any
+				}).get('/', () => 'ok')
+
+				const response = await app.handle(
+					new Request('http://localhost/', {
+						signal: controller.signal
+					})
+				)
+
+				return { status: response.status, handled }
+			}
+
+			expect(await answer(true)).toEqual(await answer(false))
 		})
 	})
 
@@ -978,7 +1138,8 @@ describe('Validation error payload echo limits', () => {
 	// large to echo still came back through the issue, routing around the
 	// bound `found` respects instead of defeating it
 	it('bounds the value-derived params of an issue', async () => {
-		const app = new Elysia().post(
+		// normalize would strip the excess keys instead of reporting them
+		const app = new Elysia({ normalize: false }).post(
 			'/',
 			{
 				body: t.Object(

@@ -3,6 +3,10 @@
 
 import '../../src/compile/aot-capture' // installs captureImpl (side effect)
 import { existsSync, readFileSync, readdirSync, readlinkSync } from 'node:fs'
+import { Format } from 'typebox/format'
+import { Guard } from 'typebox/guard'
+import { CheckContext } from 'typebox/schema'
+import { Hashing } from 'typebox/system'
 import { Elysia, type AnyElysia } from '../../src'
 import { Compiled, type CompiledSnapshot } from '../../src/compile/aot'
 import {
@@ -14,7 +18,12 @@ import { captureArtifacts } from '../../src/plugin/aot/source'
 import { Reconstruct } from '../../src/compile/aot-reconstruct'
 import { installReconstructImpl } from '../../src/compile/aot-emit'
 import { buildCoercedFromPlan } from '../../src/type/coerce-plan'
-import { routeShape } from '../../src/compile/handler/route-shape'
+import {
+	buildFrozenRouteValidator,
+	installReplay,
+	resolveHandlerParams,
+	routeShape
+} from '../../src/compile/handler/route-shape'
 
 export type Define = (app: AnyElysia) => AnyElysia
 
@@ -233,8 +242,27 @@ const evalManifest = (source: string): void => {
 		'Reconstruct',
 		'buildCoercedFromPlan',
 		'routeShape',
+		'installReplay',
+		'resolveHandlerParams',
+		'buildFrozenRouteValidator',
+		'CheckContext',
+		'Guard',
+		'Format',
+		'Hashing',
 		body
-	)(Compiled, Reconstruct, buildCoercedFromPlan, routeShape)
+	)(
+		Compiled,
+		Reconstruct,
+		buildCoercedFromPlan,
+		routeShape,
+		installReplay,
+		resolveHandlerParams,
+		buildFrozenRouteValidator,
+		CheckContext,
+		Guard,
+		Format,
+		Hashing
+	)
 }
 
 // Capture is process-global and non-reentrant. Restore the compiled registry

@@ -170,10 +170,11 @@ export function replayStubbability(
 			else seen.add(key)
 		}
 
-		for (const route of history) {
+		for (let i = 0; i < history.length; i++) {
+			const route = history[i]
 			try {
 				if ((route[0] as unknown) === 'WS') continue
-				compileHandler(route, app)
+				app['~withRouteCookie'](i, compileHandler, route, app)
 			} catch {
 				JITProbe.record('handler:new-function')
 
@@ -192,27 +193,22 @@ export function replayStubbability(
 	}
 }
 
-// TypeBox names its compiled check function by content hash; the hash is
-// not stable across captures of the same logical schema, which would
-// defeat source-text dedup. Rename to positional names per source unit.
-const checkIdRegex = /\bcheck_[0-9a-f]+\b/g
-const normalizeCheckIdentifiers = (src: string): string => {
-	const seen = new Map<string, string>()
-	return src.replace(checkIdRegex, (id) => {
-		let name = seen.get(id)
-		if (name === undefined) {
-			name = `_k${seen.size}`
-			seen.set(id, name)
-		}
-		return name
-	})
-}
-
 type EntryEncoder = ReturnType<typeof createEntryEncoder>
 
 function createEntryEncoder() {
 	// Codec branch-checks (`u`) are universal boilerplate, hoist to shared `_b`
 	const branchRef = new Map<string, string>()
+
+	const checkRef = (src: string) => {
+		let ref = branchRef.get(src)
+		if (ref === undefined) {
+			ref = `_b${branchRef.size}`
+			branchRef.set(src, ref)
+			enc.branchDecls += `const ${ref} = ${src}\n`
+		}
+
+		return ref
+	}
 
 	const branchTable = (u: { identifier: string; code: string }[][]) =>
 		'[' +
@@ -221,20 +217,9 @@ function createEntryEncoder() {
 				(branch) =>
 					'[' +
 					branch
-						.map((b) => {
-							const src = normalizeCheckIdentifiers(
-								Source.checkFactory(b.identifier, b.code)
-							)
-
-							let ref = branchRef.get(src)
-							if (ref === undefined) {
-								ref = `_b${branchRef.size}`
-								branchRef.set(src, ref)
-								enc.branchDecls += `const ${ref} = ${src}\n`
-							}
-
-							return ref
-						})
+						.map((b) =>
+							checkRef(Source.checkFactory(b.identifier, b.code))
+						)
 						.join(', ') +
 					']'
 			)
@@ -249,6 +234,7 @@ function createEntryEncoder() {
 		unionDecls: '',
 		// any emitted `cp:` needs the coerce-plan rebuilder registered at runtime
 		hasCoercePlan: false,
+		checkRef,
 		unionTable(u: { identifier: string; code: string }[][]) {
 			const str = branchTable(u)
 			let ref = unionRef.get(str)
@@ -322,12 +308,15 @@ function entryParts(c: CapturedValidator, enc: EntryEncoder) {
 
 	if (c.customErrors?.length) {
 		const ce = c.customErrors
-			.map(
-				(e) =>
-					`{ p: ${JSON.stringify(e.path)}, c: ${Source.checkFactory(
-						e.identifier,
-						Source.checkCode(e.checkDefs, e.checkValue)
-					)}${e.external ? ', e: 1' : ''} }`
+			.map((e) =>
+				e
+					? `{ c: ${enc.checkRef(
+							Source.checkFactory(
+								e.identifier,
+								Source.checkCode(e.checkDefs, e.checkValue)
+							)
+						)}${e.external ? ', e: 1' : ''} }`
+					: '0'
 			)
 			.join(', ')
 
@@ -453,9 +442,7 @@ function emitRegistration(
 				const parts = entryParts(c, enc)
 				if (!parts.length) continue
 
-				const entrySrc = normalizeCheckIdentifiers(
-					`{ ${parts.join(', ')} }`
-				)
+				const entrySrc = `{ ${parts.join(', ')} }`
 				let e = entries.get(entrySrc)
 				if (!e) {
 					e = { ref: `_c${entries.size}`, groups: new Set() }
@@ -597,9 +584,7 @@ function emitRegistration(
 			const parts = entryParts(c, enc)
 			if (!parts.length) continue
 
-			const entrySrc = normalizeCheckIdentifiers(
-				`{ ${parts.join(', ')} }`
-			)
+			const entrySrc = `{ ${parts.join(', ')} }`
 
 			let ref = factoryRef.get(entrySrc)
 			if (ref === undefined) {
@@ -629,12 +614,14 @@ function emitRegistration(
 		// without a shape the route never replays
 		const k = h.k === undefined ? '' : `k: ${JSON.stringify(h.k)}`
 
-		// a WS route records only its shape
+		// a WS route has no code to replay
 		if (!h.code) {
-			;(handlerTree[h.method] ??= {})[h.path] = `{ ${k} }`
+			;(handlerTree[h.method] ??= {})[h.path] =
+				`{ ${[k, h.readsCookie && 'c: true'].filter(Boolean).join(', ')} }`
 			continue
 		}
 
+		const meta = [k, h.light && 'l: true'].filter(Boolean).join(', ')
 		const src = Source.handlerFactory(h.alias, h.code)
 
 		let fref = factoryRef.get(src)
@@ -644,7 +631,7 @@ function emitRegistration(
 			handlerDecls += `const ${fref} = ${src}\n`
 		}
 
-		let wref = handlerRef.get(fref + k)
+		let wref = handlerRef.get(fref + meta)
 		if (wref === undefined) {
 			let aref = aliasRef.get(h.alias)
 			if (aref === undefined) {
@@ -656,8 +643,8 @@ function emitRegistration(
 			}
 
 			wref = `_w${handlerRef.size}`
-			handlerRef.set(fref + k, wref)
-			handlerDecls += `const ${wref} = { a: ${aref}, f: ${fref}, ${k} }\n`
+			handlerRef.set(fref + meta, wref)
+			handlerDecls += `const ${wref} = { a: ${aref}, f: ${fref}, ${meta} }\n`
 		}
 
 		;(handlerTree[h.method] ??= {})[h.path] = wref
@@ -731,9 +718,25 @@ export function emitModule(
 			options?.reconstructFrom ?? 'elysia/reconstruct'
 		)
 
-	if (hasHandlers)
+	// a route compiled live on a cold bridge still reads its frozen validator,
+	// so the builder follows the captured validators, not the handlers
+	const sealed = apps.flatMap((app) =>
+		app.validators.filter((c) => c.bridgeFree)
+	)
+	const replayMembers = [
+		hasHandlers && 'resolveHandlerParams',
+		hasCaptured && 'buildFrozenRouteValidator',
+		sealed.some((c) => c.customErrors?.length) && 'buildFindCustomError',
+		sealed.some((c) => c.async) && 'checkFileTypes'
+	].filter(Boolean) as string[]
+
+	for (const name of [
+		hasHandlers && 'routeShape',
+		replayMembers.length && 'installReplay',
+		...replayMembers
+	].filter(Boolean) as string[])
 		body += importNamed(
-			'routeShape',
+			name,
 			options?.routeShapeFrom ?? 'elysia/route-shape'
 		)
 
@@ -746,7 +749,17 @@ export function emitModule(
 	if (needs('CheckContext'))
 		body += importNamed('CheckContext', 'typebox/schema')
 	if (needs('Guard')) body += importNamed('Guard', 'typebox/guard')
-	if (needs('Format')) body += importNamed('Format', 'typebox/format')
+	// runs when a validator is built, after the app registered its formats:
+	// `Format.Test` would accept everything for a missing one
+	if (needs('requireFormat'))
+		body +=
+			importNamed('Format', 'typebox/format') +
+			'const requireFormat = (name) => {\n' +
+			'\tconst check = Format.Get(name)\n' +
+			'\tif (!check) throw new Error(`[elysia-aot] format "${name}" is not registered. Register it before the first request, and check that only one copy of typebox is installed.`)\n' +
+			'\treturn check\n' +
+			'}\n' +
+			'Compiled.format = Format.Test\n'
 	if (needs('Hashing')) body += importNamed('Hashing', 'typebox/system')
 
 	body += '\n'
@@ -756,6 +769,10 @@ export function emitModule(
 	// replay compares each route's `k` against this walker: without it the
 	// runtime compiles every route live
 	if (hasHandlers) body += 'Compiled.routeShape = routeShape\n'
+	// before `register`: a frozen route claimed without it fails closed.
+	// Throws when `Compiled` is another copy's, see `installReplay`
+	if (replayMembers.length)
+		body += `installReplay(Compiled, { ${replayMembers.join(', ')} })\n`
 
 	body += `export const fingerprint = ${JSON.stringify(fingerprint)}\n`
 	for (let i = 0; i < parts.length; i++)

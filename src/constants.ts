@@ -1,11 +1,12 @@
+import type { ElysiaFile } from './universal/file'
+
 function mapBack<const T extends Record<string, number>>(
 	map: T
 ): {
 	[K in keyof T as T[K]]: K
 } {
-	const keys = Object.keys(map)
 	const result: Record<number, string> = {}
-	for (let i = 0; i < keys.length; i++) result[map[keys[i]]] = keys[i]
+	for (const key of Object.keys(map)) result[map[key]] = key
 
 	return result as any
 }
@@ -87,6 +88,16 @@ export const traceEvents = [
 	'error'
 ] as const
 
+export const routeEvents = [
+	'parse',
+	'transform',
+	'beforeHandle',
+	'afterHandle',
+	'mapResponse',
+	'afterResponse',
+	'error'
+] as const satisfies readonly Exclude<TraceEvent, 'request' | 'handle'>[]
+
 export const traceEventIndex: Record<TraceEvent, number> = {
 	request: 0,
 	parse: 1,
@@ -100,9 +111,49 @@ export const traceEventIndex: Record<TraceEvent, number> = {
 }
 export type TraceEvent = (typeof traceEvents)[number]
 
-export const StatusMapBack = mapBack(StatusMap)
+export const StatusMapBack = /* @__PURE__ */ mapBack(StatusMap)
 export type StatusMapBack = typeof StatusMapBack
 
 export const dangerousKeys = new Set(['__proto__', 'constructor', 'prototype'])
 export const isDynamicRegex = /[:*]/
 export const needEncodeRegex = /[^A-Za-z0-9\-_.!~*'();,/?:@&=+$#]/
+
+export const PROBLEM_JSON = 'application/problem+json'
+export const defaultHeaders = '\0'
+export const defaultHeaderInit = Symbol('defaultHeaderInit')
+export const defaultSetMarker = Symbol('defaultSet')
+export const skipClone = new WeakSet<object>()
+export const origin: { request: Request | undefined } = {
+	request: undefined
+}
+
+const fileBrand = new WeakSet<object>()
+
+export const markElysiaFile = (value: object) => {
+	fileBrand.add(value)
+}
+
+export const isElysiaFile = (value: unknown): value is ElysiaFile =>
+	typeof value === 'object' && value !== null && fileBrand.has(value)
+
+export const isBun = typeof Bun !== 'undefined'
+
+// @ts-expect-error
+export const isFastly = typeof fastly !== 'undefined'
+export const isCloudflareWorker = /* @__PURE__ */ (() => {
+	try {
+		return (
+			// Check for the presence of caches.default, which is a global in Workers
+			// @ts-ignore
+			(typeof caches !== 'undefined' &&
+				// @ts-ignore
+				typeof caches.default !== 'undefined') ||
+			// @ts-ignore
+			typeof WebSocketPair !== 'undefined'
+		)
+	} catch {
+		return false
+	}
+})()
+
+export const hasHeaderShorthand = isBun && 'toJSON' in new Headers()

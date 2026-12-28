@@ -1,15 +1,6 @@
 import { Validator, ValidatorOptions, type ToSubTypeValidator } from '.'
 
-import {
-	coerceBody,
-	coerceFormData,
-	coerceQuery,
-	coerceRoot,
-	coerceStringToStructure,
-	hasTypes,
-	mayHaveFileType
-} from '../type/bridge'
-import { ELYSIA_TYPES } from '../type/constants'
+import { coercesForSlot, type CoerceSlot } from '../type/bridge'
 
 import type { AnySchema } from '../type'
 
@@ -35,32 +26,22 @@ function pickMerge<K extends keyof RouteSchema>(
 ): NonNullable<RouteSchema[K]>[] | undefined {
 	if (!schemas) return
 
-	const result: NonNullable<RouteSchema[K]>[] = []
+	let result: NonNullable<RouteSchema[K]>[] | undefined
 
 	for (let i = 0; i < schemas.length; i++) {
 		const v = schemas[i][key]
-		if (v) result.push(v)
+		if (v) (result ??= []).push(v)
 	}
 
 	return result
 }
 
-const FILE_TYPES = [ELYSIA_TYPES.File, ELYSIA_TYPES.Files]
-
-const coerceFile = (schema: AnySchema) =>
-	mayHaveFileType(schema) && hasTypes(FILE_TYPES, schema)
-		? coerceFormData()
-		: coerceBody()
-
-const SLOTS: [
-	'body' | 'headers' | 'query' | 'params' | 'cookie',
-	(schema: any) => any
-][] = [
-	['body', coerceFile],
-	['headers', coerceStringToStructure],
-	['query', coerceQuery],
-	['params', coerceRoot],
-	['cookie', coerceStringToStructure]
+const SLOTS: readonly CoerceSlot[] = [
+	'body',
+	'headers',
+	'query',
+	'params',
+	'cookie'
 ]
 
 export class RouteValidator<const in out T extends RouteSchema> {
@@ -76,7 +57,7 @@ export class RouteValidator<const in out T extends RouteSchema> {
 
 		const mergeSchemas = options?.schemas
 
-		for (const [slot, coerce] of SLOTS) {
+		for (const slot of SLOTS) {
 			const merge = pickMerge(mergeSchemas, slot)
 			if (!route[slot] && !merge?.length) continue
 
@@ -85,8 +66,16 @@ export class RouteValidator<const in out T extends RouteSchema> {
 				options?.models
 			)
 
-			const tb = isTb(reference) ? reference : merge?.find(isTb)
-			const coerces = tb ? coerce(tb) : undefined
+			const resolvedMerge =
+				merge?.length && (slot === 'body' || !isTb(reference))
+					? merge.map((s) =>
+							Validator.reference(s as any, options?.models)
+						)
+					: undefined
+			const tb = isTb(reference) ? reference : resolvedMerge?.find(isTb)
+			const coerces = tb
+				? coercesForSlot(slot, tb, resolvedMerge)
+				: undefined
 
 			;(this as any)[slot] = Validator.create(route[slot] as any, {
 				...options,

@@ -1,8 +1,8 @@
 import { Refine, Unsafe } from '../typebox-type'
 import type { Type } from 'typebox'
 
-import { isBlob, isEmpty } from '../../utils'
-import { ELYSIA_TYPES } from '../constants'
+import { freeze, isBlob, isEmpty, isStr } from '../../utils'
+import { ASYNC_REFINE, ELYSIA_TYPES } from '../constants'
 import type { FileOptions, FilesOptions, FileType } from '../types'
 import {
 	cloneSchema,
@@ -14,7 +14,6 @@ import {
 } from './utils'
 
 import {
-	ASYNC_REFINE,
 	MAX_QUEUED_FILE_TYPE_CHECKS,
 	matchesAnyFileType,
 	maybeQueueFileTypeCheck,
@@ -38,7 +37,7 @@ export function File(options?: FileOptions) {
 	)
 
 	if (!options || isEmpty(options))
-		return (emptyFile ??= Object.freeze(
+		return (emptyFile ??= freeze(
 			elyType(ELYSIA_TYPES.File, cloneSchema(BaseFile))
 		))
 
@@ -47,13 +46,14 @@ export function File(options?: FileOptions) {
 }
 
 function FileWithProperty(options: FilesOptions) {
+	// TypeBox runs every refinement to collect errors, on a non-file as well
 	const refines: RefinesType<File> = []
 
 	if (options.minSize !== undefined) {
 		const minSize = parseFileUnit(options.minSize!)
 
 		refines.push([
-			(value) => value.size >= minSize,
+			(value) => value?.size >= minSize,
 			`Expect file size to be more than ${options.minSize}`
 		])
 	}
@@ -62,14 +62,15 @@ function FileWithProperty(options: FilesOptions) {
 		const maxSize = parseFileUnit(options.maxSize!)
 
 		refines.push([
-			(value) => value.size <= maxSize,
+			(value) => value?.size <= maxSize,
 			`Expect file size to be less than ${options.maxSize}`
 		])
 	}
 
 	if (options.type) {
-		const types: FileType[] =
-			typeof options.type === 'string' ? [options.type] : options.type
+		const types: FileType[] = isStr(options.type)
+			? [options.type]
+			: options.type
 
 		const message =
 			types.length === 1
@@ -84,7 +85,8 @@ function FileWithProperty(options: FilesOptions) {
 		}
 
 		const checkType = (value: File) => {
-			if (!matchesAnyFileType(value.type, types)) return false
+			if (!isBlob(value) || !matchesAnyFileType(value.type, types))
+				return false
 
 			maybeQueueFileTypeCheck(value, types, message, budget)
 

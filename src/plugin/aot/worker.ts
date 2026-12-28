@@ -5,22 +5,16 @@ import type { AotModuleCondition } from './source'
 
 const port = parentPort
 
-if (!port && !process.send)
-	throw new Error('[elysia-aot] capture requires a parent channel')
+if (!port) throw new Error('[elysia-aot] worker requires a parent port')
 
-const { file, options, moduleCondition } = (
-	port ? workerData : JSON.parse(process.argv[2])
-) as {
+const { file, options, moduleCondition } = workerData as {
 	file: string
 	options?: ElysiaAotOptions
 	moduleCondition: AotModuleCondition
 }
 
-const send = (message: unknown) =>
-	port ? port.postMessage(message) : process.send!(message)
-
-generateCompiledArtifacts(file, options, moduleCondition).then(
-	(artifacts) => send({ ok: true, artifacts }),
+generateCompiledArtifacts(file, options, moduleCondition, 'worker').then(
+	(artifacts) => port.postMessage({ ok: true, artifacts }),
 	(error: unknown) => {
 		const failure =
 			error instanceof Error
@@ -31,6 +25,6 @@ generateCompiledArtifacts(file, options, moduleCondition).then(
 					}
 				: { name: 'Error', message: String(error) }
 
-		send({ ok: false, error: failure })
+		port.postMessage({ ok: false, error: failure })
 	}
 )

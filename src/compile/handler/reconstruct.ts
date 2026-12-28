@@ -4,12 +4,9 @@ import {
 	frozenRootOf,
 	resolvedTraceOf,
 	traceCapabilityRequired
-} from '../../generation'
+} from '../../utils'
 import { isBridgeLive } from '../../type/bridge'
-import {
-	buildFrozenRouteValidator,
-	isBridgeNotInitialized
-} from './frozen-validator'
+import { frozenRouteValidator, isBridgeNotInitialized } from '../aot'
 
 import type { AnyLocalHook, HTTPMethod } from '../../types'
 import type { AnyElysia } from '../../base'
@@ -25,7 +22,7 @@ export abstract class Reconstruct {
 		const frozenRoot = frozenRootOf(root)
 
 		if (!liveOnly && !isBridgeLive()) {
-			const frozen = buildFrozenRouteValidator(hook, root, method, path)
+			const frozen = frozenRouteValidator(hook, root, method, path)
 			if (frozen) return frozen as any
 			// fall through to RouteValidator so the error surfaces as today
 		}
@@ -42,16 +39,11 @@ export abstract class Reconstruct {
 				eager: frozenRoot['~config']?.precompile
 			})
 		} catch (error) {
-			if (!isBridgeNotInitialized(error)) throw error
-
-			if (liveOnly)
+			if (liveOnly && isBridgeNotInitialized(error))
 				throw new Error(
 					'Route requires live compilation but the TypeBox bridge is not initialized',
 					{ cause: error }
 				)
-
-			const frozen = buildFrozenRouteValidator(hook, root, method, path)
-			if (frozen) return frozen as any
 
 			throw error
 		}
