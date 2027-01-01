@@ -646,8 +646,8 @@ export function requestLane(kit: TraceRequestKit) {
 				})
 
 		let routed = false
+		const endReports = new Array(traceLength)
 		try {
-			const endReports = new Array(traceLength)
 			for (let i = 0; i < onRequests.length; i++) {
 				for (let j = 0; j < traceLength; j++)
 					endReports[j] = requestReports[j].shift?.()?.({
@@ -667,7 +667,10 @@ export function requestLane(kit: TraceRequestKit) {
 				// aborted request answers nothing, as without a trace
 				if (!armedAbort(context)) forward?.(result)
 
-				for (let j = 0; j < traceLength; j++) endReports[j]?.()
+				for (let j = 0; j < traceLength; j++) {
+					endReports[j]?.()
+					endReports[j] = undefined
+				}
 
 				if (armedAbort(context)) {
 					for (let j = 0; j < traceLength; j++)
@@ -696,6 +699,9 @@ export function requestLane(kit: TraceRequestKit) {
 			routed = true
 			return await route(context, request)
 		} catch (error) {
+			for (let i = 0; i < traceLength; i++)
+				endReports[i]?.(error as Error)
+
 			for (let i = 0; i < traceLength; i++)
 				trace[i].r(requestReports[i], error as Error)
 
