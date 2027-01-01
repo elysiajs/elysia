@@ -244,7 +244,8 @@ export class StandardValidator extends Validator {
 	}
 
 	Check(value: unknown): boolean {
-		return 'value' in this.#call(value)
+		const result = this.#call(value)
+		return 'value' in result && !result.issues
 	}
 
 	Errors(value: unknown): TLocalizedValidationError[] {
