@@ -104,4 +104,53 @@ describe('TypeSystem - Date', () => {
 		)
 		expect(res3.status).toBe(422)
 	})
+
+	it('rejects out-of-range numeric timestamps with 422 instead of 500', async () => {
+		const schema = t.Date()
+
+		expect(Value.Check(schema, 8.64e15)).toBe(true)
+		expect(Value.Check(schema, -8.64e15)).toBe(true)
+		expect(Value.Check(schema, 8.64e15 + 1)).toBe(false)
+		expect(Value.Check(schema, -8.64e15 - 1)).toBe(false)
+		expect(Value.Check(schema, 9e15)).toBe(false)
+		expect(Value.Check(schema, -9e15)).toBe(false)
+
+		const app = new Elysia()
+			.post(
+				'/',
+				{
+					body: t.Object({
+						date: t.Date()
+					})
+				},
+				({ body: { date } }) => date.toISOString()
+			)
+			.post(
+				'/bounded',
+				{
+					body: t.Object({
+						date: t.Date({ minimumTimestamp: 0 })
+					})
+				},
+				({ body: { date } }) => date.toISOString()
+			)
+
+		const maxValid = await app.handle('/', json({ date: 8.64e15 }))
+		expect(maxValid.status).toBe(200)
+
+		const minValid = await app.handle('/', json({ date: -8.64e15 }))
+		expect(minValid.status).toBe(200)
+
+		const tooLarge = await app.handle('/', json({ date: 9e15 }))
+		expect(tooLarge.status).toBe(422)
+
+		const tooSmall = await app.handle('/', json({ date: -9e15 }))
+		expect(tooSmall.status).toBe(422)
+
+		const boundedOutOfRange = await app.handle(
+			'/bounded',
+			json({ date: 9e15 })
+		)
+		expect(boundedOutOfRange.status).toBe(422)
+	})
 })
