@@ -562,6 +562,35 @@ describe('fetch while async plugins are pending', () => {
 		expect(await response.text()).toBe('deep')
 	})
 
+	it('handles a queued rejection immediately but reports failures in plugin order', async () => {
+		const first = new Error('slow failure')
+		const second = new Error('fast failure')
+		const slow = Promise.withResolvers<Elysia>()
+		const app = new Elysia()
+			.get('/sync', () => 'sync')
+			.use(slow.promise)
+			.use(Promise.reject(second))
+		const modules = app.modules
+
+		// An unhandled rejection would surface before the first plugin settles.
+		await sleep(1)
+
+		const errors: unknown[] = []
+		const orig = console.error
+		console.error = (error: unknown) => errors.push(error)
+
+		try {
+			slow.reject(first)
+			await expect(modules).rejects.toBe(first)
+			expect(errors).toEqual([first, second])
+			expect(app.pending).toBe(false)
+			const response = await app.fetch(new Request('http://e.ly/sync'))
+			expect(response.status).toBe(500)
+		} finally {
+			console.error = orig
+		}
+	})
+
 	// the failed plugin may have been the auth gate, so the exported fetch
 	// fails closed like listen()
 	it('answers 500 once a pending plugin rejects', async () => {
