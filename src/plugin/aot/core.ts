@@ -148,10 +148,8 @@ export interface ElysiaAotOptions {
 	 * Build-time constants the entry reads as bare identifiers, as given to
 	 * the bundler's `define` (each value is JSON source). The entry is
 	 * evaluated at build to capture its routes, before the bundler replaces
-	 * anything, so they are globals for that evaluation only: a read through
-	 * `globalThis` sees them there and not in the bundle, code the entry
-	 * leaves running (a timer) no longer does, and so does an entry without
-	 * `define` captured at the same time
+	 * anything, so they are globals only in the worker capturing that entry.
+	 * A read through `globalThis` sees them there and not in the bundle
 	 *
 	 * The Bun plugin reads `Bun.build`'s own `define` when this is unset
 	 */
@@ -167,7 +165,8 @@ const root = globalThis as Record<string, unknown>
 const { defineProperty, getOwnPropertyDescriptor } = Object
 const { parse } = JSON
 
-// one capture holds the constants at a time: two would restore each other's
+// Captures with only dotted keys or empty defines still share the host's
+// ELYSIA_AOT_BUILD and ELYSIA_AOT_VERBOSE flags.
 let defineTurn: Promise<void> = Promise.resolve()
 
 // A dotted key (`process.env.X`) reads as undefined instead of throwing, and
@@ -1305,20 +1304,22 @@ const workerUrl = (): URL => {
 	return new URL('./worker' + siblingModuleExt(moduleUrl), moduleUrl)
 }
 
-/** @internal Re-evaluate an entry in a disposable worker for watch rebuilds. */
+/** @internal Capture an entry with a fresh module registry. */
 export async function generateCompiledArtifactsIsolated(
 	file: string,
 	options?: ElysiaAotOptions,
-	moduleCondition = resolveEntryModuleKind(file)
+	moduleCondition = resolveEntryModuleKind(file),
+	reason: 'rebuild' | 'define capture' = 'rebuild'
 ): Promise<CompiledArtifacts> {
 	const entry = resolveEntry(file)
 
-	console.warn(
-		'[elysia-aot] re-evaluating "' +
-			entry +
-			'" in an isolated worker for rebuild. ' +
-			'Top-level side effects run only inside the worker.'
-	)
+	if (reason === 'rebuild')
+		console.warn(
+			'[elysia-aot] re-evaluating "' +
+				entry +
+				'" in an isolated worker for rebuild. ' +
+				'Top-level side effects run only inside the worker.'
+		)
 
 	const worker = new Worker(workerUrl(), {
 		workerData: { file: entry, options, moduleCondition }
@@ -1335,7 +1336,7 @@ export async function generateCompiledArtifactsIsolated(
 				if (result.ok) return resolve(result.artifacts)
 
 				const error = new Error(
-					`[elysia-aot] isolated rebuild failed for "${entry}": ${result.error.message}`
+					`[elysia-aot] isolated ${reason} failed for "${entry}": ${result.error.message}`
 				)
 				error.name = result.error.name
 				if (result.error.stack)
@@ -1347,7 +1348,7 @@ export async function generateCompiledArtifactsIsolated(
 				if (!received)
 					reject(
 						new Error(
-							`[elysia-aot] isolated rebuild worker for "${entry}" exited with code ${code}`
+							`[elysia-aot] isolated ${reason} worker for "${entry}" exited with code ${code}`
 						)
 					)
 			})
@@ -1383,12 +1384,35 @@ export function validatorSlotSetsMatch(
 export async function generateCompiledArtifacts(
 	file: string,
 	options?: ElysiaAotOptions,
-	moduleCondition = resolveEntryModuleKind(file)
+	moduleCondition = resolveEntryModuleKind(file),
+	execution?: 'worker'
 ): Promise<CompiledArtifacts> {
 	if (moduleCondition !== loadedModuleCondition)
 		throw new Error(
 			`[elysia-aot] entry uses the ${moduleCondition === 'cjs' ? 'CommonJS "require"' : 'ESM "import"'} package condition, but the AOT build plugin was loaded through ${loadedModuleCondition === 'cjs' ? 'CommonJS "require"' : 'ESM "import"'}; entry: ${JSON.stringify(resolveEntry(file))}. Load the plugin through ${moduleCondition === 'cjs' ? 'require()' : 'import'} so capture and generated registration share one Elysia module instance.`
 		)
+
+	const entry = resolveEntry(file)
+	if (execution !== 'worker') {
+		const entryReal = realPath(entry)
+		const rebuild = _importedEntries.has(entryReal)
+		_importedEntries.add(entryReal)
+
+		// Distinct entries can import the same module that reads a define at
+		// evaluation time. Restoring globals cannot invalidate that cached read.
+		const defines = options?.define
+		if (
+			rebuild ||
+			(defines &&
+				Object.keys(defines).some((key) => bareIdentifier.test(key)))
+		)
+			return generateCompiledArtifactsIsolated(
+				entry,
+				options,
+				moduleCondition,
+				rebuild ? 'rebuild' : 'define capture'
+			)
+	}
 
 	const turn = defineTurn
 	let endTurn: (() => void) | undefined
@@ -1408,17 +1432,6 @@ export async function generateCompiledArtifacts(
 	const defined = installDefine(options?.define)
 
 	try {
-		const entry = resolveEntry(file)
-		const entryReal = realPath(entry)
-
-		if (_importedEntries.has(entryReal))
-			return generateCompiledArtifactsIsolated(
-				file,
-				options,
-				moduleCondition
-			)
-
-		_importedEntries.add(entryReal)
 		const snapshotsBefore = snapshotCalls
 		const mod = (await import(entry)) as Record<string, unknown>
 		const isApp = (value: unknown) =>

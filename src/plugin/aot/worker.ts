@@ -13,7 +13,7 @@ const { file, options, moduleCondition } = workerData as {
 	moduleCondition: AotModuleCondition
 }
 
-generateCompiledArtifacts(file, options, moduleCondition).then(
+generateCompiledArtifacts(file, options, moduleCondition, 'worker').then(
 	(artifacts) => port.postMessage({ ok: true, artifacts }),
 	(error: unknown) => {
 		const failure =
