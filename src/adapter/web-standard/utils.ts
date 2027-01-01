@@ -5,9 +5,6 @@ type FormDataEntryValue = string | File
 
 const HAS_FILE = typeof File !== 'undefined'
 const isFile = (v: unknown): v is File => HAS_FILE && v instanceof File
-const HAS_NESTING = /[.[]/
-// a `[]` with no name before it to be part of: `filter[tags][]`
-const UNNAMED_LIST = /(?:^|[.\]])\[\]/
 const MAX_NESTING = 64
 const MAX_NESTED_NODES = 100_000
 const isDigit = (c: number) => c >= 48 && c <= 57
@@ -60,65 +57,131 @@ function resolveValue(entries: FormDataEntryValue[]): unknown {
 	return result
 }
 
+type NestedPathSegment = string | number
+
+/**
+ * Parse a nested FormData key without mutating the destination object.
+ *
+ * A malformed path is kept as a literal key by the caller. Requiring a
+ * complete path before insertion prevents malformed aliases such as
+ * `[currency]` and `currency.` from resolving to `currency`.
+ */
+function parseNestedPath(path: string): NestedPathSegment[] | undefined {
+	if (!path.includes('.') && !path.includes('[')) return
+
+	const len = path.length
+	const segments: NestedPathSegment[] = []
+	let i = 0
+
+	const parseBareSegment = (): string | undefined => {
+		const start = i
+		while (i < len) {
+			const c = path.charCodeAt(i)
+
+			if (c === 46 || c === 91 || c === 93) {
+				// Preserve the established `name[]` literal-key syntax, but
+				// only when the empty brackets terminate this bare segment.
+				if (c === 91 && path.charCodeAt(i + 1) === 93) {
+					i += 2
+					continue
+				}
+
+				break
+			}
+
+			i++
+		}
+
+		if (i === start) return
+		return path.slice(start, i)
+	}
+
+	// A nested path must start with a non-empty bare property name.
+	const root = parseBareSegment()
+	if (root === undefined) return
+	segments.push(root)
+	if (segments.length > MAX_NESTING) return
+
+	while (i < len) {
+		const c = path.charCodeAt(i)
+
+		if (c === 46) {
+			i++
+			const segment = parseBareSegment()
+			if (segment === undefined) return
+			segments.push(segment)
+			if (segments.length > MAX_NESTING) return
+			continue
+		}
+
+		if (c !== 91) return
+		i++
+
+		const quote = path.charCodeAt(i)
+		if (quote === 39 || quote === 34) {
+			i++
+			const start = i
+			while (i < len && path.charCodeAt(i) !== quote) i++
+			if (i >= len || i === start) return
+
+			const segment = path.slice(start, i)
+			i++
+			if (path.charCodeAt(i) !== 93) return
+			i++
+			segments.push(segment)
+			if (segments.length > MAX_NESTING) return
+			continue
+		}
+
+		const start = i
+		const numeric = isDigit(path.charCodeAt(i))
+		while (i < len && path.charCodeAt(i) !== 93) {
+			const code = path.charCodeAt(i)
+			if (code === 46 || code === 91 || code === 39 || code === 34) return
+			if (numeric && !isDigit(code)) return
+			i++
+		}
+
+		if (i === start || i >= len) return
+		const segment = path.slice(start, i)
+		i++
+
+		if (numeric) {
+			const index = Number(segment)
+			if (!Number.isSafeInteger(index)) return
+			segments.push(index)
+		} else segments.push(segment)
+		if (segments.length > MAX_NESTING) return
+	}
+
+	// A plain key or a root-level `name[]` is not a nested path.
+	if (segments.length < 2) return
+	return segments
+}
+
 function setNested(
 	body: Record<string, unknown>,
-	path: string,
+	path: NestedPathSegment[],
 	value: unknown,
 	budget: { left: number }
 ) {
+	// Validate every property before creating or mutating any containers.
+	for (const key of path) if (isStr(key) && dangerousKeys.has(key)) return
+
 	let current: any = body
-	let i = 0
-	let depth = 0
-	const len = path.length
-	const cc = (p: number) => path.charCodeAt(p)
 
-	while (i < len) {
-		if (++depth > MAX_NESTING) return
-		let key: string | number
+	for (let i = 0; i < path.length; i++) {
+		const key = path[i]
 
-		if (cc(i) === 91) {
-			const ch2 = cc(++i)
-
-			if (ch2 === 39 || ch2 === 34) {
-				const start = ++i
-				while (i < len && cc(i) !== ch2) i++
-				key = path.slice(start, i)
-				i += 2 // skip quote + ]
-			} else {
-				const start = i
-				let allDigits = i < len
-				while (i < len && cc(i) !== 93) {
-					if (!isDigit(cc(i))) allDigits = false
-					i++
-				}
-
-				const segment = path.slice(start, i)
-				key = allDigits ? +segment : segment
-				i++ // skip ]
-			}
-		} else {
-			const start = i
-			while (i < len) {
-				const c = cc(i)
-				// `[]` names no index and stays part of the name, as in 1.x
-				if (c === 46 || (c === 91 && cc(i + 1) !== 93)) break
-				i++
-			}
-			key = path.slice(start, i)
-		}
-
-		if (cc(i) === 46) i++
-
-		if (isStr(key) && dangerousKeys.has(key)) return
-
-		// skip any out-of-order/sparse index
+		// Only contiguous array indices are accepted. This also prevents
+		// attacker-controlled sparse indices from amplifying memory usage.
 		if (
 			isArray(current) &&
 			(typeof key !== 'number' || key > current.length)
 		)
 			return
 
-		if (i >= len) {
+		if (i === path.length - 1) {
 			current[key] = value
 			return
 		}
@@ -128,6 +191,7 @@ function setNested(
 			current = existing
 			continue
 		}
+
 		if (isStr(existing)) {
 			const parsed = tryParseJson(existing)
 			if (parsed && !isArray(parsed)) {
@@ -135,9 +199,10 @@ function setNested(
 				continue
 			}
 		}
+
 		if (--budget.left < 0) return
 		current = current[key] =
-			cc(i) === 91 && isDigit(cc(i + 1)) ? [] : new EmptyObject()
+			typeof path[i + 1] === 'number' ? [] : new EmptyObject()
 	}
 }
 
@@ -155,8 +220,8 @@ export function formDataToObject(form: FormData): Record<string, unknown> {
 
 	const budget = { left: MAX_NESTED_NODES }
 	for (const [key, entries] of grouped) {
-		if (HAS_NESTING.test(key) && !UNNAMED_LIST.test(key))
-			setNested(body, key, resolveValue(entries), budget)
+		const path = parseNestedPath(key)
+		if (path) setNested(body, path, resolveValue(entries), budget)
 		else if (!(key in body)) body[key] = resolveValue(entries)
 	}
 
