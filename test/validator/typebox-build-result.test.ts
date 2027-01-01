@@ -39,6 +39,7 @@ const withoutBuildResult = () =>
 afterEach(() =>
 	injectTypebox({
 		value: defaultOps,
+		guard: defaultOps,
 		schema: {
 			...schema,
 			Compile: defaultOps.SchemaCompile,

@@ -53,6 +53,7 @@ interface TypeboxModule {
 	Ref: typeof RefType
 	Check: typeof CheckType
 	Errors: typeof ErrorsType
+	IsMultipleOf?: (dividend: number, divisor: number) => boolean | undefined
 	warmTypebox: () => void
 	preloadTypebox: () => Promise<void> | undefined
 }
@@ -141,6 +142,27 @@ export let warmTypebox: () => void = stub('warmTypebox')
 export let preloadTypebox: () => Promise<void> | undefined = noop as () => undefined
 
 export const isBridgeLive = () => live !== undefined
+
+// TypeBox's `Guard.IsMultipleOf`, so a coerced numeric string is judged
+// exactly like a JSON number under the installed TypeBox version: -0.3
+// is a multiple of 0.1, and near-multiples follow TypeBox's tolerance.
+// Only a bridge wired without the guard namespace falls back, to the
+// formula TypeBox itself used through 1.4.8
+export const IsMultipleOf = (dividend: number, divisor: number): boolean => {
+	const fn =
+		tryLoad()?.IsMultipleOf ?? (getReconstruct() as any)?.IsMultipleOf
+	const result = fn?.(dividend, divisor)
+	if (result !== undefined) return result
+
+	const mod = dividend % divisor
+	return (
+		Math.min(
+			Math.abs(mod),
+			Math.abs(mod - divisor),
+			Math.abs(mod + divisor)
+		) < 1e-10
+	)
+}
 
 export function registerTypeboxLoader(
 	fn: () => void,

@@ -1,7 +1,13 @@
 import type { useTypebox as bridgeUseTypebox } from './bridge'
 
 import { Ref } from 'typebox/type'
-import { Check, Compile, Decode, Errors } from './typebox-value-ops'
+import {
+	Check,
+	Compile,
+	Decode,
+	Errors,
+	IsMultipleOf
+} from './typebox-value-ops'
 import { Settings } from 'typebox/system'
 
 import { clearTypeboxCaches, createTypeBoxValidator } from './create-validator'
@@ -59,5 +65,6 @@ export {
 	clearTypeboxCaches,
 	Ref,
 	Check,
-	Errors
+	Errors,
+	IsMultipleOf
 }

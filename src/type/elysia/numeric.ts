@@ -3,7 +3,7 @@ import type { Type } from 'typebox'
 import type { TNumberOptions, TSchema } from 'typebox'
 
 import { freeze, isEmpty, isStr } from '../../utils'
-import { Errors } from '../bridge'
+import { Errors, IsMultipleOf } from '../bridge'
 import { ELYSIA_TYPES } from '../constants'
 import { pureRefine } from '../shared'
 import { NumberType } from './number'
@@ -76,9 +76,9 @@ function inRange(n: number, c: TNumberOptions) {
 	if (typeof d !== 'number' || (Number.isInteger(n) && (1 / d) % 1 === 0))
 		return true
 
-	// TypeBox's float tolerance: 0.3 is a multiple of 0.1
-	const mod = n % d
-	return Math.min(Math.abs(mod), Math.abs(mod - d)) < 1e-10
+	// TypeBox's own check, so 0.3 and -0.3 are multiples of 0.1 and a
+	// coerced string never disagrees with a JSON number
+	return IsMultipleOf(n, d)
 }
 
 // `base` or a numeric string matching `grammar`, decoded to a number

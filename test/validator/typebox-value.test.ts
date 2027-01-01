@@ -36,6 +36,7 @@ describe('typebox-value', () => {
 		expect(ops.SchemaCompile).toBe(schema.Compile)
 		expect(ops.Build).toBe(schema.Build)
 		expect(ops.Compile).toBe(valueOps.Compile)
+		expect(ops.IsMultipleOf).toBe(valueOps.IsMultipleOf)
 	})
 
 	/**
@@ -49,23 +50,34 @@ describe('typebox-value', () => {
 		const compile = await import('typebox/compile')
 		const valueOps = await import('../../src/type/typebox-value-ops')
 
+		const IsMultipleOf = () => false
 		const Check = ((...args: Parameters<typeof value.Check>) =>
 			value.Check(...args)) as typeof value.Check
 
 		try {
 			setupTypebox({
-				typebox: { value: { ...value, Check }, schema, compile }
+				typebox: {
+					value: { ...value, Check },
+					schema,
+					compile,
+					guard: { IsMultipleOf }
+				}
 			})
 			expect(ops.Check).toBe(Check)
+			expect(ops.IsMultipleOf).toBe(IsMultipleOf)
+			expect(ops.IsMultipleOf(1, 1)).toBe(false)
 
 			setupTypebox({ typebox: { value, schema, compile } })
 			expect(ops.Check).toBe(value.Check)
+			expect(ops.IsMultipleOf(1, 1)).toBeUndefined()
+			expect(bridge.IsMultipleOf(-0.3, 0.1)).toBe(true)
 
 			setupTypebox({ typebox: { value, schema, compile } })
 			expect(ops.Check).toBe(value.Check)
 		} finally {
 			ops.injectTypebox({
 				value: valueOps,
+				guard: valueOps,
 				schema: {
 					...schema,
 					Compile: valueOps.SchemaCompile,
@@ -106,6 +118,7 @@ describe('typebox-value', () => {
 		} finally {
 			ops.injectTypebox({
 				value: valueOps,
+				guard: valueOps,
 				schema: {
 					...schema,
 					Compile: valueOps.SchemaCompile,
@@ -127,6 +140,7 @@ describe('typebox-value', () => {
 
 		ops.injectTypebox({
 			value: valueOps,
+			guard: valueOps,
 			schema: {
 				...(await import('typebox/schema')),
 				Compile: valueOps.SchemaCompile,

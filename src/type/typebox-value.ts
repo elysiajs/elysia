@@ -50,6 +50,7 @@ export interface TypeboxNamespaces {
 		'Compile' | 'Build' | 'NextStack' | 'Stack'
 	> & { Resolve: Pick<typeof ResolveType, 'Ref'> }
 	compile: Pick<typeof import('typebox/compile'), 'Compile'>
+	guard?: Pick<typeof import('typebox/guard').Guard, 'IsMultipleOf'>
 }
 
 let loaded = false
@@ -96,7 +97,8 @@ function resolveNamespaces(): TypeboxNamespaces {
 	return {
 		value: req('typebox/value'),
 		schema: req('typebox/schema'),
-		compile: req('typebox/compile')
+		compile: req('typebox/compile'),
+		guard: req('typebox/guard').Guard
 	}
 }
 
@@ -128,6 +130,13 @@ export let Stack: typeof StackType = stub(() => Stack)
 
 export let Compile: typeof CompileType = stub(() => Compile)
 
+// A guard-less injection lets the bridge use its fallback.
+const noGuard = () => undefined
+export let IsMultipleOf: (
+	dividend: number,
+	divisor: number
+) => boolean | undefined = stub(() => IsMultipleOf)
+
 export function injectTypebox(typebox: TypeboxNamespaces) {
 	// throws when it is missing, before anything is set
 	ResolveRef = typebox.schema.Resolve.Ref
@@ -149,4 +158,5 @@ export function injectTypebox(typebox: TypeboxNamespaces) {
 	} = typebox.value)
 	;({ Compile: SchemaCompile, Build, NextStack, Stack } = typebox.schema)
 	Compile = typebox.compile.Compile
+	IsMultipleOf = typebox.guard?.IsMultipleOf ?? noGuard
 }

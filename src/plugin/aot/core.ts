@@ -1075,6 +1075,7 @@ export const STUB_SOURCES: Record<
 				`\tRef: typeof RefType\n` +
 				`\tCheck: typeof CheckType\n` +
 				`\tErrors: typeof ErrorsType\n` +
+				`\tIsMultipleOf?: (dividend: number, divisor: number) => boolean | undefined\n` +
 				`\twarmTypebox: () => void\n` +
 				`\tpreloadTypebox: () => Promise<void> | undefined\n` +
 				`}\n` +
@@ -1093,6 +1094,7 @@ export const STUB_SOURCES: Record<
 				`\tvalue: Pick<typeof import('typebox/value'), 'Check' | 'Clean' | 'Clone' | 'Create' | 'Decode' | 'DecodeUnsafe' | 'Default' | 'Encode' | 'EncodeUnsafe' | 'Errors' | 'HasCodec'>\n` +
 				`\tschema: Pick<typeof import('typebox/schema'), 'Compile' | 'Build' | 'NextStack' | 'Stack'> & { Resolve: Pick<typeof import('typebox/schema').Resolve, 'Ref'> }\n` +
 				`\tcompile: Pick<typeof import('typebox/compile'), 'Compile'>\n` +
+				`\tguard?: Pick<typeof import('typebox/guard').Guard, 'IsMultipleOf'>\n` +
 				`}\n`
 		}
 	],

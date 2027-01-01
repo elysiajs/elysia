@@ -18,6 +18,7 @@ export {
 	EncodeUnsafe,
 	Errors,
 	HasCodec,
+	IsMultipleOf,
 	NextStack,
 	ResolveRef,
 	SchemaCompile,

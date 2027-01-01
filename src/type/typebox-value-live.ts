@@ -12,6 +12,7 @@ import {
 	EncodeUnsafe,
 	Errors,
 	HasCodec,
+	IsMultipleOf,
 	NextStack,
 	ResolveRef,
 	SchemaCompile,
@@ -34,6 +35,7 @@ export function preloadTypebox(): Promise<void> | undefined {
 }
 
 export {
+	IsMultipleOf,
 	Check,
 	Clean,
 	Clone,
