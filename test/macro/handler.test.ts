@@ -84,6 +84,56 @@ describe('Macro handler', () => {
 		expect(order).toEqual(['b in', 'a in', 'handler', 'a out', 'b out'])
 	})
 
+	it('runs a shared wrapper once per distinct macro, in nesting order', async () => {
+		const bracket = (handler: Function) => (context: unknown) =>
+			`[${handler(context)}]`
+
+		// A wrapper must stay a single entry even when concat would spread it.
+		Object.assign(bracket, { [Symbol.isConcatSpreadable]: true })
+
+		const app = new Elysia()
+			.macro({ inner: { handler: bracket } })
+			.macro({
+				middle: {
+					inner: true,
+					handler: (handler) => (context) => `<${handler(context)}>`
+				},
+				outer: { handler: bracket }
+			})
+			.get('/pair', { inner: true, outer: true }, () => 'ok')
+			.get(
+				'/nested',
+				{ inner: true, middle: true, outer: true },
+				() => 'ok'
+			)
+
+		expect(await (await app.handle('/pair')).text()).toBe('[[ok]]')
+		// The middle macro also selects inner, which should still run only once.
+		expect(await (await app.handle('/nested')).text()).toBe('[<[ok]>]')
+	})
+
+	it.each([
+		[false, false, 'ok'],
+		[true, false, '[ok]'],
+		[false, true, '[ok]'],
+		[true, true, '[[ok]]']
+	] as const)(
+		'skips absent wrappers (inner: %s, outer: %s)',
+		async (inner, outer, expected) => {
+			const bracket = (handler: Function) => (context: unknown) =>
+				`[${handler(context)}]`
+			const optional = (enabled: boolean) => ({
+				handler: enabled ? bracket : undefined
+			})
+
+			const app = new Elysia()
+				.macro({ inner: optional, outer: optional })
+				.get('/', { inner, outer }, () => 'ok')
+
+			expect(await (await app.handle('/')).text()).toBe(expected)
+		}
+	)
+
 	it('runs lifecycle hooks around the wrapper, a macro without handler is unchanged', async () => {
 		const order: string[] = []
 
