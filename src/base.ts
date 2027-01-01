@@ -1,0 +1,8504 @@
+import Memoirist from 'memoirist'
+
+import { applyHoc, createFetchHandler } from './handler/fetch'
+import type { RouteErrorHooks } from './handler/utils'
+import {
+	chainResolver,
+	compileHandler,
+	attachSource,
+	composeRouteHook,
+	localMacroRoot,
+	releaseAnalysisCaches,
+	resolveLocalHook,
+	runIntrospect
+} from './compile/handler'
+import {
+	beginCompilerSession,
+	claimProgram,
+	endCompilerSession,
+	getReconstruct,
+	hasProgram,
+	inAotBuild,
+	isAotBuildEnv,
+	releaseProgram,
+	reportAotFailure,
+	type AotFingerprint,
+	type CompilerSession,
+	type ProgramId
+} from './compile/aot'
+import { isProduction } from './universal/is-production'
+import type {
+	WSLocalHook,
+	WSMessageHandler,
+	WSHandlerResponse,
+	WSCapability,
+	WSOptions,
+	WSOptionsEntry
+} from './ws/types'
+
+import { ListenCallback, Serve, Server } from './universal'
+import { dangerousKeys, isBun } from './constants'
+
+import {
+	buildRouteTable,
+	routeRow,
+	ROUTE_DYNAMIC,
+	ROUTE_ENCODE,
+	ROUTE_EXACT_DUPLICATE,
+	ROUTE_JIT_COLD,
+	ROUTE_LOOSE,
+	ROUTE_WS,
+	type RouteTable
+} from './route-table'
+import { BunAdapter } from './adapter/bun'
+import {
+	assign,
+	create,
+	entries,
+	freeze,
+	keys,
+	clonePlainDecorators,
+	clearFlattenChainMemo,
+	coalesceSchemas,
+	createErrorEventHandler,
+	eventProperties,
+	pluginHash,
+	getLoosePath,
+	hookToGuard,
+	hookOrigin,
+	topPath,
+	macroSource,
+	pathOf,
+	isArray,
+	isFn,
+	isHTMLBundle,
+	isNotEmpty,
+	isObject,
+	isPlainObject,
+	isRecordNumber,
+	isSingleSchema,
+	isStr,
+	isThenable,
+	joinPath,
+	list,
+	macroOrigin,
+	markSingletons,
+	mapDeriveEntry,
+	mergeDeep,
+	mergeDetail,
+	mergeResponse,
+	nullObject,
+	schemaProperties,
+	traceCapabilityRequired,
+	wsCapabilityRequired,
+	type ChainNode,
+	type Generation,
+	invalidateMacroEpoch,
+	serializeMacroSeed,
+	throwLifecycleErrors
+} from './utils'
+
+import {
+	Ref as tRef,
+	isBridgeLive,
+	snapshotHookSchemas,
+	snapshotSchema,
+	warmTypebox
+} from './type/bridge'
+
+import type { TRef, TSchema } from 'typebox'
+import type { AnySchema } from './type'
+import type { TraceHandler, TraceCapability } from './trace'
+
+import type {
+	CompiledHandler,
+	DefinitionBase,
+	ElysiaConfig,
+	EphemeralType,
+	InternalRoute,
+	MaybeArray,
+	MaybePromise,
+	MetadataBase,
+	PublicRoute,
+	RouteBase,
+	SingletonBase,
+	EventFn,
+	LocalHook,
+	AppHook,
+	AnyErrorConstructor,
+	Macro,
+	ContextAppendType,
+	Prettify,
+	EventScope,
+	InputSchema,
+	InputSchemaKey,
+	MacroToContext,
+	OptionalHandler,
+	ErrorHandler,
+	ErrorDefinitionEntry,
+	ResolveUsedRouteErrors,
+	AfterHandler,
+	BodyHandler,
+	PreValidationTransform,
+	MapResponse,
+	AfterResponseHandler,
+	PreHandler,
+	MergeSchema,
+	MergeElysiaInstances,
+	GuardLocalHook,
+	GuardDerive,
+	GuardDeriveResponse,
+	ResolveHandler,
+	JoinPath,
+	UnwrapRoute,
+	UnwrapSchema,
+	HeadersKeyCheck,
+	CreateEden,
+	UsedRoutesUnder,
+	UnionResponseStatus,
+	ParentResponse,
+	ParentInput,
+	IntersectIfObjectSchema,
+	MergeScopedSchemas,
+	InlineHandlerNonMacro,
+	InlineHandler,
+	ElysiaHandlerToResponseSchemaAmbiguous,
+	AnyLocalHook,
+	DefaultEphemeral,
+	DefaultSingleton,
+	DefaultMetadata,
+	HistoryEntry,
+	MacroToProperty,
+	MacroOptionContext,
+	ObjectMacroDefs,
+	WrapFn,
+	ExcludeElysiaResponse,
+	DeriveResponse,
+	HTTPMethod,
+	AddRoute,
+	AddWSRoute,
+	GracefulHandler,
+	HookContextSchema,
+	HookContextSingleton,
+	LocalHookReturn,
+	InstanceHookReturn,
+	CatchAllHookReturn,
+	CatchAllEntries,
+	ErrorHookStatus,
+	MacroCatchAll,
+	WithoutMacroCatch,
+	WithErrorEntries,
+	PluginHookReturn,
+	GlobalHookReturn,
+	ScopedHookReturn,
+	ScopedMapDeriveReturn,
+	GuardHookSingleton,
+	MergeMetadata,
+	IgnoresApp,
+	NotTheParent,
+	RouteHookCapture,
+	WSHookCapture,
+	HookObjectKey,
+	UnknownHookKey
+} from './types'
+import type { ElysiaStatus } from './error'
+import { internalServerErrorResponse } from './error'
+import {
+	clearContextCache,
+	type Context,
+	type LifecycleContext,
+	type ErrorContext
+} from './context'
+
+export type AnyElysia = Elysia<any, any, any, any, any, any, any, any>
+
+function fail(msg: string, cause?: unknown): never {
+	throw new Error(
+		'[Elysia] ' + msg,
+		arguments.length > 1 ? { cause } : undefined
+	)
+}
+
+const useNodesBuffer: ChainNode[] = []
+
+// Hooks each instance already has, by `ChainNode.key`. When a named plugin
+// arrives again through another plugin, `.use()` finds its hooks here and
+// doesn't run them twice. The node tells the same plugin instance from another
+// one with the same name
+const chainKeys = new WeakMap<object, Map<string, ChainNode>>()
+
+// Makes `ChainNode.key` for a named plugin: `p` is its hash, `n` counts the
+// hooks named so far, so the same plugin built twice gets the same keys
+const keyCounters = new WeakMap<object, { p: string; n: number }>()
+
+// Named plugins (by hash) whose `request` hooks each instance already has, as
+// those are installed only once per app
+const requestOrigins = new WeakMap<object, Set<number>>()
+
+// stand-ins for a sealed route's owner, which would otherwise stay in memory
+const foreignOwner = {} as AnyElysia
+const foreignScopeOwner = { '~scopeChild': true } as AnyElysia
+
+type HocOrigin =
+	| number
+	| {
+			origin?: number
+			wrap?: WrapFn<any>
+			context?: (context: Context) => unknown
+	  }
+	| undefined
+const hocOriginOf = (o: HocOrigin) => (typeof o === 'object' ? o.origin : o)
+const emptyHistory = freeze([]) as readonly HistoryEntry[]
+
+type CookieConfig = NonNullable<ElysiaConfig<any, any>['cookie']>
+
+const mergeCookieConfig = (
+	outer: CookieConfig | undefined,
+	inner: CookieConfig | undefined
+) => (outer || inner ? { ...outer, ...inner } : undefined)
+
+const routeCookieConfigs = new WeakMap<object, (CookieConfig | undefined)[]>()
+
+let mutationEpoch = 0
+const extCallbackIndexes = new WeakMap<unknown[], Set<unknown> | HocIndex>()
+
+type HocMap = Map<WrapFn<any>, HocOrigin | [Set<number>, HocOrigin[]]>
+
+interface HocIndex {
+	i: number
+	m: HocMap
+}
+
+const addHoc = (m: HocMap, fn: WrapFn<any>, reg: HocOrigin, sync?: boolean) => {
+	if (!m.has(fn)) return (m.set(fn, reg), true)
+
+	const origin = hocOriginOf(reg)
+	let cur = m.get(fn)
+	if (!isArray(cur)) {
+		if (!sync && hocOriginOf(cur) === origin) return false
+		m.set(fn, (cur = [new Set<number>(), [cur]]))
+	}
+
+	const [set, list] = cur
+	let w = 0
+	for (const x of list) {
+		const o = hocOriginOf(x)
+		if (o !== undefined) set.add(o)
+		else list[w++] = x
+	}
+	list.length = w
+
+	return origin === undefined
+		? !sync && w
+			? false
+			: (list.push(reg), true)
+		: set.has(origin)
+			? false
+			: (set.add(origin), true)
+}
+
+const hasHook = (v: unknown) => v != null && (!isArray(v) || v.length > 0)
+
+function stripDangerous(obj: Record<string, any>) {
+	for (const key of dangerousKeys) delete obj[key]
+}
+
+const duplicateMacroError = (name: string): never =>
+	fail(`Macro "${name}" can be only define once`)
+
+function hollow(added: object) {
+	for (const key in added)
+		if (key !== 'schema' && hasHook((added as any)[key])) return false
+
+	return true
+}
+
+function mergeExtCallbacks<T>(target: T[] | undefined, incoming: T[]) {
+	if (!target) return incoming.slice()
+
+	let seen = extCallbackIndexes.get(target) as Set<unknown> | undefined
+	if (!seen) extCallbackIndexes.set(target, (seen = new Set()))
+
+	for (let i = seen.size; i < target.length; i++) seen.add(target[i])
+
+	for (const fn of incoming)
+		if (!seen.has(fn)) {
+			target.push(fn)
+			seen.add(fn)
+		}
+
+	return target
+}
+
+function markStoredSingletons(table: object | undefined, source: object) {
+	if (!table) return
+
+	for (const key in source)
+		markSingletons((table as Record<string, unknown>)[key])
+}
+
+// the `~ext` tables a group child shares with its parent, see `group()`
+const sharedTables = [
+	'decorator',
+	'store',
+	'headers',
+	'models',
+	'parser'
+] as const
+
+const routerStateFields = [
+	'~map',
+	'~router',
+	'compiled',
+	'jitTable',
+	'jitRoute',
+	'~hasDynamicWS',
+	'~generation',
+	'jitColdRemaining'
+] as const
+
+const isSchemaValue = (value: unknown) => {
+	if (value == null || isStr(value)) return true
+	// A Standard Schema can also be a function.
+	if (typeof value !== 'object' && !isFn(value)) return false
+
+	return isSingleSchema(value) || isFn((value as { Check?: unknown }).Check)
+}
+
+const snapshotHook = <T extends Record<string, any> | undefined>(
+	hook: T,
+	models?: Record<string, unknown>
+): T => {
+	const snap = snapshotHookSchemas ?? getReconstruct()?.snapshotHookSchemas
+	if (snap) hook = snap(hook, models)
+	if (!isArray(hook?.tags)) return hook
+
+	// `tags` is shorthand for `detail.tags`, the only one OpenAPI reads.
+	// It stays on the hook: a macro of that name still takes it
+	return {
+		...hook,
+		detail: mergeDetail({ tags: hook.tags }, hook.detail)
+	} as T
+}
+
+const toModel = (key: string, value: AnySchema) => {
+	// TypeBox leaves these names out of a module: a route naming one would
+	// validate against `Object.prototype` members, which accept anything
+	if (dangerousKeys.has(key))
+		fail(`"${key}" can't be used as a model name`)
+
+	if ('~standard' in value) return value
+
+	const snap = snapshotSchema ?? getReconstruct()?.snapshotSchema
+	if (!snap) return value
+
+	value = snap(value, key)
+	if (snapshotSchema || getReconstruct()?.snapshotSchema) {
+		;(value as any).$id ??= key
+	}
+
+	return value
+}
+
+// Runtime hook keys plus legacy Swagger metadata.
+const hasHookKeys = (value: object) => {
+	for (const key in value)
+		if (
+			schemaProperties.has(key) ||
+			eventProperties.has(key) ||
+			key === 'detail' ||
+			key === 'tags'
+		)
+			return true
+
+	return false
+}
+
+function assertNoResolve(
+	hook: Record<string, unknown>,
+	where: string,
+	macro?: object
+) {
+	const resolve = hook.resolve
+
+	if ((isFn(resolve) || isArray(resolve)) && !(macro && 'resolve' in macro))
+		fail(`${where}: "resolve" was removed in 2.0, use "derive" instead`)
+}
+
+function assertHookShape(
+	hook: Record<string, unknown>,
+	where: string,
+	macro?: object
+) {
+	for (const key in hook) {
+		if (!schemaProperties.has(key)) continue
+
+		const value = hook[key] as Record<string, unknown>
+		if (isSchemaValue(value)) continue
+
+		if (key === 'response' && isPlainObject(value)) {
+			let isStatusMap = true
+
+			for (const status in value)
+				if (isNaN(+status) || !isSchemaValue(value[status])) {
+					isStatusMap = false
+					break
+				}
+
+			if (isStatusMap) continue
+		}
+
+		fail(
+			`${where}: "${key}" is not a schema — use t.Object({ ... })${key === 'response' ? ' or { 200: schema }' : ''}`
+		)
+	}
+
+	assertNoResolve(hook, where, macro)
+}
+
+function expandPaths(
+	path: string,
+	needsEncode: boolean,
+	registerLoose: boolean,
+	explicit: { has(path: string): boolean } | undefined
+) {
+	// Bun always percent-encodes the request target, so a path that
+	// needs encoding is only ever reachable by its encoded twin
+	const variants = [path]
+
+	if (needsEncode) {
+		const encoded = encodeURI(path)
+		if (encoded !== path) variants.push(encoded)
+	}
+
+	if (!registerLoose) return variants
+
+	const paths: string[] = []
+	for (const p of variants) {
+		paths.push(p)
+
+		const loose = getLoosePath(p)
+		if (loose !== p && !explicit?.has(loose)) paths.push(loose)
+	}
+
+	return paths
+}
+
+const mountHandler = (
+	handle: (request: Request) => MaybePromise<Response>,
+	suffixLen: number
+) =>
+	assign(
+		() => fail('unresolved mount handler'),
+		{ '~mount': { handle, suffixLen } }
+	) as any
+
+function walkSchemaSlots(
+	h: Record<string, unknown> | undefined,
+	visit: (value: unknown, slot: string) => boolean
+): boolean {
+	if (!h || typeof h !== 'object') return false
+
+	for (const key in h) {
+		if (key === 'schemas') {
+			const schemas = h[key]
+			if (isArray(schemas))
+				for (let s = 0; s < schemas.length; s++)
+					if (walkSchemaSlots(schemas[s], visit)) return true
+			continue
+		}
+
+		if (!schemaProperties.has(key)) continue
+
+		const v = h[key]
+		if (
+			key === 'response' &&
+			v &&
+			typeof v === 'object' &&
+			!isSingleSchema(v)
+		) {
+			for (const status in v)
+				if (
+					visit(
+						(v as Record<string, unknown>)[status],
+						'response ' + status
+					)
+				)
+					return true
+		} else if (visit(v, key)) return true
+	}
+
+	return false
+}
+
+const hookHasString = (
+	h: Record<string, unknown> | undefined,
+	onRef?: (ref: string, slot: string) => void
+) =>
+	walkSchemaSlots(h, (v, slot) => {
+		if (!isStr(v)) return false
+		if (!onRef) return true
+		onRef(v, slot)
+		return false
+	})
+
+// Mirror Validator.create: Standard Schema does not load TypeBox.
+const hookHasTypeBox = (
+	h: Record<string, unknown> | undefined,
+	models: Record<string, unknown> | undefined
+) =>
+	walkSchemaSlots(h, (v) => {
+		if (isStr(v)) v = models?.[v]
+		return !!v && typeof v === 'object' && ('~kind' in v || '~elyAcl' in v)
+	})
+
+function chainHasTypeBox(
+	node: ChainNode | undefined,
+	models: Record<string, unknown> | undefined,
+	seen: Set<ChainNode>,
+	// Resolve guard macros the same way as composeRouteHook.
+	resolve: ((node: ChainNode) => Partial<AppHook> | undefined) | undefined
+): boolean {
+	while (node) {
+		if (seen.has(node)) return false
+		seen.add(node)
+
+		if ('added' in node) {
+			if (
+				hookHasTypeBox(
+					(resolve ? resolve(node) : node.added) as Record<
+						string,
+						unknown
+					>,
+					models
+				)
+			)
+				return true
+
+			node = node.parent
+		} else {
+			if (chainHasTypeBox(node.combine, models, seen, resolve))
+				return true
+
+			node = node.over
+		}
+	}
+
+	return false
+}
+
+export class Elysia<
+	const in out BasePath extends string = '',
+	const in out Scope extends EventScope = 'local',
+	const in out Singleton extends SingletonBase = DefaultSingleton,
+	const in out Definitions extends DefinitionBase = {
+		typebox: {}
+		error: []
+	},
+	const in out Metadata extends MetadataBase = DefaultMetadata,
+	const in out Routes extends RouteBase = {},
+	const in out Ephemeral extends EphemeralType = DefaultEphemeral,
+	const in out Volatile extends EphemeralType = DefaultEphemeral
+> {
+	declare '~config'?: ElysiaConfig<BasePath, Scope>
+
+	'~Prefix': BasePath
+	declare '~Singleton': Singleton
+	declare '~Definitions': Definitions
+	declare '~Metadata': Metadata
+	declare '~Ephemeral': Ephemeral
+	declare '~Volatile': Volatile
+	declare '~Routes': Routes
+
+	// ! Don't tune
+	// #property always declare as inline slot, so the ctor can assign it
+	// to the inline slot and not spill into the butterfly
+	// only use # for private fields that are not accessed by any subclass, so the subclass can be monomorphic
+	// @see constructor comment for more details and test/memory/instance-footprint.test.ts
+	private ready?: Promise<void>
+	#pending = 0
+	private _error?: { error: unknown }
+
+	private hash?: number
+	// named plugins here: `true` when used directly, else the rows
+	// `[from, to, ...]` of the children that brought it
+	private childrenHash?: Map<number, true | number[]>
+
+	private scopeParent?: AnyElysia
+	private pluginMacros?: Map<string, unknown>
+	private macroBaseline?: Set<string>
+	private macroSnapshots?: Set<Map<string, unknown>>
+
+	declare '~ext'?: {
+		decorator?: Singleton['decorator']
+		store?: Singleton['store']
+		headers?: Record<string, string>
+		macro?: Macro
+		models?: Record<keyof any, AnySchema>
+		parser?: Record<string, BodyHandler<any, any>>
+		hoc?: WrapFn<any>[]
+		// plugin each `hoc` entry belongs to, by index
+		hocOrigin?: HocOrigin[]
+		setup?: GracefulHandler<any>[]
+		cleanup?: GracefulHandler<any>[]
+		cleanupEpoch?: (
+			handler: GracefulHandler<any> | GracefulHandler<any>[]
+		) => boolean
+		stop?: (
+			closeActiveConnections?: boolean,
+			failure?: { error: unknown }
+		) => Promise<void>
+		reload?: () => void
+		capability?: {
+			trace?: { provider: TraceCapability }
+			ws?: { provider: WSCapability; options?: WSOptionsEntry[] }
+		}
+	}
+
+	declare '~hookChain'?: ChainNode
+	declare '~wsConfig'?: WSOptions
+
+	private declaredRoutes?: InternalRoute[]
+	private routeSources?: (string | undefined)[]
+	declare server?: Server
+
+	// Only exists in root
+	declare private cachedGeneration?: Generation
+	declare private cachedEpoch?: number
+	declare private cachedRoutes?: PublicRoute[]
+	declare private cachedHistory?: readonly HistoryEntry[]
+
+	get history(): readonly HistoryEntry[] {
+		if (this.#cache() && this.cachedHistory !== undefined)
+			return this.cachedHistory
+
+		const declared = this.#declared()
+		if (!declared?.length) return emptyHistory
+
+		const history = freeze(
+			declared.map((route, sequence) => {
+				const source = this.routeSources?.[sequence]
+
+				return freeze({
+					sequence,
+					method: route[0],
+					path: route[1],
+					...(source === undefined ? {} : { source })
+				})
+			})
+		)
+
+		if (this.#cache(true)) this.cachedHistory = history
+
+		return history
+	}
+
+	get ['~routes'](): readonly InternalRoute[] {
+		const routes = this.#declared()
+		if (!routes?.length) return []
+
+		if (!this['~ext']?.macro && !this['~scopeChildren']) return routes
+
+		return routes.map((r) => {
+			const localHook = r[4]
+			if (!localHook) return r
+
+			const localRoot = localMacroRoot(
+				(r[7] as AnyElysia) ?? (r[3] as AnyElysia) ?? this,
+				this as unknown as AnyElysia
+			)
+			const resolved = resolveLocalHook(
+				localRoot,
+				localHook,
+				this as unknown as AnyElysia
+			)
+			if (resolved === localHook) return r
+
+			const copy = r.slice() as unknown as any[]
+			copy[4] = resolved
+			return copy as unknown as InternalRoute
+		})
+	}
+
+	['~addRoute'](route: InternalRoute, sourceIndex?: number) {
+		this.#registerRoute(
+			route,
+			undefined,
+			sourceIndex === undefined
+				? undefined
+				: routeCookieConfigs.get(this)?.[sourceIndex]
+		)
+
+		return this
+	}
+
+	private compiled?: CompiledHandler[]
+
+	private jitColdRemaining?: number
+	private jitTable?: RouteTable
+	private jitRoute?: (InternalRoute | undefined)[]
+
+	// a number is a lazy route's index, see `~dispatch`
+	declare '~router'?: Memoirist<CompiledHandler | number>
+	// a number is a lazy route's encoded index `~index`, see `~dispatch`;
+	// WS handlers are built eagerly
+	declare '~map'?: {
+		[method: string]:
+			| { [path: string]: CompiledHandler | number }
+			| undefined
+		WS?: { [path: string]: CompiledHandler }
+	}
+
+	declare '~routeTable'?: RouteTable
+
+	declare '~hasWS'?: boolean
+	declare '~hasDynamicWS'?: boolean
+	declare '~hasTrace'?: boolean
+	declare '~finalizeError'?: (
+		context: Context,
+		error: Error,
+		sign?: (set: Context['set']) => unknown,
+		// every app-level hook, as for a 404: a route that failed to compile
+		// has no hooks of its own to answer
+		wholeChain?: boolean,
+		route?: RouteErrorHooks,
+		// the route ran its hooks inline, see `createErrorHandler`
+		result?: unknown,
+		step?: 1 | 2
+	) => MaybePromise<Response>
+	get ['~programId'](): ProgramId {
+		return this
+	}
+	declare '~aotFingerprint'?: AotFingerprint
+	declare '~compilerSession'?: CompilerSession
+
+	declare '~generation'?: Generation
+
+	declare '~scopeChild'?: boolean
+	declare '~scopeChildren'?: boolean
+
+	// `group()` marks its child here: the adapter's setup runs in the constructor
+	// eslint-disable-next-line sonarjs/public-static-readonly -- private, written per group child
+	static #nextScopeChild: true | undefined
+
+	constructor(config?: ElysiaConfig<BasePath, Scope>) {
+		/**
+		 * ! Don't tune
+		 *
+		 * Interesting JSC internal: These `= undefined` shouldn't be removed
+		 *
+		 * Inline slots live inside the object cell, so JSC must pick their
+		 * count at allocation before any initializer runs
+		 *
+		 * Its only signal is counting `this.x =` in the ctor body;
+		 * class-field initializers compile into a separate hidden function
+		 * the guess never sees
+		 *
+		 * The cell can't grow afterwards, so once inline slots run out every
+		 * later property spills into the butterfly, and capacity is by n^2
+		 *
+		 * Fields run first before ctor (here), so they take the inline slots
+		 * these assignments reserve
+		 *
+		 * Don't omitted field either for monomorphic access
+		 *
+		 * @see test/memory/instance-footprint.test.ts
+		 * Est. overflow 37 -> 21 = butterfly 64 -> 32 slots = 738B -> 450B;
+		 * reusing the app as its program identity brings the current cell to ~386B.
+		 **/
+		// read before any store: a throwing prototype setter can't leak it to the next instance
+		const scopeChild = Elysia.#nextScopeChild
+		Elysia.#nextScopeChild = undefined
+		this['~config'] = config
+		this['~ext'] = undefined
+		this['~hookChain'] = undefined
+		this['~wsConfig'] = undefined
+		this.server = undefined
+		this['~router'] = undefined
+		this['~map'] = undefined
+		this['~routeTable'] = undefined
+		this['~hasWS'] = undefined
+		this['~hasDynamicWS'] = undefined
+		this['~hasTrace'] = undefined
+		this['~finalizeError'] = undefined
+		this['~aotFingerprint'] = undefined
+		this['~compilerSession'] = undefined
+		this['~generation'] = undefined
+		this['~scopeChild'] = scopeChild
+		this['~scopeChildren'] = undefined
+
+		if (config) {
+			const { prefix, name, seed, adapter, detail, tags } = config
+
+			this['~Prefix'] = (
+				prefix
+					? prefix.charCodeAt(0) === 47
+						? prefix
+						: `/${prefix}`
+					: undefined
+			) as BasePath
+
+			// name and seed as one unambiguous key ('a_1' is not 'a' + 1, a
+			// falsy seed is a seed, as in Elysia 1)
+			if (name)
+				this.hash = pluginHash(
+					JSON.stringify(
+						seed === undefined ? [name] : [name, seed],
+						serializeMacroSeed
+					)
+				)
+
+			if (adapter?.setup) this.#useFn(adapter.setup)
+
+			// a local guard before every route: a guard or the route itself
+			// overrides it, and it stays on the routes once the app seals
+			if (detail || tags) {
+				this.#pushHook(
+					{
+						detail: tags ? { ...detail, tags } : detail
+					} as Partial<AppHook>,
+					'local'
+				)
+				;(
+					this['~hookChain'] as unknown as ChainNode & {
+						pinned?: true
+					}
+				).pinned = true
+			}
+		} else this['~Prefix'] = undefined as any
+	}
+
+	/**
+	 * Every registered route with its merged hooks.
+	 * Development shares a frozen cache.
+	 * Production rebuilds the list on every read
+	 * so its metadata can be released after startup.
+	 */
+	get routes() {
+		if (this.#cache() && this.cachedRoutes !== undefined)
+			return this.cachedRoutes
+
+		const declared = this['~routes']
+		if (!declared.length) return []
+
+		const routes = declared.map((route, index) => {
+			const merged: any = composeRouteHook(
+				route[3] as any,
+				route[4] as any,
+				route[5] as any,
+				route[6] as any,
+				this as any,
+				route[7] as any
+			)
+			runIntrospect(merged)
+			if (merged)
+				attachSource(
+					merged,
+					this as any,
+					route,
+					this.declaredRoutes
+						? this.declaredRoutes[index]?.[4]
+						: route[4]
+				)
+
+			if (merged?.schemas?.length)
+				for (const entry of merged.schemas as any[])
+					if (entry?.response)
+						merged.response = mergeResponse(
+							merged.response,
+							entry.response
+						)
+
+			// a status map may be shared with other routes
+			if (merged?.response)
+				merged.response = isRecordNumber(merged.response)
+					? { ...merged.response }
+					: { 200: merged.response }
+
+			return {
+				method: route[0],
+				path: route[1],
+				handler: route[2],
+				hooks: merged
+			} as PublicRoute
+		})
+
+		if (!isProduction() && this.#cache(true)) {
+			// Later readers share this array.
+			freeze(routes)
+			this.cachedRoutes = routes
+		}
+
+		return routes
+	}
+
+	/**
+	 * ### decorate
+	 * Define custom property to `Context` accessible for all handler.
+	 *
+	 * ---
+	 * @example
+	 * ```typescript
+	 * new Elysia()
+	 *     .decorate('getDate', () => Date.now())
+	 *     .get('/', ({ getDate }) => getDate())
+	 * ```
+	 */
+	decorate<const Name extends string, Value>(
+		name: Name,
+		value: Value
+	): Elysia<
+		BasePath,
+		Scope,
+		{
+			decorator: Prettify<Singleton['decorator'] & { [k in Name]: Value }>
+			store: Singleton['store']
+			derive: Singleton['derive']
+		},
+		Definitions,
+		Metadata,
+		Routes,
+		Ephemeral,
+		Volatile
+	>
+
+	decorate<NewDecorators extends Record<string, unknown>>(
+		decorators: NewDecorators
+	): Elysia<
+		BasePath,
+		Scope,
+		{
+			decorator: Prettify<Singleton['decorator'] & NewDecorators>
+			store: Singleton['store']
+			derive: Singleton['derive']
+		},
+		Definitions,
+		Metadata,
+		Routes,
+		Ephemeral,
+		Volatile
+	>
+
+	decorate<NewDecorators extends Record<string, unknown>>(
+		mapper: (decorators: Singleton['decorator']) => NewDecorators
+	): Elysia<
+		BasePath,
+		Scope,
+		{
+			decorator: NewDecorators
+			store: Singleton['store']
+			derive: Singleton['derive']
+		},
+		Definitions,
+		Metadata,
+		Routes,
+		Ephemeral,
+		Volatile
+	>
+
+	decorate<const Name extends string, Value>(
+		type: 'append',
+		name: Name,
+		value: Value
+	): Elysia<
+		BasePath,
+		Scope,
+		{
+			decorator: Prettify<Singleton['decorator'] & { [k in Name]: Value }>
+			store: Singleton['store']
+			derive: Singleton['derive']
+		},
+		Definitions,
+		Metadata,
+		Routes,
+		Ephemeral,
+		Volatile
+	>
+
+	decorate<const Name extends string, Value>(
+		type: 'override',
+		name: Name,
+		value: Value
+	): Elysia<
+		BasePath,
+		Scope,
+		{
+			decorator: Prettify<
+				Omit<Singleton['decorator'], Name> & { [k in Name]: Value }
+			>
+			store: Singleton['store']
+			derive: Singleton['derive']
+		},
+		Definitions,
+		Metadata,
+		Routes,
+		Ephemeral,
+		Volatile
+	>
+
+	decorate<NewDecorators extends Record<string, unknown>>(
+		type: 'append',
+		decorators: NewDecorators
+	): Elysia<
+		BasePath,
+		Scope,
+		{
+			decorator: Prettify<Singleton['decorator'] & NewDecorators>
+			store: Singleton['store']
+			derive: Singleton['derive']
+		},
+		Definitions,
+		Metadata,
+		Routes,
+		Ephemeral,
+		Volatile
+	>
+
+	decorate<NewDecorators extends Record<string, unknown>>(
+		type: 'override',
+		decorators: NewDecorators
+	): Elysia<
+		BasePath,
+		Scope,
+		{
+			decorator: Prettify<
+				Omit<Singleton['decorator'], keyof NewDecorators> &
+					NewDecorators
+			>
+			store: Singleton['store']
+			derive: Singleton['derive']
+		},
+		Definitions,
+		Metadata,
+		Routes,
+		Ephemeral,
+		Volatile
+	>
+
+	decorate(
+		typeOrNameOrDecorators:
+			| ContextAppendType
+			| string
+			| Record<string, unknown>
+			| Function,
+		nameOrDecorators?: unknown,
+		value?: unknown
+	): AnyElysia {
+		return this.#setField(
+			'decorator',
+			arguments.length,
+			typeOrNameOrDecorators,
+			nameOrDecorators,
+			value
+		)
+	}
+
+	#setField(
+		field: 'decorator' | 'store',
+		argCount: number,
+		typeOrName: unknown,
+		nameOrValue: unknown,
+		value: unknown
+	): this {
+		let as: ContextAppendType = 'append'
+		let name = ''
+
+		switch (argCount) {
+			case 1:
+				value = typeOrName
+				break
+
+			case 2:
+				if (typeOrName === 'append' || typeOrName === 'override')
+					as = typeOrName
+				else name = typeOrName as string
+
+				value = nameOrValue
+				break
+
+			case 3:
+				as = typeOrName as ContextAppendType
+				name = nameOrValue as string
+				break
+
+			default:
+				return this
+		}
+
+		this.#assertTableMutable(field === 'store' ? 'state' : 'decorate')
+		if (dangerousKeys.has(name)) return this
+
+		const ext = this.#ext
+		// whether #table starts the table, rather than share a parent's
+		let fresh = true
+		for (
+			let app: AnyElysia | undefined = this as AnyElysia;
+			fresh && app;
+			app = app.scopeParent
+		)
+			fresh = !app['~ext']?.[field]
+
+		const override = as === 'override'
+		const target = this.#table(field)
+
+		switch (typeof value) {
+			case 'object':
+				if (!value) {
+					// null under a name is a value like any other
+					if (name && (override || !(name in target)))
+						target[name] = value
+
+					return this
+				}
+
+				if (name) {
+					const existing = target[name]
+
+					// an instance is replaced or kept whole: a plain object may
+					// only add keys to it
+					if (
+						(override ? isPlainObject : isObject)(existing) &&
+						isPlainObject(value)
+					)
+						target[name] = mergeDeep(
+							existing as any,
+							value,
+							undefined,
+							override
+						)
+					else if (
+						override ||
+						!isObject(existing) ||
+						!isObject(value)
+					)
+						target[name] = value
+
+					markSingletons(target[name])
+
+					return this
+				}
+
+				if (fresh) {
+					assign(target, value)
+					stripDangerous(target)
+				} else
+					ext[field] = mergeDeep(
+						target,
+						value as any,
+						undefined,
+						override
+					)
+
+				markStoredSingletons(ext[field], value)
+
+				return this
+
+			case 'function':
+				if (!name) {
+					const table = (value as Function)(target)
+					// the result becomes the table, held to the same rule
+					if (table && typeof table === 'object')
+						stripDangerous(table)
+
+					ext[field] = table
+
+					markStoredSingletons(ext[field], ext[field] as object)
+					return this
+				}
+			// fallthrough
+			default:
+				if (override || !(name in target)) {
+					target[name] = value
+					if (isFn(value)) markSingletons(value)
+				}
+
+				return this
+		}
+	}
+
+	/**
+	 * ### state
+	 * Assign global mutable state accessible for all handler.
+	 *
+	 * ---
+	 * @example
+	 * ```typescript
+	 * new Elysia()
+	 *     .state('counter', 0)
+	 *     .get('/', ({ store }) => ++store.counter)
+	 * ```
+	 */
+	state<const Name extends string | number | symbol, Value>(
+		name: Name,
+		value: Value
+	): Elysia<
+		BasePath,
+		Scope,
+		{
+			decorator: Singleton['decorator']
+			store: Prettify<Singleton['store'] & { [k in Name]: Value }>
+			derive: Singleton['derive']
+		},
+		Definitions,
+		Metadata,
+		Routes,
+		Ephemeral,
+		Volatile
+	>
+
+	state<NewStore extends Record<string, unknown>>(
+		store: NewStore
+	): Elysia<
+		BasePath,
+		Scope,
+		{
+			decorator: Singleton['decorator']
+			store: Prettify<Singleton['store'] & NewStore>
+			derive: Singleton['derive']
+		},
+		Definitions,
+		Metadata,
+		Routes,
+		Ephemeral,
+		Volatile
+	>
+
+	state<NewStore extends Record<string, unknown>>(
+		mapper: (store: Singleton['store']) => NewStore
+	): Elysia<
+		BasePath,
+		Scope,
+		{
+			decorator: Singleton['decorator']
+			store: NewStore
+			derive: Singleton['derive']
+		},
+		Definitions,
+		Metadata,
+		Routes,
+		Ephemeral,
+		Volatile
+	>
+
+	state<const Name extends string | number | symbol, Value>(
+		type: 'append',
+		name: Name,
+		value: Value
+	): Elysia<
+		BasePath,
+		Scope,
+		{
+			decorator: Singleton['decorator']
+			store: Prettify<Singleton['store'] & { [k in Name]: Value }>
+			derive: Singleton['derive']
+		},
+		Definitions,
+		Metadata,
+		Routes,
+		Ephemeral,
+		Volatile
+	>
+
+	state<const Name extends string | number | symbol, Value>(
+		type: 'override',
+		name: Name,
+		value: Value
+	): Elysia<
+		BasePath,
+		Scope,
+		{
+			decorator: Singleton['decorator']
+			store: Prettify<
+				Omit<Singleton['store'], Name> & { [k in Name]: Value }
+			>
+			derive: Singleton['derive']
+		},
+		Definitions,
+		Metadata,
+		Routes,
+		Ephemeral,
+		Volatile
+	>
+
+	state<NewStore extends Record<string, unknown>>(
+		type: 'append',
+		store: NewStore
+	): Elysia<
+		BasePath,
+		Scope,
+		{
+			decorator: Singleton['decorator']
+			store: Prettify<Singleton['store'] & NewStore>
+			derive: Singleton['derive']
+		},
+		Definitions,
+		Metadata,
+		Routes,
+		Ephemeral,
+		Volatile
+	>
+
+	state<NewStore extends Record<string, unknown>>(
+		type: 'override',
+		store: NewStore
+	): Elysia<
+		BasePath,
+		Scope,
+		{
+			decorator: Singleton['decorator']
+			store: Prettify<Omit<Singleton['store'], keyof NewStore> & NewStore>
+			derive: Singleton['derive']
+		},
+		Definitions,
+		Metadata,
+		Routes,
+		Ephemeral,
+		Volatile
+	>
+
+	state(
+		typeOrNameOrStore:
+			| ContextAppendType
+			| string
+			| Record<string, unknown>
+			| Function,
+		nameOrStore?: unknown,
+		value?: unknown
+	): AnyElysia {
+		return this.#setField(
+			'store',
+			arguments.length,
+			typeOrNameOrStore,
+			nameOrStore,
+			value
+		)
+	}
+
+	headers(headers: Record<string, string>) {
+		this.#assertTableMutable('headers')
+		assign(this.#table('headers'), headers)
+
+		return this
+	}
+
+	#on(type: keyof AppHook, scopeOrFn: any, fn?: any): this {
+		this.#assertMutable(type)
+
+		const hasScope = !!fn || type === 'request'
+		const scope = (hasScope ? scopeOrFn : undefined) ?? this['~config']?.as
+		if (scope && typeof scope === 'object')
+			fail('{ as: scope } was removed in 2.0; use a scope literal')
+
+		const added: Partial<AppHook> = nullObject()
+		;(added as any)[type] = hasScope ? fn : scopeOrFn
+		hookOrigin.set(added, true)
+
+		if (type === 'trace') this['~hasTrace'] = true
+
+		this.#pushChainNode(added, scope)
+
+		return this
+	}
+
+	#pushChainNode(
+		added: Partial<AppHook>,
+		scope: EventScope | undefined,
+		// set for a propagated copy of `registration`, from `owner`'s chain
+		registration?: ChainNode,
+		origin?: number,
+		owner?: object,
+		key?: string,
+		// a copy whose key is on this chain already, see `#propagateHooks`
+		dup?: true
+	) {
+		const parent = this['~hookChain']
+		const refs =
+			(parent !== undefined && parent.refs) ||
+			hookHasString(added as Record<string, unknown>)
+
+		// an own exported registration is named here; a `local` one once
+		// `.as()` exports it, a copy by `#propagateHooks`
+		if (
+			!registration &&
+			(scope === 'plugin' || scope === 'global') &&
+			!hollow(added)
+		)
+			key = this.#nameRegistration()
+		// set on the shadowing node and every later one, like `refs`
+		if ((parent as { dup?: true } | undefined)?.dup) dup = true
+
+		const node: ChainNode = {
+			added,
+			parent,
+			refs,
+			scope,
+			owner: registration
+				? owner
+				: this['~scopeChild']
+					? this
+					: undefined,
+			origin: registration ? origin : this.hash,
+			key
+		}
+		if (registration) {
+			node.propagated = true
+			node.registration = registration
+		}
+
+		// on this chain already: the earlier occurrence is shadowed (see
+		// `flattenChain`), and the compact lane can't tell, so it opts out.
+		// Set only then: most nodes never carry the slot
+		if (
+			dup ||
+			(!registration && key !== undefined && this.#holdKey(key, node))
+		)
+			(node as { dup?: true }).dup = true
+
+		this['~hookChain'] = node
+	}
+
+	/** Record `key` on this chain; true if it already was */
+	#holdKey(key: string, registration: ChainNode): true | undefined {
+		let keys = chainKeys.get(this)
+		if (!keys) chainKeys.set(this, (keys = new Map()))
+		if (keys.has(key)) return true
+		keys.set(key, registration)
+	}
+
+	/**
+	 * Key of the next registration this named instance exports first: its
+	 * n-th one, so same-name instances built alike agree, whoever consumes
+	 * them and when (see `ChainNode.key`)
+	 */
+	#nameRegistration() {
+		if (this.hash === undefined) return
+
+		let counter = keyCounters.get(this)
+		if (!counter)
+			keyCounters.set(
+				this,
+				(counter = { p: this.hash.toString(36) + ':', n: 0 })
+			)
+
+		// joined, not `+`: a flat string, not a rope resolved on first lookup
+		return [counter.p, counter.n++].join('')
+	}
+
+	onRequest(fn: MaybeArray<PreHandler<{}, Singleton>>): this
+	onRequest(fn?: any): this {
+		return this.#on('request', 'global', fn)
+	}
+
+	onParse(
+		fn: MaybeArray<
+			BodyHandler<
+				MergeSchema<{}, {}, BasePath>,
+				HookContextSingleton<Singleton, Ephemeral, Volatile>
+			>
+		>
+	): this
+	onParse(name: string): this
+	onParse<const HookScope extends EventScope>(
+		scope: HookScope,
+		fn: MaybeArray<
+			BodyHandler<
+				MergeSchema<{}, {}, BasePath>,
+				HookContextSingleton<Singleton, Ephemeral, Volatile>,
+				undefined,
+				HookScope
+			>
+		>
+	): this
+	onParse(scopeOrFnOrName: any, fn?: any): this {
+		// bind a name this instance already knows now, before absorption merges
+		// it into the root table where the last plugin wins; unknown names stay
+		// strings and resolve at compile time (parser may be registered later)
+		if (fn === undefined && isStr(scopeOrFnOrName))
+			scopeOrFnOrName =
+				this['~ext']?.parser?.[scopeOrFnOrName] ?? scopeOrFnOrName
+
+		return this.#on('parse', scopeOrFnOrName, fn)
+	}
+
+	parser<const Name extends string>(
+		name: Name,
+		fn: BodyHandler<
+			MergeSchema<
+				Volatile['schema'],
+				MergeSchema<Ephemeral['schema'], Metadata['schema']>,
+				BasePath
+			> &
+				Metadata['schemas'] &
+				Ephemeral['schemas'] &
+				Volatile['schemas'],
+			Singleton & {
+				derive: Ephemeral['derive'] & Volatile['derive']
+			}
+		>
+	): Elysia<
+		BasePath,
+		Scope,
+		Singleton,
+		Definitions,
+		{
+			schema: Metadata['schema']
+			schemas: Metadata['schemas']
+			macro: Metadata['macro']
+			macroFn: Metadata['macroFn']
+			// register the name so route-level `parse: '<name>'` typechecks
+			parser: Metadata['parser'] & {
+				[name in Name]: BodyHandler<any, any>
+			}
+			response: Metadata['response']
+		},
+		Routes,
+		Ephemeral,
+		Volatile
+	> {
+		this.#assertTableMutable('parser')
+		const parsers = this.#table('parser')
+		parsers[name] = fn
+
+		return this as any
+	}
+
+	/**
+	 * ### onStart | Life cycle event
+	 * Called after server is ready for serving
+	 *
+	 * ---
+	 * @example
+	 * ```typescript
+	 * new Elysia()
+	 *     .onStart(({ server }) => {
+	 *         console.log(`Running at ${server?.url}`)
+	 *     })
+	 *     .listen(3000)
+	 * ```
+	 */
+	onStart(handler: MaybeArray<GracefulHandler<this>>): this {
+		this.#assertMutable('onStart')
+		;(this.#ext.setup ??= []).push(...list(handler))
+
+		return this
+	}
+
+	onTransform(
+		fn: MaybeArray<
+			PreValidationTransform<
+				MergeSchema<{}, {}, BasePath>,
+				HookContextSingleton<Singleton, Ephemeral, Volatile>
+			>
+		>
+	): this
+	onTransform<const HookScope extends EventScope>(
+		scope: HookScope,
+		fn: MaybeArray<
+			PreValidationTransform<
+				MergeSchema<{}, {}, BasePath>,
+				HookContextSingleton<Singleton, Ephemeral, Volatile>,
+				undefined,
+				HookScope
+			>
+		>
+	): this
+	onTransform(scopeOrFn: any, fn?: any): this {
+		return this.#on('transform', scopeOrFn, fn)
+	}
+
+	onBeforeHandle<
+		const Handler extends MaybeArray<
+			OptionalHandler<
+				HookContextSchema<Metadata, Ephemeral, Volatile, BasePath>,
+				HookContextSingleton<Singleton, Ephemeral, Volatile>,
+				undefined,
+				Scope
+			>
+		>
+	>(
+		fn: Handler
+	): InstanceHookReturn<
+		Scope,
+		BasePath,
+		Singleton,
+		Definitions,
+		Metadata,
+		Routes,
+		Ephemeral,
+		Volatile,
+		ElysiaHandlerToResponseSchemaAmbiguous<Handler>
+	>
+
+	onBeforeHandle<
+		const Handler extends MaybeArray<
+			OptionalHandler<
+				HookContextSchema<Metadata, Ephemeral, Volatile, BasePath>,
+				HookContextSingleton<Singleton, Ephemeral, Volatile>
+			>
+		>
+	>(
+		scope: 'local',
+		fn: Handler
+	): LocalHookReturn<
+		BasePath,
+		Scope,
+		Singleton,
+		Definitions,
+		Metadata,
+		Routes,
+		Ephemeral,
+		Volatile,
+		ElysiaHandlerToResponseSchemaAmbiguous<Handler>
+	>
+
+	onBeforeHandle<
+		const Handler extends MaybeArray<
+			OptionalHandler<
+				HookContextSchema<Metadata, Ephemeral, Volatile, BasePath>,
+				HookContextSingleton<Singleton, Ephemeral, Volatile>,
+				undefined,
+				'plugin'
+			>
+		>
+	>(
+		scope: 'plugin',
+		fn: Handler
+	): PluginHookReturn<
+		BasePath,
+		Scope,
+		Singleton,
+		Definitions,
+		Metadata,
+		Routes,
+		Ephemeral,
+		Volatile,
+		ElysiaHandlerToResponseSchemaAmbiguous<Handler>
+	>
+
+	onBeforeHandle<
+		const Handler extends MaybeArray<
+			OptionalHandler<
+				HookContextSchema<Metadata, Ephemeral, Volatile, BasePath>,
+				HookContextSingleton<Singleton, Ephemeral, Volatile>,
+				undefined,
+				'global'
+			>
+		>
+	>(
+		scope: 'global',
+		fn: Handler
+	): GlobalHookReturn<
+		BasePath,
+		Scope,
+		Singleton,
+		Definitions,
+		Metadata,
+		Routes,
+		Ephemeral,
+		Volatile,
+		ElysiaHandlerToResponseSchemaAmbiguous<Handler>
+	>
+
+	onBeforeHandle<
+		const HookScope extends EventScope,
+		const Handler extends MaybeArray<
+			OptionalHandler<
+				HookContextSchema<Metadata, Ephemeral, Volatile, BasePath>,
+				HookContextSingleton<Singleton, Ephemeral, Volatile>,
+				undefined,
+				HookScope
+			>
+		>
+	>(
+		scope: HookScope,
+		fn: Handler
+	): ScopedHookReturn<
+		HookScope,
+		BasePath,
+		Scope,
+		Singleton,
+		Definitions,
+		Metadata,
+		Routes,
+		Ephemeral,
+		Volatile,
+		ElysiaHandlerToResponseSchemaAmbiguous<Handler>
+	>
+
+	onBeforeHandle(scopeOrFn: any, fn?: any): any {
+		return this.#on('beforeHandle', scopeOrFn, fn)
+	}
+
+	derive<
+		const Derivative extends
+			| Record<string, unknown>
+			| ElysiaStatus<any, any, any>
+			| Error
+			| void
+	>(
+		transform: (
+			context: [Scope] extends ['local']
+				? Context<
+						HookContextSchema<
+							Metadata,
+							Ephemeral,
+							Volatile,
+							BasePath
+						>,
+						HookContextSingleton<Singleton, Ephemeral, Volatile>
+					>
+				: LifecycleContext<
+						HookContextSchema<
+							Metadata,
+							Ephemeral,
+							Volatile,
+							BasePath
+						>,
+						HookContextSingleton<Singleton, Ephemeral, Volatile>,
+						undefined,
+						Scope
+					>
+		) => MaybePromise<Derivative>
+	): InstanceHookReturn<
+		Scope,
+		BasePath,
+		Singleton,
+		Definitions,
+		Metadata,
+		Routes,
+		Ephemeral,
+		Volatile,
+		DeriveResponse<Derivative>,
+		ExcludeElysiaResponse<Derivative>
+	>
+
+	derive<
+		const Derivative extends
+			| Record<string, unknown>
+			| ElysiaStatus<any, any, any>
+			| Error
+			| void
+	>(
+		scope: 'local',
+		transform: (
+			context: Context<
+				HookContextSchema<Metadata, Ephemeral, Volatile, BasePath>,
+				HookContextSingleton<Singleton, Ephemeral, Volatile>
+			>
+		) => MaybePromise<Derivative>
+	): LocalHookReturn<
+		BasePath,
+		Scope,
+		Singleton,
+		Definitions,
+		Metadata,
+		Routes,
+		Ephemeral,
+		Volatile,
+		DeriveResponse<Derivative>,
+		ExcludeElysiaResponse<Derivative>
+	>
+
+	// Scoped (`'plugin'`): accumulate into the Ephemeral derive channel.
+	derive<
+		const Derivative extends
+			| Record<string, unknown>
+			| ElysiaStatus<any, any, any>
+			| Error
+			| void
+	>(
+		scope: 'plugin',
+		transform: (
+			context: LifecycleContext<
+				HookContextSchema<Metadata, Ephemeral, Volatile, BasePath>,
+				HookContextSingleton<Singleton, Ephemeral, Volatile>,
+				undefined,
+				'plugin'
+			>
+		) => MaybePromise<Derivative>
+	): PluginHookReturn<
+		BasePath,
+		Scope,
+		Singleton,
+		Definitions,
+		Metadata,
+		Routes,
+		Ephemeral,
+		Volatile,
+		DeriveResponse<Derivative>,
+		ExcludeElysiaResponse<Derivative>
+	>
+
+	derive<
+		const Derivative extends
+			| Record<string, unknown>
+			| ElysiaStatus<any, any, any>
+			| Error
+			| void
+	>(
+		scope: 'global',
+		transform: (
+			context: LifecycleContext<
+				HookContextSchema<Metadata, Ephemeral, Volatile, BasePath>,
+				HookContextSingleton<Singleton, Ephemeral, Volatile>,
+				undefined,
+				'global'
+			>
+		) => MaybePromise<Derivative>
+	): GlobalHookReturn<
+		BasePath,
+		Scope,
+		Singleton,
+		Definitions,
+		Metadata,
+		Routes,
+		Ephemeral,
+		Volatile,
+		DeriveResponse<Derivative>,
+		ExcludeElysiaResponse<Derivative>
+	>
+
+	derive<
+		const HookScope extends EventScope,
+		const Derivative extends
+			| Record<string, unknown>
+			| ElysiaStatus<any, any, any>
+			| Error
+			| void
+	>(
+		scope: HookScope,
+		transform: (
+			context: LifecycleContext<
+				HookContextSchema<Metadata, Ephemeral, Volatile, BasePath>,
+				HookContextSingleton<Singleton, Ephemeral, Volatile>,
+				undefined,
+				HookScope
+			>
+		) => MaybePromise<Derivative>
+	): ScopedHookReturn<
+		HookScope,
+		BasePath,
+		Scope,
+		Singleton,
+		Definitions,
+		Metadata,
+		Routes,
+		Ephemeral,
+		Volatile,
+		DeriveResponse<Derivative>,
+		ExcludeElysiaResponse<Derivative>
+	>
+
+	derive(scopeOrFn: EventScope | Function, fn?: Function): any {
+		return this.#derive(scopeOrFn, fn)
+	}
+
+	#derive(
+		scopeOrFn: EventScope | Function,
+		fn: Function | undefined,
+		map?: (fn: Function) => unknown
+	): this {
+		this.#on('beforeHandle', scopeOrFn, fn)
+
+		const items = list(fn ?? scopeOrFn)
+		;(this['~hookChain'] as { added: any }).added['~deriveEntries'] = map
+			? items.map(map)
+			: items.slice()
+
+		return this
+	}
+
+	mapDerive<
+		const Derivative extends
+			| Record<string, unknown>
+			| ElysiaStatus<any, any, any>
+			| Error
+			| void
+	>(
+		transform: (
+			context: Context<
+				HookContextSchema<Metadata, Ephemeral, Volatile, BasePath>,
+				HookContextSingleton<Singleton, Ephemeral, Volatile>
+			>
+		) => MaybePromise<Derivative>
+	): Elysia<
+		BasePath,
+		Scope,
+		Singleton,
+		Definitions,
+		Metadata,
+		Routes,
+		Ephemeral,
+		{
+			derive: ExcludeElysiaResponse<Derivative>
+			schema: Volatile['schema']
+			schemas: Volatile['schemas']
+			response: UnionResponseStatus<
+				Volatile['response'],
+				DeriveResponse<Derivative>
+			>
+			error: Volatile['error']
+		}
+	>
+
+	mapDerive<
+		const Derivative extends
+			| Record<string, unknown>
+			| ElysiaStatus<any, any, any>
+			| Error
+			| void
+	>(
+		scope: 'local',
+		transform: (
+			context: Context<
+				HookContextSchema<Metadata, Ephemeral, Volatile, BasePath>,
+				HookContextSingleton<Singleton, Ephemeral, Volatile>
+			>
+		) => MaybePromise<Derivative>
+	): Elysia<
+		BasePath,
+		Scope,
+		Singleton,
+		Definitions,
+		Metadata,
+		Routes,
+		Ephemeral,
+		{
+			derive: ExcludeElysiaResponse<Derivative>
+			schema: Volatile['schema']
+			schemas: Volatile['schemas']
+			response: UnionResponseStatus<
+				Volatile['response'],
+				DeriveResponse<Derivative>
+			>
+			error: Volatile['error']
+		}
+	>
+
+	mapDerive<
+		const Derivative extends
+			| Record<string, unknown>
+			| ElysiaStatus<any, any, any>
+			| Error
+			| void
+	>(
+		scope: 'plugin',
+		transform: (
+			context: LifecycleContext<
+				HookContextSchema<Metadata, Ephemeral, Volatile, BasePath>,
+				HookContextSingleton<Singleton, Ephemeral, Volatile>,
+				undefined,
+				'plugin'
+			>
+		) => MaybePromise<Derivative>
+	): Elysia<
+		BasePath,
+		Scope,
+		Singleton,
+		Definitions,
+		Metadata,
+		Routes,
+		{
+			derive: ExcludeElysiaResponse<Derivative>
+			schema: Ephemeral['schema']
+			schemas: Ephemeral['schemas']
+			response: UnionResponseStatus<
+				Ephemeral['response'],
+				DeriveResponse<Derivative>
+			>
+			error: Ephemeral['error']
+		},
+		Volatile
+	>
+
+	mapDerive<
+		const Derivative extends
+			| Record<string, unknown>
+			| ElysiaStatus<any, any, any>
+			| Error
+			| void
+	>(
+		scope: 'global',
+		transform: (
+			context: LifecycleContext<
+				HookContextSchema<Metadata, Ephemeral, Volatile, BasePath>,
+				HookContextSingleton<Singleton, Ephemeral, Volatile>,
+				undefined,
+				'global'
+			>
+		) => MaybePromise<Derivative>
+	): Elysia<
+		BasePath,
+		Scope,
+		{
+			decorator: Singleton['decorator']
+			store: Singleton['store']
+			derive: ExcludeElysiaResponse<Derivative>
+		},
+		Definitions,
+		{
+			schema: Metadata['schema']
+			schemas: Metadata['schemas']
+			macro: Metadata['macro']
+			macroFn: Metadata['macroFn']
+			parser: Metadata['parser']
+			response: UnionResponseStatus<
+				Metadata['response'],
+				DeriveResponse<Derivative>
+			>
+		},
+		Routes,
+		Ephemeral,
+		Volatile
+	>
+
+	mapDerive<
+		const HookScope extends EventScope,
+		const Derivative extends
+			| Record<string, unknown>
+			| ElysiaStatus<any, any, any>
+			| Error
+			| void
+	>(
+		scope: HookScope,
+		transform: (
+			context: LifecycleContext<
+				HookContextSchema<Metadata, Ephemeral, Volatile, BasePath>,
+				HookContextSingleton<Singleton, Ephemeral, Volatile>,
+				undefined,
+				HookScope
+			>
+		) => MaybePromise<Derivative>
+	): ScopedMapDeriveReturn<
+		HookScope,
+		BasePath,
+		Scope,
+		Singleton,
+		Definitions,
+		Metadata,
+		Routes,
+		Ephemeral,
+		Volatile,
+		DeriveResponse<Derivative>,
+		ExcludeElysiaResponse<Derivative>
+	>
+
+	mapDerive(scopeOrFn: EventScope | Function, fn?: Function): any {
+		return this.#derive(scopeOrFn, fn, mapDeriveEntry)
+	}
+
+	onAfterHandle<
+		const Handler extends MaybeArray<
+			AfterHandler<
+				HookContextSchema<Metadata, Ephemeral, Volatile, BasePath>,
+				HookContextSingleton<Singleton, Ephemeral, Volatile>,
+				undefined,
+				Scope
+			>
+		>
+	>(
+		fn: Handler
+	): InstanceHookReturn<
+		Scope,
+		BasePath,
+		Singleton,
+		Definitions,
+		Metadata,
+		Routes,
+		Ephemeral,
+		Volatile,
+		ElysiaHandlerToResponseSchemaAmbiguous<Handler>
+	>
+
+	onAfterHandle<
+		const Handler extends MaybeArray<
+			AfterHandler<
+				HookContextSchema<Metadata, Ephemeral, Volatile, BasePath>,
+				HookContextSingleton<Singleton, Ephemeral, Volatile>
+			>
+		>
+	>(
+		scope: 'local',
+		fn: Handler
+	): LocalHookReturn<
+		BasePath,
+		Scope,
+		Singleton,
+		Definitions,
+		Metadata,
+		Routes,
+		Ephemeral,
+		Volatile,
+		ElysiaHandlerToResponseSchemaAmbiguous<Handler>
+	>
+
+	onAfterHandle<
+		const Handler extends MaybeArray<
+			AfterHandler<
+				HookContextSchema<Metadata, Ephemeral, Volatile, BasePath>,
+				HookContextSingleton<Singleton, Ephemeral, Volatile>,
+				undefined,
+				'plugin'
+			>
+		>
+	>(
+		scope: 'plugin',
+		fn: Handler
+	): PluginHookReturn<
+		BasePath,
+		Scope,
+		Singleton,
+		Definitions,
+		Metadata,
+		Routes,
+		Ephemeral,
+		Volatile,
+		ElysiaHandlerToResponseSchemaAmbiguous<Handler>
+	>
+
+	onAfterHandle<
+		const Handler extends MaybeArray<
+			AfterHandler<
+				HookContextSchema<Metadata, Ephemeral, Volatile, BasePath>,
+				HookContextSingleton<Singleton, Ephemeral, Volatile>,
+				undefined,
+				'global'
+			>
+		>
+	>(
+		scope: 'global',
+		fn: Handler
+	): GlobalHookReturn<
+		BasePath,
+		Scope,
+		Singleton,
+		Definitions,
+		Metadata,
+		Routes,
+		Ephemeral,
+		Volatile,
+		ElysiaHandlerToResponseSchemaAmbiguous<Handler>
+	>
+
+	onAfterHandle<
+		const HookScope extends EventScope,
+		const Handler extends MaybeArray<
+			AfterHandler<
+				HookContextSchema<Metadata, Ephemeral, Volatile, BasePath>,
+				HookContextSingleton<Singleton, Ephemeral, Volatile>,
+				undefined,
+				HookScope
+			>
+		>
+	>(
+		scope: HookScope,
+		fn: Handler
+	): ScopedHookReturn<
+		HookScope,
+		BasePath,
+		Scope,
+		Singleton,
+		Definitions,
+		Metadata,
+		Routes,
+		Ephemeral,
+		Volatile,
+		ElysiaHandlerToResponseSchemaAmbiguous<Handler>
+	>
+
+	onAfterHandle(scopeOrFn: any, fn?: any): any {
+		return this.#on('afterHandle', scopeOrFn, fn)
+	}
+
+	mapResponse(
+		fn: MaybeArray<
+			MapResponse<
+				HookContextSchema<Metadata, Ephemeral, Volatile, BasePath>,
+				HookContextSingleton<Singleton, Ephemeral, Volatile>
+			>
+		>
+	): this
+	mapResponse<const HookScope extends EventScope>(
+		scope: HookScope,
+		fn: MaybeArray<
+			MapResponse<
+				HookContextSchema<Metadata, Ephemeral, Volatile, BasePath>,
+				HookContextSingleton<Singleton, Ephemeral, Volatile>,
+				undefined,
+				HookScope
+			>
+		>
+	): this
+	mapResponse(scopeOrFn: any, fn?: any): this {
+		return this.#on('mapResponse', scopeOrFn, fn)
+	}
+
+	onAfterResponse(
+		fn: AfterResponseHandler<
+			HookContextSchema<Metadata, Ephemeral, Volatile, BasePath>,
+			HookContextSingleton<Singleton, Ephemeral, Volatile>
+		>
+	): this
+	onAfterResponse<const HookScope extends EventScope>(
+		scope: HookScope,
+		fn: AfterResponseHandler<
+			HookContextSchema<Metadata, Ephemeral, Volatile, BasePath>,
+			HookContextSingleton<Singleton, Ephemeral, Volatile>,
+			undefined,
+			HookScope
+		>
+	): this
+	onAfterResponse(scopeOrFn: any, fn?: any): this {
+		return this.#on('afterResponse', scopeOrFn, fn)
+	}
+
+	onError<
+		const Handler extends MaybeArray<
+			ErrorHandler<
+				[
+					...Definitions['error'],
+					...Ephemeral['error'],
+					...Volatile['error']
+				],
+				{},
+				Singleton
+			>
+		>
+	>(
+		fn: Handler
+	): CatchAllHookReturn<
+		// the instance's default scope, as the runtime registers it
+		Scope,
+		BasePath,
+		Scope,
+		Singleton,
+		Definitions,
+		Metadata,
+		Routes,
+		Ephemeral,
+		Volatile,
+		Handler
+	>
+	onError<
+		const E extends AnyErrorConstructor &
+			(abstract new (...args: any) => Error),
+		const Fn extends (
+			context: ErrorContext<
+				{},
+				Singleton & {
+					derive: Scope extends 'local'
+						? Partial<Ephemeral['derive'] & Volatile['derive']>
+						: Scope extends 'plugin'
+							? Ephemeral['derive'] & Partial<Volatile['derive']>
+							: Ephemeral['derive'] & Volatile['derive']
+				}
+			> & {
+				error: InstanceType<E>
+			}
+		) => unknown
+	>(
+		error: E,
+		fn: Fn
+	): Scope extends 'local'
+		? Elysia<
+				BasePath,
+				Scope,
+				Singleton,
+				Definitions,
+				Metadata,
+				Routes,
+				Ephemeral,
+				{
+					derive: Volatile['derive']
+					schema: Volatile['schema']
+					schemas: Volatile['schemas']
+					response: Volatile['response']
+					error: [
+						...Volatile['error'],
+						ErrorDefinitionEntry<E, ReturnType<Fn>>
+					]
+				}
+			>
+		: Scope extends 'plugin'
+			? Elysia<
+					BasePath,
+					Scope,
+					Singleton,
+					Definitions,
+					Metadata,
+					Routes,
+					{
+						derive: Ephemeral['derive']
+						schema: Ephemeral['schema']
+						schemas: Ephemeral['schemas']
+						response: Ephemeral['response']
+						error: [
+							...Ephemeral['error'],
+							ErrorDefinitionEntry<E, ReturnType<Fn>>
+						]
+					},
+					Volatile
+				>
+			: Elysia<
+					BasePath,
+					Scope,
+					Singleton,
+					{
+						typebox: Definitions['typebox']
+						error: [
+							...Definitions['error'],
+							ErrorDefinitionEntry<E, ReturnType<Fn>>
+						]
+					},
+					Metadata,
+					Routes,
+					Ephemeral,
+					Volatile
+				>
+	onError<
+		const E extends AnyErrorConstructor &
+			(abstract new (...args: any) => Error),
+		const Value
+	>(
+		error: E,
+		value: Value
+	): Elysia<
+		BasePath,
+		Scope,
+		Singleton,
+		Definitions,
+		Metadata,
+		Routes,
+		Ephemeral,
+		{
+			derive: Volatile['derive']
+			schema: Volatile['schema']
+			schemas: Volatile['schemas']
+			response: Volatile['response']
+			error: [...Volatile['error'], ErrorDefinitionEntry<E, Value>]
+		}
+	>
+	onError<
+		const Handler extends MaybeArray<
+			ErrorHandler<
+				[
+					...Definitions['error'],
+					...Ephemeral['error'],
+					...Volatile['error']
+				],
+				{},
+				Singleton & {
+					derive: Partial<Ephemeral['derive'] & Volatile['derive']>
+				}
+			>
+		>
+	>(
+		scope: 'local',
+		fn: Handler
+	): CatchAllHookReturn<
+		'local',
+		BasePath,
+		Scope,
+		Singleton,
+		Definitions,
+		Metadata,
+		Routes,
+		Ephemeral,
+		Volatile,
+		Handler
+	>
+	onError<
+		const Handler extends MaybeArray<
+			ErrorHandler<
+				[
+					...Definitions['error'],
+					...Ephemeral['error'],
+					...Volatile['error']
+				],
+				{},
+				Singleton & {
+					derive: Ephemeral['derive'] & Partial<Volatile['derive']>
+				}
+			>
+		>
+	>(
+		scope: 'plugin',
+		fn: Handler
+	): CatchAllHookReturn<
+		'plugin',
+		BasePath,
+		Scope,
+		Singleton,
+		Definitions,
+		Metadata,
+		Routes,
+		Ephemeral,
+		Volatile,
+		Handler
+	>
+	onError<
+		const Handler extends MaybeArray<
+			ErrorHandler<
+				[
+					...Definitions['error'],
+					...Ephemeral['error'],
+					...Volatile['error']
+				],
+				{},
+				Singleton & {
+					derive: Ephemeral['derive'] & Volatile['derive']
+				}
+			>
+		>
+	>(
+		scope: 'global',
+		fn: Handler
+	): CatchAllHookReturn<
+		'global',
+		BasePath,
+		Scope,
+		Singleton,
+		Definitions,
+		Metadata,
+		Routes,
+		Ephemeral,
+		Volatile,
+		Handler
+	>
+	onError<
+		const HookScope extends EventScope,
+		const Handler extends MaybeArray<
+			ErrorHandler<
+				[
+					...Definitions['error'],
+					...Ephemeral['error'],
+					...Volatile['error']
+				],
+				{},
+				Singleton & {
+					derive: Partial<Ephemeral['derive'] & Volatile['derive']>
+				}
+			>
+		>
+	>(
+		scope: HookScope,
+		fn: Handler
+	): CatchAllHookReturn<
+		HookScope,
+		BasePath,
+		Scope,
+		Singleton,
+		Definitions,
+		Metadata,
+		Routes,
+		Ephemeral,
+		Volatile,
+		Handler
+	>
+
+	onError<
+		const S extends EventScope,
+		const E extends AnyErrorConstructor &
+			(abstract new (...args: any) => Error),
+		const Fn extends (
+			context: ErrorContext<
+				{},
+				{
+					store: Singleton['store']
+					decorator: Singleton['decorator']
+					derive: {}
+				}
+			> & {
+				error: InstanceType<E>
+			}
+		) => unknown
+	>(
+		scope: S,
+		error: E,
+		fn: Fn
+	): S extends 'global'
+		? Elysia<
+				BasePath,
+				Scope,
+				Singleton,
+				{
+					typebox: Definitions['typebox']
+					error: [
+						...Definitions['error'],
+						ErrorDefinitionEntry<E, ReturnType<Fn>>
+					]
+				},
+				Metadata,
+				Routes,
+				Ephemeral,
+				Volatile
+			>
+		: S extends 'plugin'
+			? Elysia<
+					BasePath,
+					Scope,
+					Singleton,
+					Definitions,
+					Metadata,
+					Routes,
+					{
+						derive: Ephemeral['derive']
+						schema: Ephemeral['schema']
+						schemas: Ephemeral['schemas']
+						response: Ephemeral['response']
+						error: [
+							...Ephemeral['error'],
+							ErrorDefinitionEntry<E, ReturnType<Fn>>
+						]
+					},
+					Volatile
+				>
+			: Elysia<
+					BasePath,
+					Scope,
+					Singleton,
+					Definitions,
+					Metadata,
+					Routes,
+					Ephemeral,
+					{
+						derive: Volatile['derive']
+						schema: Volatile['schema']
+						schemas: Volatile['schemas']
+						response: Volatile['response']
+						error: [
+							...Volatile['error'],
+							ErrorDefinitionEntry<E, ReturnType<Fn>>
+						]
+					}
+				>
+
+	onError<
+		const S extends EventScope,
+		const E extends AnyErrorConstructor &
+			(abstract new (...args: any) => Error),
+		const Value
+	>(
+		scope: S,
+		error: E,
+		value: Value
+	): S extends 'global'
+		? Elysia<
+				BasePath,
+				Scope,
+				Singleton,
+				{
+					typebox: Definitions['typebox']
+					error: [
+						...Definitions['error'],
+						ErrorDefinitionEntry<E, Value>
+					]
+				},
+				Metadata,
+				Routes,
+				Ephemeral,
+				Volatile
+			>
+		: S extends 'plugin'
+			? Elysia<
+					BasePath,
+					Scope,
+					Singleton,
+					Definitions,
+					Metadata,
+					Routes,
+					{
+						derive: Ephemeral['derive']
+						schema: Ephemeral['schema']
+						schemas: Ephemeral['schemas']
+						response: Ephemeral['response']
+						error: [
+							...Ephemeral['error'],
+							ErrorDefinitionEntry<E, Value>
+						]
+					},
+					Volatile
+				>
+			: Elysia<
+					BasePath,
+					Scope,
+					Singleton,
+					Definitions,
+					Metadata,
+					Routes,
+					Ephemeral,
+					{
+						derive: Volatile['derive']
+						schema: Volatile['schema']
+						schemas: Volatile['schemas']
+						response: Volatile['response']
+						error: [
+							...Volatile['error'],
+							ErrorDefinitionEntry<E, Value>
+						]
+					}
+				>
+	onError(
+		a: EventScope | EventFn<'error'> | AnyErrorConstructor,
+		b?: AnyErrorConstructor | EventFn<'error'> | unknown,
+		c?: EventFn<'error'> | unknown
+	): AnyElysia {
+		this.#assertMutable('onError')
+		const n = arguments.length
+		if (n === 1) {
+			if (isObject(a))
+				fail(
+					'.onError({ CODE: Class }) was removed in 2.0 — use .onError(Class, handler)'
+				)
+
+			return this.#on('error', a)
+		}
+		// Any class counts, Error or not (zod v4 `ZodError`). An arrow has no
+		// prototype, `instanceof` would throw on it
+		if (n === 2 && !(isFn(a) && a.prototype instanceof Object))
+			return this.#on('error', a, b)
+		if (n !== 2 && n !== 3) return this
+
+		const fn = n === 3 ? c : b
+		return this.#on(
+			'error',
+			n === 3 ? a : undefined,
+			createErrorEventHandler(
+				(isFn(fn) ? fn : () => fn) as EventFn<'error'>,
+				(n === 3 ? b : a) as Error
+			)
+		)
+	}
+
+	trace(fn: TraceHandler<any, any>): this
+	trace<const HookScope extends EventScope>(
+		scope: HookScope,
+		fn: TraceHandler<any, any>
+	): this
+	trace(
+		scopeOrFn: EventScope | TraceHandler<any, any>,
+		fn?: TraceHandler<any, any>
+	): this {
+		return this.#on('trace', scopeOrFn, fn)
+	}
+
+	as(type: 'plugin'): Elysia<
+		BasePath,
+		Scope,
+		Singleton,
+		Definitions,
+		Metadata,
+		Routes,
+		{
+			derive: Ephemeral['derive'] & Volatile['derive']
+			schema: MergeSchema<Volatile['schema'], Ephemeral['schema']>
+			schemas: Ephemeral['schemas'] & Volatile['schemas']
+			response: UnionResponseStatus<
+				Ephemeral['response'],
+				Volatile['response']
+			>
+			error: [...Ephemeral['error'], ...Volatile['error']]
+		},
+		DefaultEphemeral
+	>
+
+	as(type: 'global'): Elysia<
+		BasePath,
+		Scope,
+		{
+			decorator: Singleton['decorator']
+			store: Singleton['store']
+			derive: Singleton['derive'] &
+				Ephemeral['derive'] &
+				Volatile['derive']
+		},
+		{
+			typebox: Definitions['typebox']
+			error: [
+				...Definitions['error'],
+				...Ephemeral['error'],
+				...Volatile['error']
+			]
+		},
+		{
+			schema: MergeSchema<
+				MergeSchema<Volatile['schema'], Ephemeral['schema']>,
+				Metadata['schema']
+			>
+			schemas: Metadata['schemas'] &
+				Ephemeral['schemas'] &
+				Volatile['schemas']
+			macro: Metadata['macro']
+			macroFn: Metadata['macroFn']
+			parser: Metadata['parser']
+			response: UnionResponseStatus<
+				Metadata['response'],
+				UnionResponseStatus<Ephemeral['response'], Volatile['response']>
+			>
+		},
+		Routes,
+		DefaultEphemeral,
+		DefaultEphemeral
+	>
+
+	as(target: 'plugin' | 'global'): any {
+		this.#assertMutable('as')
+
+		// 'local' or a typo would otherwise lift every hook into the parent
+		if (target !== 'plugin' && target !== 'global')
+			fail(
+				`Invalid .as() scope ${JSON.stringify(target)}, expected 'plugin' or 'global' (1.x 'scoped' is 'plugin')`
+			)
+
+		let node: ChainNode | undefined = this['~hookChain']
+		const tail = node
+		// a promoted key a D1 twin already put on this chain
+		let collided = false
+
+		while (node) {
+			node = node as Extract<ChainNode, { added: unknown }>
+
+			if (
+				!node.pinned &&
+				node.scope !== 'global' &&
+				(node.scope !== target || node.propagated)
+			) {
+				node.scope = target
+				node.propagated = false
+				if (node.key === undefined && !hollow(node.added)) {
+					node.key = this.#nameRegistration()
+					if (
+						node.key !== undefined &&
+						this.#holdKey(node.key, node.registration ?? node)
+					)
+						collided = true
+				}
+				// scope decides which hooks count as a plugin's installation,
+				// see `flattenChain`; drop every memo built on the old one
+				invalidateMacroEpoch()
+			}
+
+			node = node.parent
+		}
+
+		// rare: the whole chain shadows (exact either way, see `shadowed`;
+		// its compact lane stays off)
+		if (collided)
+			for (let n = tail; n; n = (n as { parent?: ChainNode }).parent)
+				(n as { dup?: true }).dup = true
+
+		return this
+	}
+
+	/**
+	 * ### guard
+	 * Apply a hook and schema to every route defined after it on this instance.
+	 *
+	 * ---
+	 * @example
+	 * ```typescript
+	 * new Elysia()
+	 *     .guard({ body: t.Object({ name: t.String() }) })
+	 *     .post('/', ({ body }) => body)
+	 * ```
+	 */
+	guard<
+		const Input extends Metadata['macro'] &
+			InputSchema<keyof Definitions['typebox'] & string>,
+		const Schema extends MergeSchema<
+			UnwrapRoute<Input, Definitions['typebox'], BasePath>,
+			MergeSchema<
+				Volatile['schema'],
+				MergeSchema<Ephemeral['schema'], Metadata['schema']>
+			>
+		> &
+			Metadata['schemas'] &
+			Ephemeral['schemas'] &
+			Volatile['schemas'],
+		const MacroContext extends {} extends Metadata['macroFn']
+			? {}
+			: MacroToContext<
+					Metadata['macroFn'],
+					Input,
+					Definitions['typebox']
+				>,
+		const BeforeHandle extends MaybeArray<
+			OptionalHandler<
+				Schema,
+				GuardHookSingleton<Singleton, Ephemeral, Volatile, MacroContext>
+			>
+		>,
+		const AfterHandle extends MaybeArray<
+			AfterHandler<
+				Schema,
+				GuardHookSingleton<Singleton, Ephemeral, Volatile, MacroContext>
+			>
+		>,
+		const ErrorHandle extends MaybeArray<
+			ErrorHandler<
+				Definitions['error'],
+				Schema,
+				GuardHookSingleton<Singleton, Ephemeral, Volatile, MacroContext>
+			>
+		>,
+		const Derive extends MaybeArray<
+			ResolveHandler<
+				Schema,
+				GuardHookSingleton<Singleton, Ephemeral, Volatile, MacroContext>
+			>
+		>
+	>(
+		hook: GuardLocalHook<
+			Input,
+			Schema & MacroContext,
+			GuardHookSingleton<Singleton, Ephemeral, Volatile, MacroContext>,
+			keyof Metadata['parser'],
+			BeforeHandle,
+			AfterHandle,
+			ErrorHandle,
+			'merge',
+			Derive
+		> & { schema: 'merge' } & MacroOptionContext<
+				Metadata['macroFn'],
+				Schema,
+				GuardHookSingleton<
+					Singleton,
+					Ephemeral,
+					Volatile,
+					{ derive: {} }
+				>
+			>
+	): Elysia<
+		BasePath,
+		Scope,
+		Singleton,
+		Definitions,
+		Metadata,
+		Routes,
+		Ephemeral,
+		{
+			derive: Volatile['derive'] &
+				// @ts-ignore
+				MacroContext['derive'] &
+				GuardDerive<Derive>
+			schema: Volatile['schema']
+			schemas: Volatile['schemas'] &
+				UnwrapRoute<Input, Definitions['typebox']> &
+				MacroContext
+			response: UnionResponseStatus<
+				UnionResponseStatus<
+					UnionResponseStatus<
+						Volatile['response'],
+						GuardDeriveResponse<Derive>
+					>,
+					ElysiaHandlerToResponseSchemaAmbiguous<BeforeHandle>
+				>,
+				UnionResponseStatus<
+					ElysiaHandlerToResponseSchemaAmbiguous<AfterHandle>,
+					UnionResponseStatus<
+						ErrorHookStatus<ErrorHandle>,
+						WithoutMacroCatch<
+							MacroContext['return' & keyof MacroContext]
+						> & {}
+					>
+				>
+			>
+			error: [
+				...Volatile['error'],
+				...CatchAllEntries<ErrorHandle>,
+				...MacroCatchAll<MacroContext['return' & keyof MacroContext]>
+			]
+		}
+	>
+
+	guard<
+		const Input extends Metadata['macro'] &
+			InputSchema<keyof Definitions['typebox'] & string>,
+		const Schema extends MergeSchema<
+			UnwrapRoute<Input, Definitions['typebox'], BasePath>,
+			MergeSchema<
+				Volatile['schema'],
+				MergeSchema<Ephemeral['schema'], Metadata['schema']>
+			>
+		> &
+			Metadata['schemas'] &
+			Ephemeral['schemas'] &
+			Volatile['schemas'],
+		const MacroContext extends {} extends Metadata['macroFn']
+			? {}
+			: MacroToContext<
+					Metadata['macroFn'],
+					Input,
+					Definitions['typebox']
+				>,
+		const BeforeHandle extends MaybeArray<
+			OptionalHandler<
+				Schema,
+				GuardHookSingleton<Singleton, Ephemeral, Volatile, MacroContext>
+			>
+		>,
+		const AfterHandle extends MaybeArray<
+			AfterHandler<
+				Schema,
+				GuardHookSingleton<Singleton, Ephemeral, Volatile, MacroContext>
+			>
+		>,
+		const ErrorHandle extends MaybeArray<
+			ErrorHandler<
+				Definitions['error'],
+				Schema,
+				GuardHookSingleton<Singleton, Ephemeral, Volatile, MacroContext>
+			>
+		>,
+		const Derive extends MaybeArray<
+			ResolveHandler<
+				Schema,
+				GuardHookSingleton<Singleton, Ephemeral, Volatile, MacroContext>
+			>
+		>
+	>(
+		hook: GuardLocalHook<
+			Input,
+			Schema & MacroContext,
+			GuardHookSingleton<Singleton, Ephemeral, Volatile, MacroContext>,
+			keyof Metadata['parser'],
+			BeforeHandle,
+			AfterHandle,
+			ErrorHandle,
+			'override',
+			Derive
+		> &
+			MacroOptionContext<
+				Metadata['macroFn'],
+				Schema,
+				GuardHookSingleton<
+					Singleton,
+					Ephemeral,
+					Volatile,
+					{ derive: {} }
+				>
+			>
+	): Elysia<
+		BasePath,
+		Scope,
+		Singleton,
+		Definitions,
+		Metadata,
+		Routes,
+		Ephemeral,
+		{
+			derive: Volatile['derive'] &
+				// @ts-ignore
+				MacroContext['derive'] &
+				GuardDerive<Derive>
+			schema: {} extends Pick<Input, Extract<keyof Input, InputSchemaKey>>
+				? Volatile['schema']
+				: MergeSchema<
+						UnwrapRoute<Input, Definitions['typebox']>,
+						Volatile['schema']
+					>
+			schemas: Volatile['schemas'] & MacroContext
+			response: UnionResponseStatus<
+				UnionResponseStatus<
+					UnionResponseStatus<
+						Volatile['response'],
+						GuardDeriveResponse<Derive>
+					>,
+					ElysiaHandlerToResponseSchemaAmbiguous<BeforeHandle>
+				>,
+				UnionResponseStatus<
+					ElysiaHandlerToResponseSchemaAmbiguous<AfterHandle>,
+					UnionResponseStatus<
+						ErrorHookStatus<ErrorHandle>,
+						WithoutMacroCatch<
+							MacroContext['return' & keyof MacroContext]
+						> & {}
+					>
+				>
+			>
+			error: [
+				...Volatile['error'],
+				...CatchAllEntries<ErrorHandle>,
+				...MacroCatchAll<MacroContext['return' & keyof MacroContext]>
+			]
+		}
+	>
+
+	// `guard(hook, run)` is `group('', hook, run)`: a scope-bound hook plus a
+	// sandboxed builder whose routes merge back into this instance.
+	guard<
+		const Input extends Metadata['macro'] &
+			InputSchema<keyof Definitions['typebox'] & string>,
+		const Schema extends MergeSchema<
+			UnwrapRoute<Input, Definitions['typebox'], BasePath>,
+			MergeSchema<
+				Volatile['schema'],
+				MergeSchema<Ephemeral['schema'], Metadata['schema']>
+			>
+		> &
+			Metadata['schemas'] &
+			Ephemeral['schemas'] &
+			Volatile['schemas'],
+		const MacroContext extends {} extends Metadata['macroFn']
+			? {}
+			: MacroToContext<
+					Metadata['macroFn'],
+					Input,
+					Definitions['typebox']
+				>,
+		const BeforeHandle extends MaybeArray<
+			OptionalHandler<
+				Schema,
+				GuardHookSingleton<Singleton, Ephemeral, Volatile, MacroContext>
+			>
+		>,
+		const AfterHandle extends MaybeArray<
+			AfterHandler<
+				Schema,
+				GuardHookSingleton<Singleton, Ephemeral, Volatile, MacroContext>
+			>
+		>,
+		const ErrorHandle extends MaybeArray<
+			ErrorHandler<
+				Definitions['error'],
+				Schema,
+				GuardHookSingleton<Singleton, Ephemeral, Volatile, MacroContext>
+			>
+		>,
+		const NewElysia extends AnyElysia,
+		const Derive extends MaybeArray<
+			ResolveHandler<
+				Schema,
+				GuardHookSingleton<Singleton, Ephemeral, Volatile, MacroContext>
+			>
+		>
+	>(
+		hook: GuardLocalHook<
+			Input,
+			Schema & MacroContext,
+			GuardHookSingleton<Singleton, Ephemeral, Volatile, MacroContext>,
+			keyof Metadata['parser'],
+			BeforeHandle,
+			AfterHandle,
+			ErrorHandle,
+			'merge',
+			Derive
+		> & { schema: 'merge' } & MacroOptionContext<
+				Metadata['macroFn'],
+				Schema,
+				GuardHookSingleton<
+					Singleton,
+					Ephemeral,
+					Volatile,
+					{ derive: {} }
+				>
+			>,
+		run: (
+			group: Elysia<
+				BasePath,
+				Scope,
+				{
+					decorator: Singleton['decorator']
+					store: Singleton['store']
+					derive: Singleton['derive'] &
+						// @ts-ignore
+						MacroContext['derive'] &
+						GuardDerive<Derive>
+				},
+				WithErrorEntries<
+					Definitions,
+					[
+						...CatchAllEntries<ErrorHandle>,
+						...MacroCatchAll<
+							MacroContext['return' & keyof MacroContext]
+						>
+					]
+				>,
+				{
+					schema: Metadata['schema']
+					schemas: Metadata['schemas'] &
+						UnwrapRoute<Input, Definitions['typebox']> &
+						MacroContext
+					macro: Metadata['macro']
+					macroFn: Metadata['macroFn']
+					parser: Metadata['parser']
+					response: UnionResponseStatus<
+						UnionResponseStatus<
+							UnionResponseStatus<
+								Metadata['response'],
+								GuardDeriveResponse<Derive>
+							>,
+							ElysiaHandlerToResponseSchemaAmbiguous<BeforeHandle>
+						>,
+						UnionResponseStatus<
+							ElysiaHandlerToResponseSchemaAmbiguous<AfterHandle>,
+							UnionResponseStatus<
+								ErrorHookStatus<ErrorHandle>,
+								WithoutMacroCatch<
+									MacroContext['return' & keyof MacroContext]
+								> & {}
+							>
+						>
+					>
+				},
+				{},
+				Ephemeral,
+				Volatile
+			>
+		) => NewElysia
+	): Elysia<
+		BasePath,
+		Scope,
+		Singleton,
+		Definitions,
+		Metadata,
+		Routes & NewElysia['~Routes'],
+		Ephemeral,
+		Volatile
+	>
+
+	guard<
+		const Input extends Metadata['macro'] &
+			InputSchema<keyof Definitions['typebox'] & string>,
+		const Schema extends MergeSchema<
+			UnwrapRoute<Input, Definitions['typebox'], BasePath>,
+			MergeSchema<
+				Volatile['schema'],
+				MergeSchema<Ephemeral['schema'], Metadata['schema']>
+			>
+		> &
+			Metadata['schemas'] &
+			Ephemeral['schemas'] &
+			Volatile['schemas'],
+		const MacroContext extends {} extends Metadata['macroFn']
+			? {}
+			: MacroToContext<
+					Metadata['macroFn'],
+					Input,
+					Definitions['typebox']
+				>,
+		const BeforeHandle extends MaybeArray<
+			OptionalHandler<
+				Schema,
+				GuardHookSingleton<Singleton, Ephemeral, Volatile, MacroContext>
+			>
+		>,
+		const AfterHandle extends MaybeArray<
+			AfterHandler<
+				Schema,
+				GuardHookSingleton<Singleton, Ephemeral, Volatile, MacroContext>
+			>
+		>,
+		const ErrorHandle extends MaybeArray<
+			ErrorHandler<
+				Definitions['error'],
+				Schema,
+				GuardHookSingleton<Singleton, Ephemeral, Volatile, MacroContext>
+			>
+		>,
+		const NewElysia extends AnyElysia,
+		const Derive extends MaybeArray<
+			ResolveHandler<
+				Schema,
+				GuardHookSingleton<Singleton, Ephemeral, Volatile, MacroContext>
+			>
+		>
+	>(
+		hook: GuardLocalHook<
+			Input,
+			Schema & MacroContext,
+			GuardHookSingleton<Singleton, Ephemeral, Volatile, MacroContext>,
+			keyof Metadata['parser'],
+			BeforeHandle,
+			AfterHandle,
+			ErrorHandle,
+			'override',
+			Derive
+		> &
+			MacroOptionContext<
+				Metadata['macroFn'],
+				Schema,
+				GuardHookSingleton<
+					Singleton,
+					Ephemeral,
+					Volatile,
+					{ derive: {} }
+				>
+			>,
+		run: (
+			group: Elysia<
+				BasePath,
+				Scope,
+				{
+					decorator: Singleton['decorator']
+					store: Singleton['store']
+					derive: Singleton['derive'] &
+						// @ts-ignore
+						MacroContext['derive'] &
+						GuardDerive<Derive>
+				},
+				WithErrorEntries<
+					Definitions,
+					[
+						...CatchAllEntries<ErrorHandle>,
+						...MacroCatchAll<
+							MacroContext['return' & keyof MacroContext]
+						>
+					]
+				>,
+				{
+					schema: MergeSchema<
+						UnwrapRoute<Input, Definitions['typebox']>,
+						MergeSchema<
+							Volatile['schema'],
+							MergeSchema<Ephemeral['schema'], Metadata['schema']>
+						>
+					>
+					schemas: Metadata['schemas'] & MacroContext
+					macro: Metadata['macro']
+					macroFn: Metadata['macroFn']
+					parser: Metadata['parser']
+					response: UnionResponseStatus<
+						UnionResponseStatus<
+							UnionResponseStatus<
+								Metadata['response'],
+								GuardDeriveResponse<Derive>
+							>,
+							ElysiaHandlerToResponseSchemaAmbiguous<BeforeHandle>
+						>,
+						UnionResponseStatus<
+							ElysiaHandlerToResponseSchemaAmbiguous<AfterHandle>,
+							UnionResponseStatus<
+								ErrorHookStatus<ErrorHandle>,
+								WithoutMacroCatch<
+									MacroContext['return' & keyof MacroContext]
+								> & {}
+							>
+						>
+					>
+				},
+				{},
+				{
+					derive: Ephemeral['derive']
+					schema: {}
+					schemas: Ephemeral['schemas']
+					response: Ephemeral['response']
+					error: Ephemeral['error']
+				},
+				{
+					derive: Volatile['derive']
+					schema: {}
+					schemas: Volatile['schemas']
+					response: Volatile['response']
+					error: Volatile['error']
+				}
+			>
+		) => NewElysia
+	): Elysia<
+		BasePath,
+		Scope,
+		Singleton,
+		Definitions,
+		Metadata,
+		Routes & NewElysia['~Routes'],
+		Ephemeral,
+		Volatile
+	>
+
+	guard<
+		const Input extends Metadata['macro'] &
+			InputSchema<keyof Definitions['typebox'] & string>,
+		const Schema extends MergeSchema<
+			UnwrapRoute<Input, Definitions['typebox'], BasePath>,
+			MergeSchema<
+				Volatile['schema'],
+				MergeSchema<Ephemeral['schema'], Metadata['schema']>
+			>
+		> &
+			Metadata['schemas'] &
+			Ephemeral['schemas'] &
+			Volatile['schemas'],
+		const MacroContext extends {} extends Metadata['macroFn']
+			? {}
+			: MacroToContext<
+					Metadata['macroFn'],
+					Input,
+					Definitions['typebox']
+				>,
+		const BeforeHandle extends MaybeArray<
+			OptionalHandler<
+				Schema,
+				GuardHookSingleton<Singleton, Ephemeral, Volatile, MacroContext>
+			>
+		>,
+		const AfterHandle extends MaybeArray<
+			AfterHandler<
+				Schema,
+				GuardHookSingleton<Singleton, Ephemeral, Volatile, MacroContext>
+			>
+		>,
+		const ErrorHandle extends MaybeArray<
+			ErrorHandler<
+				Definitions['error'],
+				Schema,
+				GuardHookSingleton<Singleton, Ephemeral, Volatile, MacroContext>
+			>
+		>,
+		const Derive extends MaybeArray<
+			ResolveHandler<
+				Schema,
+				GuardHookSingleton<Singleton, Ephemeral, Volatile, MacroContext>
+			>
+		>
+	>(
+		scope: 'local',
+		hook: GuardLocalHook<
+			Input,
+			Schema & MacroContext,
+			GuardHookSingleton<Singleton, Ephemeral, Volatile, MacroContext>,
+			keyof Metadata['parser'],
+			BeforeHandle,
+			AfterHandle,
+			ErrorHandle,
+			'merge',
+			Derive
+		> & { schema: 'merge' } & MacroOptionContext<
+				Metadata['macroFn'],
+				Schema,
+				GuardHookSingleton<
+					Singleton,
+					Ephemeral,
+					Volatile,
+					{ derive: {} }
+				>
+			>
+	): Elysia<
+		BasePath,
+		Scope,
+		Singleton,
+		Definitions,
+		Metadata,
+		Routes,
+		Ephemeral,
+		{
+			derive: Volatile['derive'] &
+				// @ts-ignore
+				MacroContext['derive'] &
+				GuardDerive<Derive>
+			schema: Volatile['schema']
+			schemas: Volatile['schemas'] &
+				UnwrapRoute<Input, Definitions['typebox']> &
+				MacroContext
+			response: UnionResponseStatus<
+				UnionResponseStatus<
+					UnionResponseStatus<
+						Volatile['response'],
+						GuardDeriveResponse<Derive>
+					>,
+					ElysiaHandlerToResponseSchemaAmbiguous<BeforeHandle>
+				>,
+				UnionResponseStatus<
+					ElysiaHandlerToResponseSchemaAmbiguous<AfterHandle>,
+					UnionResponseStatus<
+						ErrorHookStatus<ErrorHandle>,
+						WithoutMacroCatch<
+							MacroContext['return' & keyof MacroContext]
+						> & {}
+					>
+				>
+			>
+			error: [
+				...Volatile['error'],
+				...CatchAllEntries<ErrorHandle>,
+				...MacroCatchAll<MacroContext['return' & keyof MacroContext]>
+			]
+		}
+	>
+
+	guard<
+		const Input extends Metadata['macro'] &
+			InputSchema<keyof Definitions['typebox'] & string>,
+		const Schema extends MergeSchema<
+			UnwrapRoute<Input, Definitions['typebox'], BasePath>,
+			MergeSchema<
+				Volatile['schema'],
+				MergeSchema<Ephemeral['schema'], Metadata['schema']>
+			>
+		> &
+			Metadata['schemas'] &
+			Ephemeral['schemas'] &
+			Volatile['schemas'],
+		const MacroContext extends {} extends Metadata['macroFn']
+			? {}
+			: MacroToContext<
+					Metadata['macroFn'],
+					Input,
+					Definitions['typebox']
+				>,
+		const BeforeHandle extends MaybeArray<
+			OptionalHandler<
+				Schema,
+				GuardHookSingleton<Singleton, Ephemeral, Volatile, MacroContext>
+			>
+		>,
+		const AfterHandle extends MaybeArray<
+			AfterHandler<
+				Schema,
+				GuardHookSingleton<Singleton, Ephemeral, Volatile, MacroContext>
+			>
+		>,
+		const ErrorHandle extends MaybeArray<
+			ErrorHandler<
+				Definitions['error'],
+				Schema,
+				GuardHookSingleton<Singleton, Ephemeral, Volatile, MacroContext>
+			>
+		>,
+		const Derive extends MaybeArray<
+			ResolveHandler<
+				Schema,
+				GuardHookSingleton<Singleton, Ephemeral, Volatile, MacroContext>
+			>
+		>
+	>(
+		scope: 'local',
+		hook: GuardLocalHook<
+			Input,
+			Schema & MacroContext,
+			GuardHookSingleton<Singleton, Ephemeral, Volatile, MacroContext>,
+			keyof Metadata['parser'],
+			BeforeHandle,
+			AfterHandle,
+			ErrorHandle,
+			'override',
+			Derive
+		> &
+			MacroOptionContext<
+				Metadata['macroFn'],
+				Schema,
+				GuardHookSingleton<
+					Singleton,
+					Ephemeral,
+					Volatile,
+					{ derive: {} }
+				>
+			>
+	): Elysia<
+		BasePath,
+		Scope,
+		Singleton,
+		Definitions,
+		Metadata,
+		Routes,
+		Ephemeral,
+		{
+			derive: Volatile['derive'] &
+				// @ts-ignore
+				MacroContext['derive'] &
+				GuardDerive<Derive>
+			schema: {} extends Pick<Input, Extract<keyof Input, InputSchemaKey>>
+				? Volatile['schema']
+				: MergeSchema<
+						UnwrapRoute<Input, Definitions['typebox']>,
+						Volatile['schema']
+					>
+			schemas: Volatile['schemas'] & MacroContext
+			response: UnionResponseStatus<
+				UnionResponseStatus<
+					UnionResponseStatus<
+						Volatile['response'],
+						GuardDeriveResponse<Derive>
+					>,
+					ElysiaHandlerToResponseSchemaAmbiguous<BeforeHandle>
+				>,
+				UnionResponseStatus<
+					ElysiaHandlerToResponseSchemaAmbiguous<AfterHandle>,
+					UnionResponseStatus<
+						ErrorHookStatus<ErrorHandle>,
+						WithoutMacroCatch<
+							MacroContext['return' & keyof MacroContext]
+						> & {}
+					>
+				>
+			>
+			error: [
+				...Volatile['error'],
+				...CatchAllEntries<ErrorHandle>,
+				...MacroCatchAll<MacroContext['return' & keyof MacroContext]>
+			]
+		}
+	>
+
+	guard<
+		const Input extends Metadata['macro'] &
+			InputSchema<keyof Definitions['typebox'] & string>,
+		const Schema extends MergeSchema<
+			UnwrapRoute<Input, Definitions['typebox'], BasePath>,
+			MergeSchema<
+				Volatile['schema'],
+				MergeSchema<Ephemeral['schema'], Metadata['schema']>
+			>
+		> &
+			Metadata['schemas'] &
+			Ephemeral['schemas'] &
+			Volatile['schemas'],
+		const MacroContext extends {} extends Metadata['macroFn']
+			? {}
+			: MacroToContext<
+					Metadata['macroFn'],
+					Input,
+					Definitions['typebox']
+				>,
+		const BeforeHandle extends MaybeArray<
+			OptionalHandler<
+				Schema,
+				GuardHookSingleton<Singleton, Ephemeral, Volatile, MacroContext>
+			>
+		>,
+		const AfterHandle extends MaybeArray<
+			AfterHandler<
+				Schema,
+				GuardHookSingleton<Singleton, Ephemeral, Volatile, MacroContext>
+			>
+		>,
+		const ErrorHandle extends MaybeArray<
+			ErrorHandler<
+				Definitions['error'],
+				Schema,
+				GuardHookSingleton<Singleton, Ephemeral, Volatile, MacroContext>
+			>
+		>,
+		const Derive extends MaybeArray<
+			ResolveHandler<
+				Schema,
+				GuardHookSingleton<Singleton, Ephemeral, Volatile, MacroContext>
+			>
+		>
+	>(
+		scope: 'plugin',
+		hook: GuardLocalHook<
+			Input,
+			Schema & MacroContext,
+			GuardHookSingleton<Singleton, Ephemeral, Volatile, MacroContext>,
+			keyof Metadata['parser'],
+			BeforeHandle,
+			AfterHandle,
+			ErrorHandle,
+			'merge',
+			Derive
+		> & { schema: 'merge' } & MacroOptionContext<
+				Metadata['macroFn'],
+				Schema,
+				GuardHookSingleton<
+					Singleton,
+					Ephemeral,
+					Volatile,
+					{ derive: {} }
+				>
+			>
+	): Elysia<
+		BasePath,
+		Scope,
+		Singleton,
+		Definitions,
+		Metadata,
+		Routes,
+		{
+			derive: Ephemeral['derive'] &
+				// @ts-ignore
+				MacroContext['derive'] &
+				GuardDerive<Derive>
+			schema: Ephemeral['schema']
+			schemas: Ephemeral['schemas'] &
+				UnwrapRoute<Input, Definitions['typebox']> &
+				MacroContext
+			response: UnionResponseStatus<
+				UnionResponseStatus<
+					UnionResponseStatus<
+						Ephemeral['response'],
+						GuardDeriveResponse<Derive>
+					>,
+					ElysiaHandlerToResponseSchemaAmbiguous<BeforeHandle>
+				>,
+				UnionResponseStatus<
+					ElysiaHandlerToResponseSchemaAmbiguous<AfterHandle>,
+					UnionResponseStatus<
+						ErrorHookStatus<ErrorHandle>,
+						WithoutMacroCatch<
+							MacroContext['return' & keyof MacroContext]
+						> & {}
+					>
+				>
+			>
+			error: [
+				...Ephemeral['error'],
+				...CatchAllEntries<ErrorHandle>,
+				...MacroCatchAll<MacroContext['return' & keyof MacroContext]>
+			]
+		},
+		Volatile
+	>
+
+	guard<
+		const Input extends Metadata['macro'] &
+			InputSchema<keyof Definitions['typebox'] & string>,
+		const Schema extends MergeSchema<
+			UnwrapRoute<Input, Definitions['typebox'], BasePath>,
+			MergeSchema<
+				Volatile['schema'],
+				MergeSchema<Ephemeral['schema'], Metadata['schema']>
+			>
+		> &
+			Metadata['schemas'] &
+			Ephemeral['schemas'] &
+			Volatile['schemas'],
+		const MacroContext extends {} extends Metadata['macroFn']
+			? {}
+			: MacroToContext<
+					Metadata['macroFn'],
+					Input,
+					Definitions['typebox']
+				>,
+		const BeforeHandle extends MaybeArray<
+			OptionalHandler<
+				Schema,
+				GuardHookSingleton<Singleton, Ephemeral, Volatile, MacroContext>
+			>
+		>,
+		const AfterHandle extends MaybeArray<
+			AfterHandler<
+				Schema,
+				GuardHookSingleton<Singleton, Ephemeral, Volatile, MacroContext>
+			>
+		>,
+		const ErrorHandle extends MaybeArray<
+			ErrorHandler<
+				Definitions['error'],
+				Schema,
+				GuardHookSingleton<Singleton, Ephemeral, Volatile, MacroContext>
+			>
+		>,
+		const Derive extends MaybeArray<
+			ResolveHandler<
+				Schema,
+				GuardHookSingleton<Singleton, Ephemeral, Volatile, MacroContext>
+			>
+		>
+	>(
+		scope: 'plugin',
+		hook: GuardLocalHook<
+			Input,
+			Schema & MacroContext,
+			GuardHookSingleton<Singleton, Ephemeral, Volatile, MacroContext>,
+			keyof Metadata['parser'],
+			BeforeHandle,
+			AfterHandle,
+			ErrorHandle,
+			'override',
+			Derive
+		> &
+			MacroOptionContext<
+				Metadata['macroFn'],
+				Schema,
+				GuardHookSingleton<
+					Singleton,
+					Ephemeral,
+					Volatile,
+					{ derive: {} }
+				>
+			>
+	): Elysia<
+		BasePath,
+		Scope,
+		Singleton,
+		Definitions,
+		Metadata,
+		Routes,
+		{
+			derive: Ephemeral['derive'] &
+				// @ts-ignore
+				MacroContext['derive'] &
+				GuardDerive<Derive>
+			schema: {} extends Pick<Input, Extract<keyof Input, InputSchemaKey>>
+				? Ephemeral['schema']
+				: MergeSchema<
+						UnwrapRoute<Input, Definitions['typebox']>,
+						Ephemeral['schema']
+					>
+			schemas: Ephemeral['schemas'] & MacroContext
+			response: UnionResponseStatus<
+				UnionResponseStatus<
+					UnionResponseStatus<
+						Ephemeral['response'],
+						GuardDeriveResponse<Derive>
+					>,
+					ElysiaHandlerToResponseSchemaAmbiguous<BeforeHandle>
+				>,
+				UnionResponseStatus<
+					ElysiaHandlerToResponseSchemaAmbiguous<AfterHandle>,
+					UnionResponseStatus<
+						ErrorHookStatus<ErrorHandle>,
+						WithoutMacroCatch<
+							MacroContext['return' & keyof MacroContext]
+						> & {}
+					>
+				>
+			>
+			error: [
+				...Ephemeral['error'],
+				...CatchAllEntries<ErrorHandle>,
+				...MacroCatchAll<MacroContext['return' & keyof MacroContext]>
+			]
+		},
+		Volatile
+	>
+
+	guard<
+		const Input extends Metadata['macro'] &
+			InputSchema<keyof Definitions['typebox'] & string>,
+		const Schema extends MergeSchema<
+			UnwrapRoute<Input, Definitions['typebox'], BasePath>,
+			MergeSchema<
+				Volatile['schema'],
+				MergeSchema<Ephemeral['schema'], Metadata['schema']>
+			>
+		> &
+			Metadata['schemas'] &
+			Ephemeral['schemas'] &
+			Volatile['schemas'],
+		const MacroContext extends {} extends Metadata['macroFn']
+			? {}
+			: MacroToContext<
+					Metadata['macroFn'],
+					Input,
+					Definitions['typebox']
+				>,
+		const BeforeHandle extends MaybeArray<
+			OptionalHandler<
+				Schema,
+				GuardHookSingleton<Singleton, Ephemeral, Volatile, MacroContext>
+			>
+		>,
+		const AfterHandle extends MaybeArray<
+			AfterHandler<
+				Schema,
+				GuardHookSingleton<Singleton, Ephemeral, Volatile, MacroContext>
+			>
+		>,
+		const ErrorHandle extends MaybeArray<
+			ErrorHandler<
+				Definitions['error'],
+				Schema,
+				GuardHookSingleton<Singleton, Ephemeral, Volatile, MacroContext>
+			>
+		>,
+		const Derive extends MaybeArray<
+			ResolveHandler<
+				Schema,
+				GuardHookSingleton<Singleton, Ephemeral, Volatile, MacroContext>
+			>
+		>
+	>(
+		scope: 'global',
+		hook: GuardLocalHook<
+			Input,
+			Schema & MacroContext,
+			GuardHookSingleton<Singleton, Ephemeral, Volatile, MacroContext>,
+			keyof Metadata['parser'],
+			BeforeHandle,
+			AfterHandle,
+			ErrorHandle,
+			'merge',
+			Derive
+		> & { schema: 'merge' } & MacroOptionContext<
+				Metadata['macroFn'],
+				Schema,
+				GuardHookSingleton<
+					Singleton,
+					Ephemeral,
+					Volatile,
+					{ derive: {} }
+				>
+			>
+	): Elysia<
+		BasePath,
+		Scope,
+		{
+			decorator: Singleton['decorator']
+			store: Singleton['store']
+			derive: Singleton['derive'] &
+				// @ts-ignore
+				MacroContext['derive'] &
+				GuardDerive<Derive>
+		},
+		WithErrorEntries<
+			Definitions,
+			[
+				...CatchAllEntries<ErrorHandle>,
+				...MacroCatchAll<MacroContext['return' & keyof MacroContext]>
+			]
+		>,
+		{
+			schema: Metadata['schema']
+			schemas: Metadata['schemas'] &
+				UnwrapRoute<Input, Definitions['typebox']> &
+				MacroContext
+			macro: Metadata['macro']
+			macroFn: Metadata['macroFn']
+			parser: Metadata['parser']
+			response: UnionResponseStatus<
+				UnionResponseStatus<
+					UnionResponseStatus<
+						Metadata['response'],
+						GuardDeriveResponse<Derive>
+					>,
+					ElysiaHandlerToResponseSchemaAmbiguous<BeforeHandle>
+				>,
+				UnionResponseStatus<
+					ElysiaHandlerToResponseSchemaAmbiguous<AfterHandle>,
+					UnionResponseStatus<
+						ErrorHookStatus<ErrorHandle>,
+						WithoutMacroCatch<
+							MacroContext['return' & keyof MacroContext]
+						> & {}
+					>
+				>
+			>
+		},
+		Routes,
+		Ephemeral,
+		Volatile
+	>
+
+	guard<
+		const Input extends Metadata['macro'] &
+			InputSchema<keyof Definitions['typebox'] & string>,
+		const Schema extends MergeSchema<
+			UnwrapRoute<Input, Definitions['typebox'], BasePath>,
+			MergeSchema<
+				Volatile['schema'],
+				MergeSchema<Ephemeral['schema'], Metadata['schema']>
+			>
+		> &
+			Metadata['schemas'] &
+			Ephemeral['schemas'] &
+			Volatile['schemas'],
+		const MacroContext extends {} extends Metadata['macroFn']
+			? {}
+			: MacroToContext<
+					Metadata['macroFn'],
+					Input,
+					Definitions['typebox']
+				>,
+		const BeforeHandle extends MaybeArray<
+			OptionalHandler<
+				Schema,
+				GuardHookSingleton<Singleton, Ephemeral, Volatile, MacroContext>
+			>
+		>,
+		const AfterHandle extends MaybeArray<
+			AfterHandler<
+				Schema,
+				GuardHookSingleton<Singleton, Ephemeral, Volatile, MacroContext>
+			>
+		>,
+		const ErrorHandle extends MaybeArray<
+			ErrorHandler<
+				Definitions['error'],
+				Schema,
+				GuardHookSingleton<Singleton, Ephemeral, Volatile, MacroContext>
+			>
+		>,
+		const Derive extends MaybeArray<
+			ResolveHandler<
+				Schema,
+				GuardHookSingleton<Singleton, Ephemeral, Volatile, MacroContext>
+			>
+		>
+	>(
+		scope: 'global',
+		hook: GuardLocalHook<
+			Input,
+			Schema & MacroContext,
+			GuardHookSingleton<Singleton, Ephemeral, Volatile, MacroContext>,
+			keyof Metadata['parser'],
+			BeforeHandle,
+			AfterHandle,
+			ErrorHandle,
+			'override',
+			Derive
+		> &
+			MacroOptionContext<
+				Metadata['macroFn'],
+				Schema,
+				GuardHookSingleton<
+					Singleton,
+					Ephemeral,
+					Volatile,
+					{ derive: {} }
+				>
+			>
+	): Elysia<
+		BasePath,
+		Scope,
+		{
+			decorator: Singleton['decorator']
+			store: Singleton['store']
+			derive: Singleton['derive'] &
+				// @ts-ignore
+				MacroContext['derive'] &
+				GuardDerive<Derive>
+		},
+		WithErrorEntries<
+			Definitions,
+			[
+				...CatchAllEntries<ErrorHandle>,
+				...MacroCatchAll<MacroContext['return' & keyof MacroContext]>
+			]
+		>,
+		{
+			schema: {} extends Pick<Input, Extract<keyof Input, InputSchemaKey>>
+				? Metadata['schema']
+				: MergeSchema<
+						UnwrapRoute<Input, Definitions['typebox']>,
+						Metadata['schema']
+					>
+			schemas: Metadata['schemas'] & MacroContext
+			macro: Metadata['macro']
+			macroFn: Metadata['macroFn']
+			parser: Metadata['parser']
+			response: UnionResponseStatus<
+				UnionResponseStatus<
+					UnionResponseStatus<
+						Metadata['response'],
+						GuardDeriveResponse<Derive>
+					>,
+					ElysiaHandlerToResponseSchemaAmbiguous<BeforeHandle>
+				>,
+				UnionResponseStatus<
+					ElysiaHandlerToResponseSchemaAmbiguous<AfterHandle>,
+					UnionResponseStatus<
+						ErrorHookStatus<ErrorHandle>,
+						WithoutMacroCatch<
+							MacroContext['return' & keyof MacroContext]
+						> & {}
+					>
+				>
+			>
+		},
+		Routes,
+		Ephemeral,
+		Volatile
+	>
+
+	guard(a?: any, b?: any) {
+		// 1.x accepted the scope INSIDE the hook (`guard({ as: 'scoped' })`).
+		// 2.0 takes it as the first argument; silently treating the 1.x form
+		// as `'local'` would drop the guard from every parent route
+		const maybeHook = isStr(a) ? b : a
+		if (
+			maybeHook &&
+			typeof maybeHook === 'object' &&
+			'as' in maybeHook &&
+			maybeHook.as !== undefined
+		)
+			throw new Error(
+				`[elysia] guard({ as: '${maybeHook.as}' }) was removed in 2.0, use guard('${maybeHook.as === 'scoped' ? 'plugin' : maybeHook.as}', { ... })`
+			)
+
+		const n = arguments.length
+		// `guard(hook, callback)` is `group('', hook, callback)`
+		if (n === 2 && isFn(b)) return (this as any).group('', a, b)
+		if (n !== 1 && n !== 2)
+			fail('use guard(hook), guard(hook, callback) or guard(scope, hook)')
+
+		let hook = n === 1 ? a : b
+		// Invalid guard schemas would disable every nested route.
+		if (hook)
+			assertHookShape(
+				hook as Record<string, unknown>,
+				'.guard()',
+				this['~ext']?.macro
+			)
+
+		hook = snapshotHook(hook, this.models)
+		hookToGuard(hook as any)
+
+		return this.#pushHook(hook as Partial<AppHook>, n === 1 ? 'local' : a)
+	}
+
+	group<const Prefix extends string, const NewElysia extends AnyElysia>(
+		prefix: Prefix,
+		run: (
+			group: Elysia<
+				Prefix extends '' ? BasePath : JoinPath<BasePath, Prefix>,
+				Scope,
+				Singleton,
+				Definitions,
+				{
+					schema: MergeSchema<
+						UnwrapRoute<{}, Definitions['typebox']>,
+						Metadata['schema']
+					>
+					schemas: UnwrapRoute<{}, Definitions['typebox']> &
+						Metadata['schemas']
+					macro: Metadata['macro']
+					macroFn: Metadata['macroFn']
+					parser: Metadata['parser']
+					response: Metadata['response']
+				},
+				{},
+				Ephemeral,
+				Volatile
+			>
+		) => NewElysia
+	): Elysia<
+		BasePath,
+		Scope,
+		Singleton,
+		Definitions,
+		Metadata,
+		Routes & NewElysia['~Routes'],
+		Ephemeral,
+		Volatile
+	>
+
+	group<
+		const Prefix extends string,
+		const Input extends Metadata['macro'] &
+			InputSchema<keyof Definitions['typebox'] & string>,
+		const Schema extends MergeSchema<
+			UnwrapRoute<
+				Input,
+				Definitions['typebox'],
+				JoinPath<BasePath, Prefix>
+			>,
+			MergeSchema<
+				Volatile['schema'],
+				MergeSchema<Ephemeral['schema'], Metadata['schema']>
+			>
+		> &
+			Metadata['schemas'] &
+			Ephemeral['schemas'] &
+			Volatile['schemas'],
+		const MacroContext extends {} extends Metadata['macroFn']
+			? {}
+			: MacroToContext<
+					Metadata['macroFn'],
+					Input,
+					Definitions['typebox']
+				>,
+		const BeforeHandle extends MaybeArray<
+			OptionalHandler<
+				Schema,
+				GuardHookSingleton<Singleton, Ephemeral, Volatile, MacroContext>
+			>
+		>,
+		const AfterHandle extends MaybeArray<
+			AfterHandler<
+				Schema,
+				GuardHookSingleton<Singleton, Ephemeral, Volatile, MacroContext>
+			>
+		>,
+		const ErrorHandle extends MaybeArray<
+			ErrorHandler<
+				Definitions['error'],
+				Schema,
+				GuardHookSingleton<Singleton, Ephemeral, Volatile, MacroContext>
+			>
+		>,
+		const NewElysia extends AnyElysia,
+		const Derive extends MaybeArray<
+			ResolveHandler<
+				Schema,
+				GuardHookSingleton<Singleton, Ephemeral, Volatile, MacroContext>
+			>
+		>
+	>(
+		prefix: Prefix,
+		schema: GuardLocalHook<
+			Input,
+			Schema & MacroContext,
+			GuardHookSingleton<Singleton, Ephemeral, Volatile, MacroContext>,
+			keyof Metadata['parser'],
+			BeforeHandle,
+			AfterHandle,
+			ErrorHandle,
+			'merge',
+			Derive
+		> & { schema: 'merge' } & MacroOptionContext<
+				Metadata['macroFn'],
+				Schema,
+				GuardHookSingleton<
+					Singleton,
+					Ephemeral,
+					Volatile,
+					{ derive: {} }
+				>
+			>,
+		run: (
+			group: Elysia<
+				JoinPath<BasePath, Prefix>,
+				Scope,
+				{
+					decorator: Singleton['decorator']
+					store: Singleton['store']
+					derive: Singleton['derive'] &
+						// @ts-ignore
+						MacroContext['derive'] &
+						GuardDerive<Derive>
+				},
+				WithErrorEntries<
+					Definitions,
+					[
+						...CatchAllEntries<ErrorHandle>,
+						...MacroCatchAll<
+							MacroContext['return' & keyof MacroContext]
+						>
+					]
+				>,
+				{
+					schema: Metadata['schema']
+					schemas: Metadata['schemas'] &
+						UnwrapRoute<Input, Definitions['typebox']> &
+						MacroContext
+					macro: Metadata['macro']
+					macroFn: Metadata['macroFn']
+					parser: Metadata['parser']
+					response: UnionResponseStatus<
+						UnionResponseStatus<
+							UnionResponseStatus<
+								Metadata['response'],
+								GuardDeriveResponse<Derive>
+							>,
+							ElysiaHandlerToResponseSchemaAmbiguous<BeforeHandle>
+						>,
+						UnionResponseStatus<
+							ElysiaHandlerToResponseSchemaAmbiguous<AfterHandle>,
+							UnionResponseStatus<
+								ErrorHookStatus<ErrorHandle>,
+								WithoutMacroCatch<
+									MacroContext['return' & keyof MacroContext]
+								> & {}
+							>
+						>
+					>
+				},
+				{},
+				Ephemeral,
+				Volatile
+			>
+		) => NewElysia
+	): Elysia<
+		BasePath,
+		Scope,
+		Singleton,
+		Definitions,
+		Metadata,
+		Routes & NewElysia['~Routes'],
+		Ephemeral,
+		Volatile
+	>
+
+	group<
+		const Prefix extends string,
+		const Input extends Metadata['macro'] &
+			InputSchema<keyof Definitions['typebox'] & string>,
+		const Schema extends MergeSchema<
+			UnwrapRoute<
+				Input,
+				Definitions['typebox'],
+				JoinPath<BasePath, Prefix>
+			>,
+			MergeSchema<
+				Volatile['schema'],
+				MergeSchema<Ephemeral['schema'], Metadata['schema']>
+			>
+		> &
+			Metadata['schemas'] &
+			Ephemeral['schemas'] &
+			Volatile['schemas'],
+		const MacroContext extends {} extends Metadata['macroFn']
+			? {}
+			: MacroToContext<
+					Metadata['macroFn'],
+					Input,
+					Definitions['typebox']
+				>,
+		const BeforeHandle extends MaybeArray<
+			OptionalHandler<
+				Schema,
+				GuardHookSingleton<Singleton, Ephemeral, Volatile, MacroContext>
+			>
+		>,
+		const AfterHandle extends MaybeArray<
+			AfterHandler<
+				Schema,
+				GuardHookSingleton<Singleton, Ephemeral, Volatile, MacroContext>
+			>
+		>,
+		const ErrorHandle extends MaybeArray<
+			ErrorHandler<
+				Definitions['error'],
+				Schema,
+				GuardHookSingleton<Singleton, Ephemeral, Volatile, MacroContext>
+			>
+		>,
+		const NewElysia extends AnyElysia,
+		const Derive extends MaybeArray<
+			ResolveHandler<
+				Schema,
+				GuardHookSingleton<Singleton, Ephemeral, Volatile, MacroContext>
+			>
+		>
+	>(
+		prefix: Prefix,
+		schema: GuardLocalHook<
+			Input,
+			Schema & MacroContext,
+			GuardHookSingleton<Singleton, Ephemeral, Volatile, MacroContext>,
+			keyof Metadata['parser'],
+			BeforeHandle,
+			AfterHandle,
+			ErrorHandle,
+			'override',
+			Derive
+		> &
+			MacroOptionContext<
+				Metadata['macroFn'],
+				Schema,
+				GuardHookSingleton<
+					Singleton,
+					Ephemeral,
+					Volatile,
+					{ derive: {} }
+				>
+			>,
+		run: (
+			group: Elysia<
+				JoinPath<BasePath, Prefix>,
+				Scope,
+				{
+					decorator: Singleton['decorator']
+					store: Singleton['store']
+					derive: Singleton['derive'] &
+						// @ts-ignore
+						MacroContext['derive'] &
+						GuardDerive<Derive>
+				},
+				WithErrorEntries<
+					Definitions,
+					[
+						...CatchAllEntries<ErrorHandle>,
+						...MacroCatchAll<
+							MacroContext['return' & keyof MacroContext]
+						>
+					]
+				>,
+				{
+					schema: MergeSchema<
+						UnwrapRoute<Input, Definitions['typebox']>,
+						MergeSchema<
+							Volatile['schema'],
+							MergeSchema<Ephemeral['schema'], Metadata['schema']>
+						>
+					>
+					schemas: Metadata['schemas'] & MacroContext
+					macro: Metadata['macro']
+					macroFn: Metadata['macroFn']
+					parser: Metadata['parser']
+					response: UnionResponseStatus<
+						UnionResponseStatus<
+							UnionResponseStatus<
+								Metadata['response'],
+								GuardDeriveResponse<Derive>
+							>,
+							ElysiaHandlerToResponseSchemaAmbiguous<BeforeHandle>
+						>,
+						UnionResponseStatus<
+							ElysiaHandlerToResponseSchemaAmbiguous<AfterHandle>,
+							UnionResponseStatus<
+								ErrorHookStatus<ErrorHandle>,
+								WithoutMacroCatch<
+									MacroContext['return' & keyof MacroContext]
+								> & {}
+							>
+						>
+					>
+				},
+				{},
+				{
+					derive: Ephemeral['derive']
+					schema: {}
+					schemas: Ephemeral['schemas']
+					response: Ephemeral['response']
+					error: Ephemeral['error']
+				},
+				{
+					derive: Volatile['derive']
+					schema: {}
+					schemas: Volatile['schemas']
+					response: Volatile['response']
+					error: Volatile['error']
+				}
+			>
+		) => NewElysia
+	): Elysia<
+		BasePath,
+		Scope,
+		Singleton,
+		Definitions,
+		Metadata,
+		Routes & NewElysia['~Routes'],
+		Ephemeral,
+		Volatile
+	>
+
+	group(
+		prefix: string,
+		schemaOrRun: Partial<AnyLocalHook> | ((group: AnyElysia) => AnyElysia),
+		run?: (group: AnyElysia) => AnyElysia
+	) {
+		this.#assertTableMutable('group')
+
+		const isSchema = typeof schemaOrRun === 'object'
+		const callback = (isSchema ? run! : schemaOrRun) as (
+			group: AnyElysia
+		) => AnyElysia
+
+		const config =
+			this['~config'] || prefix
+				? {
+						...this['~config'],
+						name: undefined,
+						seed: undefined,
+						as: undefined,
+						// inherited through the parent's hook chain
+						detail: undefined,
+						tags: undefined,
+						prefix
+					}
+				: undefined
+
+		// nothing may run between the flag and the constructor reading it
+		Elysia.#nextScopeChild = true
+		const child = new Elysia(config) as AnyElysia
+
+		child.scopeParent = this as unknown as AnyElysia
+
+		const src = this['~ext']
+		if (src) {
+			const ext = (child['~ext'] ??= nullObject())
+			// Shared, as in 1.x: the child writes straight into these
+			for (const field of sharedTables)
+				if (src[field])
+					(ext as Record<string, unknown>)[field] = src[field]
+
+			if (src.macro) ext.macro = create(src.macro)
+		}
+
+		if (isSchema) child.guard({ ...schemaOrRun } as Partial<AnyLocalHook>)
+
+		callback(child)
+
+		if (child.pending)
+			return this.#useAsync(child.modules.then(() => child))
+
+		this.#use(child)
+
+		return this
+	}
+
+	get #ext(): NonNullable<this['~ext']> {
+		return (this['~ext'] ??= nullObject())
+	}
+
+	/** A group child starts or takes up its parent's table, see `group()` */
+	#table(field: (typeof sharedTables)[number]): Record<string, any> {
+		return (this.#ext[field] ??= this.scopeParent
+			? this.scopeParent.#table(field)
+			: nullObject())
+	}
+
+	['~resolvedCapability'](kind: 'trace'): TraceCapability | undefined
+	['~resolvedCapability'](
+		kind: 'ws'
+	): { provider: WSCapability; options: WSOptions | undefined } | undefined
+	['~resolvedCapability'](
+		kind: 'trace' | 'ws'
+	):
+		| TraceCapability
+		| { provider: WSCapability; options: WSOptions | undefined }
+		| undefined {
+		const cap = this['~ext']?.capability?.[kind]
+		const provider = cap?.provider
+		if (kind === 'ws') {
+			if (this['~hasWS'] && !provider)
+				throw new Error(wsCapabilityRequired)
+
+			const opts = (cap as { options?: WSOptionsEntry[] } | undefined)
+				?.options
+			return provider
+				? {
+						provider: provider as WSCapability,
+						options:
+							this['~hasWS'] && opts?.length
+								? (provider as WSCapability).resolveOptions(
+										opts
+									)
+								: undefined
+					}
+				: undefined
+		}
+
+		if (this['~hasTrace'] && !provider)
+			throw new Error(traceCapabilityRequired)
+
+		return provider as TraceCapability | undefined
+	}
+
+	#ensureMacroTable(): NonNullable<NonNullable<this['~ext']>['macro']> {
+		if (this['~scopeChild'])
+			for (
+				let cur: AnyElysia | undefined = this.scopeParent;
+				cur;
+				cur = cur['~scopeChild'] ? cur.scopeParent : undefined
+			)
+				cur['~scopeChildren'] = true
+
+		const ext = this.#ext
+		if (ext.macro) return ext.macro
+
+		const parent = this['~scopeChild'] ? this.scopeParent : undefined
+		ext.macro = parent ? create(parent.#ensureMacroTable()) : nullObject()
+
+		return ext.macro!
+	}
+
+	#pushHook(_hook: Partial<AppHook>, scope?: EventScope): this {
+		this.#assertMutable('guard')
+		// fold derive into beforeHandle
+		let hook = _hook as any
+
+		if (hook.derive) {
+			const { derive, ...rest } = hook
+			const extras: Function[] = list(derive)
+			hook = assign(nullObject(), rest)
+
+			if (extras.length) {
+				hook.beforeHandle = extras.concat(hook.beforeHandle || [])
+				;(hook['~deriveEntries'] ??= []).push(...extras)
+			}
+		}
+
+		// what was written, before `derive` folded into `beforeHandle`
+		hookOrigin.set(hook, _hook)
+
+		if (hook.trace) this['~hasTrace'] = true
+
+		this.#pushChainNode(hook, scope)
+
+		return this
+	}
+
+	/**
+	 * ### macro
+	 * Declare a custom route property: applying it on a route or guard folds
+	 * the definition's schema, lifecycle hooks, and `derive` result into that
+	 * route
+	 *
+	 * ```ts
+	 * new Elysia()
+	 *     .macro({
+	 *         auth: {
+	 *             headers: t.Object({ authorization: t.String() }),
+	 *             derive: ({ headers }) => ({ user: headers.authorization })
+	 *         },
+	 *         role: (role: 'admin' | 'user') => ({
+	 *             beforeHandle() { ... }
+	 *         })
+	 *     })
+	 *     .get('/', { auth: true, role: 'admin' }, ({ user }) => user)
+	 * ```
+	 */
+	macro<const NewMacro, const Refs = {}>(
+		macro: ObjectMacroDefs<
+			NewMacro,
+			MergeSchema<
+				Volatile['schema'],
+				MergeSchema<Ephemeral['schema'], Metadata['schema']>
+			>,
+			MergeScopedSchemas<
+				Metadata['schemas'],
+				Ephemeral['schemas'],
+				Volatile['schemas']
+			>,
+			Singleton & {
+				derive: Partial<Ephemeral['derive'] & Volatile['derive']>
+			},
+			Definitions,
+			Metadata['macro'],
+			Metadata['macroFn'],
+			Refs
+		>
+	): Elysia<
+		BasePath,
+		Scope,
+		Singleton,
+		Definitions,
+		{
+			schema: Metadata['schema']
+			schemas: Metadata['schemas']
+			macro: Metadata['macro'] & Partial<MacroToProperty<NewMacro>>
+			macroFn: Metadata['macroFn'] & NewMacro
+			parser: Metadata['parser']
+			response: Metadata['response']
+		},
+		Routes,
+		Ephemeral,
+		Volatile
+	>
+
+	macro(macro: Macro, definition?: unknown) {
+		this.#assertMutable('macro')
+		if (definition != null || isFn(macro) || isStr(macro))
+			fail('use .macro({ name: definition })')
+
+		const m = this.#ensureMacroTable() as any
+
+		const baseline = this.macroBaseline
+
+		for (const key in macro) {
+			if (typeof macro[key] === 'object') {
+				// Function macros produce schemas later, so check only objects here.
+				if (macro[key])
+					assertHookShape(
+						macro[key] as Record<string, unknown>,
+						`.macro(${key})`,
+						'resolve' in macro ? macro : m
+					)
+
+				macro[key] = hookToGuard(macro[key] as any) as any
+			}
+
+			if (this.hash !== undefined && !macroOrigin.has(macro[key] as any))
+				macroOrigin.set(macro[key] as any, this.hash)
+
+			if (
+				baseline?.has(key) &&
+				key in m &&
+				(m as any)[key] !== macro[key]
+			)
+				duplicateMacroError(key)
+		}
+
+		assign(m, macro)
+
+		invalidateMacroEpoch()
+
+		return this as any
+	}
+
+	'~applyMacro'(
+		input: Partial<AnyLocalHook>,
+		toApply: Partial<AnyLocalHook> = input,
+		iteration = 0,
+		// seed: [fn, role, path below the seed, ...] its expansion installed
+		seen = new Map<string | Partial<AnyLocalHook>, unknown[]>(),
+		insertions = new Map<string, number>(),
+		path: readonly string[] = topPath,
+		// the seeds being expanded, with the length of their key path
+		installs: [unknown[], number][] = []
+	): Partial<AnyLocalHook> {
+		if (iteration >= 16) return input
+		const macro = this['~ext']?.macro
+
+		if (!macro) return input
+
+		const record = (
+			fn: unknown,
+			role: string,
+			keys: readonly string[],
+			seeds: [unknown[], number][]
+		) => {
+			if (!isFn(fn)) return
+
+			let source = macroSource.get(input)
+			if (!source) macroSource.set(input, (source = []))
+
+			source.push(fn, role, keys)
+			for (const [installed, depth] of seeds)
+				installed.push(fn, role, keys.slice(depth))
+		}
+
+		for (const [key, value] of entries(toApply)) {
+			if (key in macro === false) continue
+
+			const keys = pathOf(path, key)
+
+			const isFunction: boolean = isFn(macro[key])
+			const hook: Partial<AppHook & Macro> = isFunction
+				? (macro[key] as (v: unknown) => Partial<AppHook & Macro>)(
+						value
+					)
+				: (macro[key] as Partial<AppHook & Macro>)
+
+			if (!hook || (!isFunction && value === false)) {
+				delete (input as any)[key]
+				continue
+			}
+
+			let seed: string | Partial<AnyLocalHook>
+			if (isFunction) {
+				const src = hook.seed ?? value
+				const type = typeof src
+				seed = `${key}\0${type}\0${
+					src === null || type !== 'object'
+						? serializeMacroSeed('', src)
+						: JSON.stringify(src, serializeMacroSeed)
+				}`
+			} else seed = hook
+
+			const installed = seen.get(seed)
+			if (installed) {
+				// a copy: a macro that nests itself is among `installs`
+				const repeated = installed.slice()
+				for (let i = 0; i < repeated.length; i += 3) {
+					let full = keys
+					for (const below of repeated[i + 2] as string[])
+						full = pathOf(full, below)
+					record(
+						repeated[i],
+						repeated[i + 1] as string,
+						full,
+						installs
+					)
+				}
+
+				continue
+			}
+
+			if (isFunction) {
+				assertNoResolve(
+					hook as Record<string, unknown>,
+					`.macro(${key})`,
+					macro
+				)
+				hookToGuard(hook)
+			}
+
+			const own: unknown[] = []
+			seen.set(seed, own)
+			const nested: [unknown[], number][] = [
+				...installs,
+				[own, keys.length]
+			]
+
+			for (const k in hook) {
+				const v = (hook as any)[k]
+
+				if (k === 'seed' || k === 'meta' || k === '$type') continue
+				if (k === 'introspect') {
+					if (v) (input['~introspect'] ??= []).push(v)
+				} else if (k === 'detail') {
+					input.detail = mergeDetail(input.detail, v, true)
+				} else if (k in macro) {
+					this['~applyMacro'](
+						input,
+						{ [k]: v },
+						iteration + 1,
+						seen,
+						insertions,
+						keys,
+						nested
+					)
+				} else if (k === 'schema' || schemaProperties.has(k)) {
+					if (k === 'schema' || v != null)
+						coalesceSchemas(
+							((input as any).schemas ||= []),
+							k === 'schema' ? list(v) : [{ [k]: v }]
+						)
+				} else {
+					if (eventProperties.has(k) || k === 'derive') {
+						const incoming = list(v)
+						const existing = k in input ? list(input[k]) : []
+						// every occurrence runs (Elysia 1): two macros, or a macro and
+						// the route, may share one function
+						const at = insertions.get(k) ?? 0
+						input[k] = existing.toSpliced(at, 0, ...incoming)
+						insertions.set(k, at + incoming.length)
+					} else if (k in input) {
+						if (isArray(input[k])) {
+							for (const item of list(v))
+								if (!input[k].includes(item))
+									input[k].unshift(item)
+						} else if (input[k] !== v) input[k] = [v, input[k]]
+					} else input[k] = isArray(v) ? v.slice() : v
+
+					for (const fn of list(v)) record(fn, k, keys, nested)
+				}
+
+				delete (input as any)[key]
+			}
+		}
+
+		return input
+	}
+
+	/**
+	 * Merge a plugin instance
+	 */
+	use<const NewElysia extends AnyElysia>(
+		instance: NewElysia
+	): Elysia<
+		BasePath,
+		Scope,
+		{
+			decorator: Singleton['decorator'] &
+				NewElysia['~Singleton']['decorator']
+			store: Prettify<
+				Singleton['store'] & NewElysia['~Singleton']['store']
+			>
+			derive: Singleton['derive'] & NewElysia['~Singleton']['derive']
+		},
+		{
+			typebox: Definitions['typebox'] &
+				NewElysia['~Definitions']['typebox']
+			error: [
+				...Definitions['error'],
+				...NewElysia['~Definitions']['error']
+			]
+		},
+		MergeMetadata<Metadata, NewElysia['~Metadata']>,
+		BasePath extends ``
+			? Routes &
+					ResolveUsedRouteErrors<
+						NewElysia['~Routes'],
+						[
+							...Definitions['error'],
+							...Ephemeral['error'],
+							...Volatile['error']
+						],
+						ParentResponse<Metadata, Ephemeral, Volatile>,
+						ParentInput<Metadata, Ephemeral, Volatile>
+					>
+			: Routes &
+					UsedRoutesUnder<
+						BasePath,
+						ResolveUsedRouteErrors<
+							NewElysia['~Routes'],
+							[
+								...Definitions['error'],
+								...Ephemeral['error'],
+								...Volatile['error']
+							],
+							ParentResponse<Metadata, Ephemeral, Volatile>,
+							ParentInput<Metadata, Ephemeral, Volatile>
+						>
+					>,
+		Ephemeral,
+		{
+			derive: Volatile['derive'] & NewElysia['~Ephemeral']['derive']
+			schema: Volatile['schema'] & NewElysia['~Ephemeral']['schema']
+			schemas: Volatile['schemas'] & NewElysia['~Ephemeral']['schemas']
+			response: UnionResponseStatus<
+				Volatile['response'],
+				NewElysia['~Ephemeral']['response']
+			>
+			error: [...Volatile['error'], ...NewElysia['~Ephemeral']['error']]
+		}
+	>
+
+	/**
+	 * Merge multiple plugin instances, or a factory returning them
+	 *
+	 * A factory taking no `app` has its array inferred by the instance
+	 * overload above, as an array rather than a tuple, so its plugins are
+	 * lost: return it `as const`
+	 */
+	use<
+		const Instances extends AnyElysia[],
+		const Param extends AnyElysia = this
+	>(
+		instances: Instances | ((app: Param) => readonly [...Instances])
+	): MergeElysiaInstances<
+		Instances,
+		BasePath,
+		Scope,
+		Singleton,
+		Definitions,
+		Metadata,
+		Ephemeral,
+		Volatile,
+		Routes
+	>
+
+	/**
+	 * Inline functional plugin
+	 *
+	 * A factory that ignores `app` is assumed to return a new instance, used
+	 * as a plugin the same way as `.use(instance)`. One returning the parent
+	 * it captured is mistyped, types can't see instance identity. A factory
+	 * declaring a parameter, even an optional one, is typed as returning `app`
+	 */
+	use<
+		const NewElysia extends AnyElysia,
+		const Param extends AnyElysia = this,
+		// The factory itself, to tell whether it takes `app`
+		const Factory = unknown
+	>(
+		plugin: Factory & ((app: Param) => NewElysia)
+	): IgnoresApp<Factory> extends true
+		? Elysia<
+				BasePath,
+				Scope,
+				{
+					decorator: Singleton['decorator'] &
+						NewElysia['~Singleton']['decorator']
+					store: Prettify<
+						Singleton['store'] & NewElysia['~Singleton']['store']
+					>
+					derive: Singleton['derive'] &
+						NewElysia['~Singleton']['derive']
+				},
+				{
+					typebox: Definitions['typebox'] &
+						NewElysia['~Definitions']['typebox']
+					error: [
+						...Definitions['error'],
+						...NewElysia['~Definitions']['error']
+					]
+				},
+				MergeMetadata<Metadata, NewElysia['~Metadata']>,
+				BasePath extends ``
+					? Routes &
+							ResolveUsedRouteErrors<
+								NewElysia['~Routes'],
+								[
+									...Definitions['error'],
+									...Ephemeral['error'],
+									...Volatile['error']
+								],
+								ParentResponse<Metadata, Ephemeral, Volatile>,
+								ParentInput<Metadata, Ephemeral, Volatile>
+							>
+					: Routes &
+							UsedRoutesUnder<
+								BasePath,
+								ResolveUsedRouteErrors<
+									NewElysia['~Routes'],
+									[
+										...Definitions['error'],
+										...Ephemeral['error'],
+										...Volatile['error']
+									],
+									ParentResponse<
+										Metadata,
+										Ephemeral,
+										Volatile
+									>,
+									ParentInput<Metadata, Ephemeral, Volatile>
+								>
+							>,
+				Ephemeral,
+				{
+					derive: Volatile['derive'] &
+						NewElysia['~Ephemeral']['derive']
+					schema: Volatile['schema'] &
+						NewElysia['~Ephemeral']['schema']
+					schemas: Volatile['schemas'] &
+						NewElysia['~Ephemeral']['schemas']
+					response: UnionResponseStatus<
+						Volatile['response'],
+						NewElysia['~Ephemeral']['response']
+					>
+					error: [
+						...Volatile['error'],
+						...NewElysia['~Ephemeral']['error']
+					]
+				}
+			>
+		: Elysia<
+				BasePath,
+				Scope,
+				{
+					decorator: Singleton['decorator'] &
+						NewElysia['~Singleton']['decorator']
+					store: Prettify<
+						Singleton['store'] & NewElysia['~Singleton']['store']
+					>
+					derive: Singleton['derive'] &
+						NewElysia['~Singleton']['derive']
+				},
+				{
+					typebox: Definitions['typebox'] &
+						NewElysia['~Definitions']['typebox']
+					error: [
+						...Definitions['error'],
+						...NewElysia['~Definitions']['error']
+					]
+				},
+				MergeMetadata<Metadata, NewElysia['~Metadata']>,
+				BasePath extends ``
+					? Routes & NewElysia['~Routes']
+					: Routes & CreateEden<BasePath, NewElysia['~Routes']>,
+				{
+					derive: Ephemeral['derive'] &
+						NewElysia['~Ephemeral']['derive']
+					schema: Ephemeral['schema'] &
+						NewElysia['~Ephemeral']['schema']
+					schemas: Ephemeral['schemas'] &
+						NewElysia['~Ephemeral']['schemas']
+					response: UnionResponseStatus<
+						Ephemeral['response'],
+						NewElysia['~Ephemeral']['response']
+					>
+					error: NewElysia['~Ephemeral']['error']
+				},
+				{
+					derive: Volatile['derive'] &
+						NewElysia['~Volatile']['derive']
+					schema: Volatile['schema'] &
+						NewElysia['~Volatile']['schema']
+					schemas: Volatile['schemas'] &
+						NewElysia['~Volatile']['schemas']
+					response: UnionResponseStatus<
+						Volatile['response'],
+						NewElysia['~Volatile']['response']
+					>
+					error: NewElysia['~Volatile']['error']
+				}
+			>
+
+	/**
+	 * async plugin instance
+	 *
+	 * A factory that ignores `app` is assumed to resolve to a new instance,
+	 * used as a plugin the same way. One resolving to the parent it captured
+	 * is mistyped, types can't see instance identity. A factory declaring a
+	 * parameter, even an optional one, is typed as returning `app`, see the
+	 * async functional plugin below
+	 */
+	use<const NewElysia extends AnyElysia>(
+		instance:
+			| Promise<NewElysia | { default: NewElysia }>
+			| ((
+					app?: NotTheParent
+			  ) => MaybePromise<NewElysia | { default: NewElysia }>)
+	): Elysia<
+		BasePath,
+		Scope,
+		{
+			decorator: Singleton['decorator'] &
+				NewElysia['~Singleton']['decorator']
+			store: Prettify<
+				Singleton['store'] & NewElysia['~Singleton']['store']
+			>
+			derive: Singleton['derive'] &
+				Partial<NewElysia['~Singleton']['derive']>
+		},
+		{
+			typebox: Definitions['typebox'] &
+				NewElysia['~Definitions']['typebox']
+			error: [
+				...Definitions['error'],
+				...NewElysia['~Definitions']['error']
+			]
+		},
+		MergeMetadata<Metadata, NewElysia['~Metadata']>,
+		BasePath extends ``
+			? Routes &
+					ResolveUsedRouteErrors<
+						NewElysia['~Routes'],
+						[
+							...Definitions['error'],
+							...Ephemeral['error'],
+							...Volatile['error']
+						],
+						ParentResponse<Metadata, Ephemeral, Volatile>,
+						ParentInput<Metadata, Ephemeral, Volatile>
+					>
+			: Routes &
+					UsedRoutesUnder<
+						BasePath,
+						ResolveUsedRouteErrors<
+							NewElysia['~Routes'],
+							[
+								...Definitions['error'],
+								...Ephemeral['error'],
+								...Volatile['error']
+							],
+							ParentResponse<Metadata, Ephemeral, Volatile>,
+							ParentInput<Metadata, Ephemeral, Volatile>
+						>
+					>,
+		Ephemeral,
+		{
+			derive: Volatile['derive'] &
+				Partial<NewElysia['~Ephemeral']['derive']>
+			schema: Volatile['schema'] & NewElysia['~Ephemeral']['schema']
+			schemas: Volatile['schemas'] & NewElysia['~Ephemeral']['schemas']
+			response: UnionResponseStatus<
+				Volatile['response'],
+				NewElysia['~Ephemeral']['response']
+			>
+			error: [...Volatile['error'], ...NewElysia['~Ephemeral']['error']]
+		}
+	>
+
+	/**
+	 * Async functional plugin
+	 */
+	use<
+		const NewElysia extends AnyElysia,
+		const Param extends AnyElysia = this
+	>(
+		plugin:
+			| ((app: Param) => Promise<NewElysia>)
+			| Promise<(app: Param) => MaybePromise<NewElysia>>
+			| Promise<{ default: (app: Param) => MaybePromise<NewElysia> }>
+	): Elysia<
+		BasePath,
+		Scope,
+		{
+			decorator: Singleton['decorator'] &
+				NewElysia['~Singleton']['decorator']
+			store: Prettify<
+				Singleton['store'] & NewElysia['~Singleton']['store']
+			>
+			derive: Singleton['derive'] &
+				Partial<NewElysia['~Singleton']['derive']>
+		},
+		{
+			typebox: Definitions['typebox'] &
+				NewElysia['~Definitions']['typebox']
+			error: [
+				...Definitions['error'],
+				...NewElysia['~Definitions']['error']
+			]
+		},
+		MergeMetadata<Metadata, NewElysia['~Metadata']>,
+		BasePath extends ``
+			? Routes & NewElysia['~Routes']
+			: Routes & CreateEden<BasePath, NewElysia['~Routes']>,
+		{
+			derive: Ephemeral['derive'] &
+				Partial<NewElysia['~Ephemeral']['derive']>
+			schema: Ephemeral['schema'] & NewElysia['~Ephemeral']['schema']
+			schemas: Ephemeral['schemas'] & NewElysia['~Ephemeral']['schemas']
+			response: UnionResponseStatus<
+				Ephemeral['response'],
+				NewElysia['~Ephemeral']['response']
+			>
+			error: NewElysia['~Ephemeral']['error']
+		},
+		{
+			derive: Volatile['derive'] &
+				Partial<NewElysia['~Volatile']['derive']>
+			schema: Volatile['schema'] & NewElysia['~Volatile']['schema']
+			schemas: Volatile['schemas'] & NewElysia['~Volatile']['schemas']
+			response: UnionResponseStatus<
+				Volatile['response'],
+				NewElysia['~Volatile']['response']
+			>
+			error: NewElysia['~Volatile']['error']
+		}
+	>
+
+	/**
+	 * Fallback for values the typed overloads cannot model
+	 */
+	use(
+		app:
+			| MaybePromise<
+					| AnyElysia
+					| AnyElysia[]
+					| { default: unknown }
+					| ((app: any) => unknown)
+			  >
+			| null
+			| undefined
+	): this
+
+	use(app: any): any {
+		if (!app) return this
+		this.#assertTableMutable('use')
+
+		if (isFn(app)) return this.#useFn(app)
+
+		if (isThenable(app)) return this.#useAsync(app as Promise<any>)
+
+		if (isArray(app)) {
+			for (const plugin of app) this.use(plugin)
+			return this
+		}
+
+		if (typeof app === 'object' && app.default && !('~config' in app))
+			return this.use(app.default)
+
+		if (app === this) return this
+		if (app.pending) return this.#useAsync(app.modules.then(() => app))
+
+		this.#use(app)
+
+		return this
+	}
+
+	// only a named plugin has an identity to look up
+	has(plugin: AnyElysia) {
+		return this.childrenHash?.has(plugin.hash!) ?? false
+	}
+
+	#useFn(app: (app: any) => unknown) {
+		const prevBaseline = this.macroBaseline
+		const baseline = new Set<string>()
+		const existingMacro = this['~ext']?.macro
+
+		if (existingMacro) for (const k in existingMacro) baseline.add(k)
+		this.macroBaseline = baseline
+
+		let wantSnapshot = false
+		let settled = false
+		let beforeMacro: Map<string, unknown> | undefined
+
+		queueMicrotask(() => {
+			if (wantSnapshot && !settled) {
+				beforeMacro = new Map(entries(this['~ext']?.macro ?? {}))
+				;(this.macroSnapshots ??= new Set()).add(beforeMacro)
+			}
+		})
+
+		let result: unknown
+		try {
+			result = app(this)
+		} finally {
+			this.macroBaseline = prevBaseline
+		}
+
+		if (isThenable(result)) {
+			wantSnapshot = true
+			const finish = () => {
+				settled = true
+				if (beforeMacro) this.macroSnapshots?.delete(beforeMacro)
+			}
+
+			return this.#useAsync(
+				Promise.resolve(result).then(
+					(value) => {
+						finish()
+
+						const after = beforeMacro && this['~ext']?.macro
+						if (after)
+							for (const [k, def] of entries(after))
+								if (beforeMacro!.get(k) !== def)
+									throw new Error(
+										`Macro ${k} can only run in sync plugin`
+									)
+
+						return value
+					},
+					(err) => {
+						finish()
+						throw err
+					}
+				)
+			)
+		}
+
+		if (!result || result === this) return this
+
+		return this.use(result as any)
+	}
+
+	#use(app: AnyElysia) {
+		let addedByThisCall: Set<number> | undefined
+		// seen below: the rows of the children that brought it
+		let below: number[] | undefined
+		const addHash = (h: number, rows: true | number[]) => {
+			;(this.childrenHash ??= new Map()).set(h, rows)
+			;(addedByThisCall ??= new Set()).add(h)
+		}
+
+		const name = app['~config']?.name
+		if (name) {
+			const hash = app.hash!
+			const installed = this.childrenHash?.get(hash)
+			if (installed === true) return
+
+			if (installed) below = installed
+			// set before `#assertMacroUnique`, which rolls back what it added
+			else addHash(hash, true)
+		}
+
+		if (app.childrenHash && !app['~scopeChild'])
+			for (const h of app.childrenHash.keys())
+				if (!this.childrenHash?.has(h)) addHash(h, [])
+
+		if (app['~ext']) this.#assertMacroUnique(app, addedByThisCall)
+		if (below) this.childrenHash!.set(app.hash!, true)
+		if (app['~hasTrace']) this['~hasTrace'] = true
+
+		const childRoutes =
+			app.declaredRoutes ??
+			(app['~routeTable']?.length ? app['~routes'] : undefined)
+		if (childRoutes?.length) {
+			if (app['~hasWS']) this['~hasWS'] = true
+
+			this.#emitChildRoutes(
+				app,
+				childRoutes,
+				this['~hookChain'],
+				name,
+				below
+			)
+		}
+
+		if (app['~scopeChildren']) this['~scopeChildren'] = true
+
+		const hookChain = app['~hookChain']
+		if (app['~ext']) this.#absorbExt(app, addedByThisCall, !!below)
+		if (hookChain) this.#propagateHooks(app, hookChain)
+	}
+
+	/**
+	 * Reject a second, unrelated definition of an already-registered macro.
+	 * Split out of `#use` for the same reason as `#absorbExt`.
+	 */
+	#assertMacroUnique(
+		app: AnyElysia,
+		addedByThisCall: Set<number> | undefined
+	) {
+		const incomingMacro = app['~ext']?.macro as
+			| Record<string, unknown>
+			| undefined
+		const existingMacro = this['~ext']?.macro as
+			| Record<string, unknown>
+			| undefined
+
+		if (incomingMacro && existingMacro && !app['~scopeChild'])
+			for (const macroName in incomingMacro) {
+				if (!(macroName in existingMacro)) continue
+
+				const existing = existingMacro[macroName]
+				const incoming = incomingMacro[macroName]
+				if (existing === incoming) continue
+
+				const origin = macroOrigin.get(existing as any)
+				if (
+					origin !== undefined &&
+					origin === macroOrigin.get(incoming as any)
+				)
+					continue
+
+				if (addedByThisCall)
+					for (const h of addedByThisCall)
+						this.childrenHash!.delete(h)
+
+				duplicateMacroError(macroName)
+			}
+	}
+
+	/**
+	 * Merge the absorbed app's `~ext` container into this one.
+	 *
+	 * `#use` needed a frame wide enough for every local in this block + `#propagateHooks`
+	 * JSC pays that width on *entry*, before a single field is read
+	 *
+	 * Keep the cold blocks in their own frames.
+	 */
+	#absorbExt(
+		app: AnyElysia,
+		addedByThisCall: Set<number> | undefined,
+		// what this instance has already wins: only missing entries are added
+		append?: boolean
+	) {
+		const source = app['~ext']!
+		const { decorator, store, macro, hoc, setup, cleanup, capability } =
+			source
+
+		const ext = this.#ext
+
+		if (app.scopeParent === this)
+			for (const field of sharedTables)
+				if (source[field])
+					(ext as Record<string, unknown>)[field] ??= source[field]
+
+		if (decorator && decorator !== ext.decorator) {
+			if (ext.decorator)
+				mergeDeep(
+					ext.decorator,
+					decorator,
+					undefined,
+					!append,
+					false,
+					undefined,
+					{ map: undefined }
+				)
+			else ext.decorator = clonePlainDecorators(decorator)
+
+			markStoredSingletons(ext.decorator, decorator)
+		}
+
+		if (store && store !== ext.store) {
+			if (ext.store) mergeDeep(ext.store, store, undefined, !append)
+			else ext.store = assign(nullObject(), store)
+		}
+		// an older copy's table, or a group mapper writing the shared table in
+		// place, can hand over an own `__proto__`
+		if (ext.store) stripDangerous(ext.store)
+
+		for (let i = 2; i < 5; i++) {
+			const field = sharedTables[i]
+			const table: any = source[field]
+			const target: any = ext[field]
+
+			if (table && table !== target)
+				if (target && append) {
+					for (const key in table)
+						if (!(key in target)) target[key] = table[key]
+				} else ext[field] = assign(target ?? nullObject(), table)
+		}
+
+		if (macro) {
+			// a plugin seen below adds only what this instance lacks, as a
+			// scope child's plugin macros do
+			const fill = app['~scopeChild'] || append
+			const incoming = fill && !append ? app.pluginMacros : entries(macro)
+			let changed = !fill
+
+			if (incoming) {
+				let target: any = changed ? this.#ensureMacroTable() : undefined
+
+				for (const [name, def] of incoming) {
+					target ??= this.#ensureMacroTable()
+					if (!fill || !(name in target)) {
+						target[name] = def
+						changed = true
+
+						if (this['~scopeChild'])
+							(this.pluginMacros ??= new Map()).set(name, def)
+					}
+				}
+			}
+
+			if (changed) invalidateMacroEpoch()
+		}
+
+		if (hoc) {
+			const childrenHash = this.childrenHash
+			const target = (ext.hoc ??= [])
+			const origins = (ext.hocOrigin ??= [])
+
+			let index = extCallbackIndexes.get(target) as HocIndex | undefined
+			if (!index)
+				extCallbackIndexes.set(target, (index = { i: 0, m: new Map() }))
+			const m = index.m
+			for (; index.i < target.length; index.i++)
+				addHoc(m, target[index.i], origins[index.i], true)
+
+			for (let i = 0; i < hoc.length; i++) {
+				const fn = hoc[i]
+
+				const registration = source.hocOrigin?.[i] ?? app.hash
+				const origin =
+					typeof registration === 'object'
+						? (registration.origin ??= app.hash)
+						: registration
+
+				// that plugin is installed here already, or already wrapped
+				if (
+					(origin !== undefined &&
+						childrenHash?.has(origin) &&
+						!addedByThisCall?.has(origin)) ||
+					!addHoc(m, fn, registration)
+				)
+					continue
+
+				origins.push(registration)
+				index.i = target.push(fn)
+			}
+		}
+		if (setup) ext.setup = mergeExtCallbacks(ext.setup, setup)
+		if (cleanup) ext.cleanup = mergeExtCallbacks(ext.cleanup, cleanup)
+
+		if (capability) {
+			const target = (ext.capability ??= nullObject())
+
+			if (capability.trace)
+				target.trace ??= { provider: capability.trace.provider }
+
+			if (capability.ws) {
+				const incomingOptions = capability.ws.options
+				const existing = (target.ws ??= {
+					provider: capability.ws.provider,
+					options: undefined
+				})
+
+				if (incomingOptions?.length) {
+					const options: WSOptionsEntry[] = (existing.options ??= [])
+					const seen = new Set(options.map((e) => e.origin))
+
+					for (const entry of incomingOptions)
+						if (!seen.has(entry.origin)) {
+							seen.add(entry.origin)
+							options.push({
+								depth: entry.depth + 1,
+								value: entry.value,
+								origin: entry.origin
+							})
+						}
+				}
+			}
+		}
+	}
+
+	/**
+	 * Republish the absorbed app's plugin/global hooks onto this instance's chain.
+	 * Split out from #use, see #absorbExt
+	 */
+	#propagateHooks(app: AnyElysia, hookChain: ChainNode | undefined) {
+		const nodes = useNodesBuffer
+		nodes.length = 0
+		for (
+			let cur: ChainNode | undefined = hookChain;
+			cur;
+			cur = (cur as Extract<ChainNode, { added: unknown }>).parent
+		)
+			nodes.push(cur)
+
+		const scopeChild = app['~scopeChild']
+		const requests = requestOrigins.get(this)
+		let installing: Set<number> | undefined
+		let keys = chainKeys.get(this)
+		let admitted: number | undefined
+		let admittedMore: Set<number> | undefined
+
+		// one node per registration, in order, each keeping its plugin
+		for (let i = nodes.length - 1; i >= 0; i--) {
+			const node = nodes[i] as Extract<ChainNode, { added: unknown }>
+			const scope = node.scope
+			if (scope === 'plugin' ? node.propagated : scope !== 'global')
+				continue
+
+			// a callback's hooks cover only the routes it produced (Elysia 1
+			// sandbox); `request` runs before routing, on the full chain
+			let source = node.added
+			if (scopeChild) {
+				const request = (source as Partial<AppHook>).request
+				if (!request) continue
+
+				source = nullObject()
+				;(source as Partial<AppHook>).request = request
+			}
+
+			// a key is only given to a registration with hooks
+			if ((node.key === undefined || scopeChild) && hollow(source))
+				continue
+
+			// a registration without a named plugin takes the first one it
+			// passes through (Elysia 1 `injectChecksum`)
+			const origin = node.origin ?? app.hash
+			let added = source
+			const registration = node.registration ?? node
+			let key = node.key
+			let dup: true | undefined
+
+			const held = key === undefined ? undefined : keys?.get(key)
+			if (held) {
+				// on this chain already: only its standalone schemas validate
+				// again, unless it follows a new one of its plugin (a keyed
+				// copy's `origin` is the plugin that named it): then it is
+				// copied again, see above. Only the same registration is: a
+				// same-name twin's order is not the plugin's (D1 variants), and
+				// re-copying them is what made repeated variant uses quadratic.
+				// Ceiling: per receiver and plugin instance, one copy per
+				// registration per admitting `.use()`; a call admits only when
+				// `.as()` exported a registration older than one already here
+				if (
+					scopeChild ||
+					held !== registration ||
+					(origin !== admitted && !admittedMore?.has(origin!))
+				) {
+					const schemas = (source as { schemas?: unknown }).schemas
+					if (!schemas) continue
+
+					added = nullObject()
+					;(added as { schemas?: unknown }).schemas = schemas
+					key = undefined
+				} else dup = true
+			} else if (key !== undefined && origin !== admitted)
+				if (admitted === undefined) admitted = origin
+				else (admittedMore ??= new Set()).add(origin!)
+
+			// a named plugin's `request` hooks are installed once per app, by
+			// the first `.use()` that brings any (a later one adds none)
+			let dropRequest = false
+			if (
+				origin !== undefined &&
+				hasHook((added as Partial<AppHook>).request)
+			)
+				if (requests?.has(origin) && !installing?.has(origin))
+					dropRequest = true
+				else (installing ??= new Set()).add(origin)
+
+			if ('schema' in added || dropRequest) {
+				if (added === source) added = assign(nullObject(), source)
+				delete (added as any).schema
+				if (dropRequest) delete (added as any).request
+			}
+
+			if (added !== source && hollow(added)) continue
+
+			// an unnamed plugin's registration is named by the first named
+			// instance it reaches
+			if (key === undefined && !held) key = this.#nameRegistration()
+
+			// a lifted `request` is not the whole registration: a later
+			// `.use()` still installs the rest
+			if (key !== undefined && !dup && !scopeChild) {
+				if (!keys) chainKeys.set(this, (keys = new Map()))
+				keys.set(key, registration)
+			}
+
+			this.#pushChainNode(
+				added,
+				scope,
+				registration,
+				origin,
+				scopeChild ? app : undefined,
+				key,
+				dup
+			)
+		}
+
+		if (installing)
+			if (requests) for (const origin of installing) requests.add(origin)
+			else requestOrigins.set(this, installing)
+
+		nodes.length = 0
+	}
+
+	#emitChildRoutes(
+		app: AnyElysia,
+		declared: readonly InternalRoute[],
+		preChain: ChainNode | undefined,
+		name: string | undefined,
+		below: number[] | undefined
+	) {
+		const limit = declared.length
+		const from = this.#declared()?.length ?? 0
+
+		// a child brought this plugin first: its copy of a route stays
+		let served: Set<string> | undefined
+		if (below) {
+			const rows = this.#declared()!
+			served = new Set()
+
+			for (let i = 0; i < below.length; i += 2)
+				for (let row = below[i]; row < below[i + 1]; row++)
+					served.add(rows[row][0] + ' ' + rows[row][1])
+		}
+
+		const callback = app['~scopeChild'] ? app['~hookChain'] : undefined
+		let lastChildChain: ChainNode | undefined
+		let lastCombined: ChainNode | undefined
+		let lastInner: ChainNode | undefined | null = null
+		let lastCovered: ChainNode | undefined
+
+		for (let i = 0; i < limit; i++) {
+			const route = declared[i]
+			const childChain = route[6]
+			const cookieConfig = mergeCookieConfig(
+				app['~config']?.cookie,
+				routeCookieConfigs.get(app)?.[i]
+			)
+			let inheritedChain: ChainNode | undefined
+
+			if (childChain === undefined) inheritedChain = preChain
+			else if (preChain === undefined) inheritedChain = childChain
+			else if (childChain === lastChildChain)
+				inheritedChain = lastCombined
+			else {
+				lastChildChain = childChain
+				inheritedChain = lastCombined = {
+					combine: childChain,
+					over: preChain,
+					refs: childChain.refs || preChain.refs
+				}
+			}
+
+			if (callback) {
+				if (inheritedChain !== lastInner) {
+					lastInner = inheritedChain
+					lastCovered = {
+						combine: inheritedChain,
+						over: undefined,
+						callback,
+						inner: childChain,
+						refs: !!(inheritedChain?.refs || callback.refs)
+					}
+				}
+
+				inheritedChain = lastCovered
+			}
+
+			const prefix = this['~Prefix']
+			const macroScope =
+				route[7] ??
+				(this['~scopeChild'] &&
+				(route[3] as AnyElysia | undefined)?.['~scopeChild'] !== true
+					? this
+					: undefined)
+
+			let nextRoute = route
+			if (
+				inheritedChain !== route[6] ||
+				prefix ||
+				macroScope !== route[7]
+			) {
+				const copy = route.slice() as any[]
+				if (prefix) copy[1] = joinPath(prefix, route[1])
+				copy[6] = inheritedChain
+				copy[7] = macroScope
+				nextRoute = copy as unknown as InternalRoute
+			}
+
+			if (served?.has(nextRoute[0] + ' ' + nextRoute[1])) continue
+
+			this.#registerRoute(nextRoute, name, cookieConfig)
+		}
+
+		// a later direct `.use()` of a named plugin this child carries
+		// keeps these rows
+		if (app.childrenHash && !app['~scopeChild']) {
+			const to = this.#declared()?.length ?? 0
+
+			if (to > from)
+				for (const h of app.childrenHash.keys()) {
+					const rows = this.childrenHash!.get(h)
+					if (rows !== true) rows!.push(from, to)
+				}
+		}
+	}
+
+	get modules(): Promise<void> {
+		const ready = this.ready
+
+		if (!ready) {
+			if (this._error !== undefined)
+				return Promise.reject(this._error.error)
+			return Promise.resolve()
+		}
+
+		return ready.then(() => {
+			if (this._error !== undefined) throw this._error.error
+
+			// module may register another async plugin (nested async) and extends the chain
+			if (this.ready && this.ready !== ready) return this.modules
+		})
+	}
+
+	get pending() {
+		return this.#pending > 0
+	}
+
+	#useAsync(promise: Promise<any>): this {
+		// `_error` is never cleared here: a plugin that failed earlier may have
+		// been the auth gate, a later one must not reopen the app
+		this.#pending++
+
+		const fail = (err: unknown) => {
+			this._error ??= { error: err }
+			console.error(err)
+		}
+
+		const next: Promise<void> = (this.ready ?? Promise.resolve())
+			.then(() => promise)
+			.then((plugin) => {
+				const snapshots = this.macroSnapshots
+				const before = snapshots?.size
+					? new Map(entries(this['~ext']?.macro ?? {}))
+					: undefined
+
+				// what this plugin still waits for lands before the next plugin
+				const queued = this.ready
+				this.ready = undefined
+
+				if (plugin)
+					try {
+						this.use(plugin)
+					} catch (err) {
+						fail(err)
+					}
+
+				const nested = this.ready
+				this.ready = queued
+
+				const after = before && this['~ext']?.macro
+				if (after)
+					for (const [k, def] of entries(after))
+						if (before!.get(k) !== def)
+							for (const snap of snapshots!)
+								if (
+									snap.has(k) === before!.has(k) &&
+									snap.get(k) === before!.get(k)
+								)
+									snap.set(k, def)
+
+				return nested
+			})
+			.finally(() => {
+				this.#pending--
+			})
+			.then(() => {}, fail)
+			.finally(() => {
+				if (this.#pending > 0 || this.ready !== next) return
+
+				this.ready = undefined
+				this.#invalidateRouter()
+				clearContextCache(this)
+
+				// only an instance that served rebuilds: a plugin is merged by its
+				// parent, built alone it lacks the parent's models and AOT manifest
+				if (this['~map'])
+					try {
+						this.#buildRouter(false)
+					} catch (error) {
+						this._error ??= { error }
+					}
+			})
+
+		this.ready = next
+
+		return this
+	}
+
+	#add(
+		method: string,
+		path: string,
+		hookOrFn: unknown,
+		fn?: unknown,
+		hasHook = fn !== undefined
+	) {
+		if (this['~Prefix']) path = joinPath(this['~Prefix'], path)
+		else if (path && path.charCodeAt(0) !== 47) path = '/' + path
+
+		const verbName = () => (method === '*' ? 'all' : method.toLowerCase())
+		if (isFn(hookOrFn) && isPlainObject(fn) && !hasHookKeys(hookOrFn)) {
+			const macro = this['~ext']?.macro
+			if (
+				hasHookKeys(fn) ||
+				(macro && keys(fn).some((k) => k in macro))
+			)
+				fail(
+					`.${verbName()}('${path}', handler, hook) is a legacy order, use (path, hook, handler) instead`
+				)
+		}
+
+		if (hasHook && hookOrFn)
+			assertHookShape(
+				hookOrFn as Record<string, unknown>,
+				`${method} ${path}`,
+				this['~ext']?.macro
+			)
+
+		const handler = hasHook ? fn : hookOrFn
+		const hook = hasHook
+			? snapshotHook(hookOrFn as Partial<AnyLocalHook>, this.models)
+			: undefined
+
+		const appHook = this['~hookChain']
+		const verb = this['~generation'] === undefined ? 'route' : verbName()
+		const row: any[] = [method, path, handler, this]
+		if (hook || appHook) row.push(hook)
+		if (appHook) row.push(appHook)
+
+		this.#registerRoute(
+			row as unknown as InternalRoute,
+			undefined,
+			undefined,
+			verb in this ? verb : 'route'
+		)
+
+		return this
+	}
+
+	#assertMutable(api: string) {
+		mutationEpoch++
+
+		if (this['~generation'] === undefined) return
+
+		// `#on` passes the event key, name its public `on*` method if it has one
+		const on = 'on' + api[0].toUpperCase() + api.slice(1)
+
+		fail(
+			`.${on in this ? on : api}() called after the app was sealed by its first request, listen or compile`
+		)
+	}
+
+	/**
+	 * `#assertMutable` for the tables a group child shares with its parents:
+	 * a child kept past its callback must not write into a sealed one
+	 */
+	#assertTableMutable(api: string) {
+		for (
+			let app: AnyElysia | undefined = this as AnyElysia;
+			app;
+			app = app.scopeParent
+		)
+			app.#assertMutable(api)
+	}
+
+	#cache(write?: boolean) {
+		const gen = this['~generation']
+		if (gen === undefined || !this.#routerBuilt || inAotBuild())
+			return false
+
+		const valid =
+			this.cachedGeneration === gen && this.cachedEpoch === mutationEpoch
+		if (!write) return valid
+		if (!valid) {
+			this.cachedGeneration = gen
+			this.cachedEpoch = mutationEpoch
+			this.cachedRoutes = this.cachedHistory = undefined
+		}
+
+		return true
+	}
+
+	#declared(create?: boolean) {
+		if (this.declaredRoutes) return this.declaredRoutes
+
+		const table = this['~routeTable']
+		if (!create && !table?.length) return
+
+		const routes: InternalRoute[] = []
+		if (table)
+			for (let i = 0; i < table.length; i++)
+				routes.push(routeRow(table, i))
+
+		// a sealed production app rebuilds the rows on every read
+		if (create || this['~generation'] === undefined || !isProduction())
+			this.declaredRoutes = routes
+
+		return routes
+	}
+
+	#registerRoute(
+		route: InternalRoute,
+		source?: string,
+		cookieConfig?: CookieConfig,
+		api = 'route'
+	) {
+		this.#assertMutable(api)
+
+		const routes = this.#declared(true)!
+		const sequence = routes.length
+		routes.push(route)
+
+		if (source) (this.routeSources ??= [])[sequence] = source
+		if (cookieConfig) {
+			let configs = routeCookieConfigs.get(this)
+			if (!configs) routeCookieConfigs.set(this, (configs = []))
+			configs[sequence] = cookieConfig
+		}
+
+		if (this.#routerBuilt || this.compiled !== undefined)
+			this.#invalidateRouter()
+	}
+
+	#invalidateRouter() {
+		this.compiled =
+			this.jitColdRemaining =
+			this.jitTable =
+			this.jitRoute =
+			this.fetchFn =
+				undefined
+		this.#routerBuilt = false
+	}
+
+	model<const Name extends string, const Model extends AnySchema>(
+		name: Name,
+		model: Model
+	): Elysia<
+		BasePath,
+		Scope,
+		Singleton,
+		{
+			typebox: Definitions['typebox'] & {
+				[name in Name]: Model
+			}
+			error: Definitions['error']
+		},
+		Metadata,
+		Routes,
+		Ephemeral,
+		Volatile
+	>
+
+	model<const Recorder extends Record<string, AnySchema>>(
+		record: Recorder
+	): Elysia<
+		BasePath,
+		Scope,
+		Singleton,
+		{
+			typebox: Definitions['typebox'] & Recorder
+			error: Definitions['error']
+		},
+		Metadata,
+		Routes,
+		Ephemeral,
+		Volatile
+	>
+
+	model<const NewType extends Record<string, AnySchema>>(
+		mapper: (
+			decorators: Definitions['typebox'] extends infer Models
+				? {
+						[Name in keyof Models]: Models[Name] extends TSchema
+							? TRef<Name & string>
+							: Models[Name]
+					}
+				: {}
+		) => NewType
+	): Elysia<
+		BasePath,
+		Scope,
+		Singleton,
+		{
+			typebox: {
+				[Name in keyof NewType]: NewType[Name] extends TRef<
+					Name & string
+				>
+					? // @ts-ignore
+						Definitions['typebox'][Name]
+					: NewType[Name]
+			}
+			error: Definitions['error']
+		},
+		Metadata,
+		Routes,
+		Ephemeral,
+		Volatile
+	>
+
+	model(
+		name: string | Record<string, AnySchema> | Function,
+		model?: AnySchema
+	): AnyElysia {
+		this.#assertTableMutable('model')
+		const models = this.#table('models')
+
+		switch (typeof name) {
+			case 'object':
+				for (const [key, value] of entries(name))
+					if (!(key in models)) models[key] = toModel(key, value)
+
+				return this
+
+			case 'function': {
+				// a mapper may edit the table in place
+				const before = assign(nullObject(), models)
+				const remapped = name(models) as Record<string, AnySchema>
+				// The same table back stays the table a group child shares
+				const next =
+					remapped === models
+						? models
+						: (nullObject() as Record<string, AnySchema>)
+				// an entry kept under its own name stays the table's clone
+				for (const key in remapped)
+					next[key] =
+						remapped[key] === before[key]
+							? before[key]
+							: toModel(key, remapped[key])
+
+				this.#ext.models = next
+
+				return this
+			}
+
+			case 'string':
+				models[name] = toModel(name, model!)
+
+				return this
+		}
+	}
+
+	/**
+	 * Registered reusable models (via `.model()`), keyed by name.
+	 */
+	get models(): Definitions['typebox'] {
+		return (this['~ext']?.models ??
+			this.scopeParent?.models ??
+			nullObject()) as Definitions['typebox']
+	}
+
+	Ref<const Key extends keyof Definitions['typebox'] & string>(key: Key) {
+		return tRef(key)
+	}
+
+	/**
+	 * ### get
+	 * Register handler for path with method [GET]
+	 *
+	 * ---
+	 * @example
+	 * ```typescript
+	 * import { Elysia, t } from 'elysia'
+	 *
+	 * new Elysia()
+	 *     .get('/', () => 'hi')
+	 *     .get('/hook', { query: t.Object({ name: t.String() }) }, () => 'hi')
+	 * ```
+	 */
+	get<
+		const Path extends string,
+		const Input extends Metadata['macro'] &
+			InputSchema<keyof Definitions['typebox'] & string> &
+			RouteHookCapture,
+		const Schema extends IntersectIfObjectSchema<
+			MergeSchema<
+				UnwrapRoute<
+					Input,
+					Definitions['typebox'],
+					JoinPath<BasePath, Path>
+				>,
+				MergeSchema<
+					Volatile['schema'],
+					MergeSchema<Ephemeral['schema'], Metadata['schema']>
+				>,
+				'',
+				undefined extends Input['params'] ? true : false
+			>,
+			MergeScopedSchemas<
+				Metadata['schemas'],
+				Ephemeral['schemas'],
+				Volatile['schemas']
+			>
+		>,
+		const Decorator extends Singleton & {
+			derive: Ephemeral['derive'] & Volatile['derive']
+		},
+		const MacroContext extends {} extends Metadata['macroFn']
+			? {}
+			: MacroToContext<
+					Metadata['macroFn'],
+					Input,
+					Definitions['typebox']
+				>,
+		const Handle extends {} extends MacroContext
+			? InlineHandlerNonMacro<NoInfer<Schema>, NoInfer<Decorator>>
+			: InlineHandler<
+					NoInfer<Schema>,
+					NoInfer<Decorator>,
+					// @ts-ignore
+					MacroContext
+				>,
+		UnknownKey extends PropertyKey = Exclude<
+			keyof Input,
+			HookObjectKey | keyof Metadata['macro']
+		>
+	>(
+		path: Path,
+		hook: LocalHook<
+			Input,
+			// @ts-ignore
+			Schema & MacroContext,
+			Decorator,
+			Definitions['error'],
+			keyof Metadata['parser']
+		> &
+			MacroOptionContext<Metadata['macroFn'], Schema, Decorator> &
+			UnknownHookKey<UnknownKey> &
+			// the headers schema's static, as the route computes it (cached)
+			NoInfer<
+				HeadersKeyCheck<
+					Input,
+					UnwrapSchema<Input['headers'], Definitions['typebox']>
+				>
+			>,
+		fn: Handle
+	): AddRoute<
+		BasePath,
+		Scope,
+		Singleton,
+		Definitions,
+		Metadata,
+		Routes,
+		Ephemeral,
+		Volatile,
+		'get',
+		Path,
+		Schema,
+		MacroContext,
+		Handle,
+		Input
+	>
+	get<
+		const Path extends string,
+		const Schema extends IntersectIfObjectSchema<
+			MergeSchema<
+				UnwrapRoute<
+					{},
+					Definitions['typebox'],
+					JoinPath<BasePath, Path>
+				>,
+				MergeSchema<
+					Volatile['schema'],
+					MergeSchema<Ephemeral['schema'], Metadata['schema']>
+				>,
+				'',
+				true
+			>,
+			MergeScopedSchemas<
+				Metadata['schemas'],
+				Ephemeral['schemas'],
+				Volatile['schemas']
+			>
+		>,
+		const Decorator extends Singleton & {
+			derive: Ephemeral['derive'] & Volatile['derive']
+		},
+		const Handle extends InlineHandlerNonMacro<
+			NoInfer<Schema>,
+			NoInfer<Decorator>
+		>
+	>(
+		path: Path,
+		fn: Handle & Metadata['macro']
+	): AddRoute<
+		BasePath,
+		Scope,
+		Singleton,
+		Definitions,
+		Metadata,
+		Routes,
+		Ephemeral,
+		Volatile,
+		'get',
+		Path,
+		Schema,
+		{},
+		Handle
+	>
+	get(path: string, hookOrFn: unknown, fn?: unknown): any {
+		return this.#add('GET', path, hookOrFn, fn)
+	}
+
+	/**
+	 * ### post
+	 * Register handler for path with method [POST]
+	 *
+	 * ---
+	 * @example
+	 * ```typescript
+	 * import { Elysia, t } from 'elysia'
+	 *
+	 * new Elysia()
+	 *     .post('/', () => 'hi')
+	 *     .post('/hook', { query: t.Object({ name: t.String() }) }, () => 'hi')
+	 * ```
+	 */
+	post<
+		const Path extends string,
+		const Input extends Metadata['macro'] &
+			InputSchema<keyof Definitions['typebox'] & string> &
+			RouteHookCapture,
+		const Schema extends IntersectIfObjectSchema<
+			MergeSchema<
+				UnwrapRoute<
+					Input,
+					Definitions['typebox'],
+					JoinPath<BasePath, Path>
+				>,
+				MergeSchema<
+					Volatile['schema'],
+					MergeSchema<Ephemeral['schema'], Metadata['schema']>
+				>,
+				'',
+				undefined extends Input['params'] ? true : false
+			>,
+			MergeScopedSchemas<
+				Metadata['schemas'],
+				Ephemeral['schemas'],
+				Volatile['schemas']
+			>
+		>,
+		const Decorator extends Singleton & {
+			derive: Ephemeral['derive'] & Volatile['derive']
+		},
+		const MacroContext extends {} extends Metadata['macroFn']
+			? {}
+			: MacroToContext<
+					Metadata['macroFn'],
+					Input,
+					Definitions['typebox']
+				>,
+		const Handle extends {} extends MacroContext
+			? InlineHandlerNonMacro<NoInfer<Schema>, NoInfer<Decorator>>
+			: InlineHandler<
+					NoInfer<Schema>,
+					NoInfer<Decorator>,
+					// @ts-ignore
+					MacroContext
+				>,
+		UnknownKey extends PropertyKey = Exclude<
+			keyof Input,
+			HookObjectKey | keyof Metadata['macro']
+		>
+	>(
+		path: Path,
+		hook: LocalHook<
+			Input,
+			// @ts-ignore
+			Schema & MacroContext,
+			Decorator,
+			Definitions['error'],
+			keyof Metadata['parser']
+		> &
+			MacroOptionContext<Metadata['macroFn'], Schema, Decorator> &
+			UnknownHookKey<UnknownKey> &
+			// the headers schema's static, as the route computes it (cached)
+			NoInfer<
+				HeadersKeyCheck<
+					Input,
+					UnwrapSchema<Input['headers'], Definitions['typebox']>
+				>
+			>,
+		fn: Handle
+	): AddRoute<
+		BasePath,
+		Scope,
+		Singleton,
+		Definitions,
+		Metadata,
+		Routes,
+		Ephemeral,
+		Volatile,
+		'post',
+		Path,
+		Schema,
+		MacroContext,
+		Handle,
+		Input
+	>
+	post<
+		const Path extends string,
+		const Schema extends IntersectIfObjectSchema<
+			MergeSchema<
+				UnwrapRoute<
+					{},
+					Definitions['typebox'],
+					JoinPath<BasePath, Path>
+				>,
+				MergeSchema<
+					Volatile['schema'],
+					MergeSchema<Ephemeral['schema'], Metadata['schema']>
+				>,
+				'',
+				true
+			>,
+			MergeScopedSchemas<
+				Metadata['schemas'],
+				Ephemeral['schemas'],
+				Volatile['schemas']
+			>
+		>,
+		const Decorator extends Singleton & {
+			derive: Ephemeral['derive'] & Volatile['derive']
+		},
+		const Handle extends InlineHandlerNonMacro<
+			NoInfer<Schema>,
+			NoInfer<Decorator>
+		>
+	>(
+		path: Path,
+		fn: Handle & Metadata['macro']
+	): AddRoute<
+		BasePath,
+		Scope,
+		Singleton,
+		Definitions,
+		Metadata,
+		Routes,
+		Ephemeral,
+		Volatile,
+		'post',
+		Path,
+		Schema,
+		{},
+		Handle
+	>
+	post(path: string, hookOrFn: unknown, fn?: unknown): any {
+		return this.#add('POST', path, hookOrFn, fn)
+	}
+
+	/**
+	 * ### put
+	 * Register handler for path with method [PUT]
+	 *
+	 * ---
+	 * @example
+	 * ```typescript
+	 * import { Elysia, t } from 'elysia'
+	 *
+	 * new Elysia()
+	 *     .put('/', () => 'hi')
+	 *     .put('/hook', { query: t.Object({ name: t.String() }) }, () => 'hi')
+	 * ```
+	 */
+	put<
+		const Path extends string,
+		const Input extends Metadata['macro'] &
+			InputSchema<keyof Definitions['typebox'] & string> &
+			RouteHookCapture,
+		const Schema extends IntersectIfObjectSchema<
+			MergeSchema<
+				UnwrapRoute<
+					Input,
+					Definitions['typebox'],
+					JoinPath<BasePath, Path>
+				>,
+				MergeSchema<
+					Volatile['schema'],
+					MergeSchema<Ephemeral['schema'], Metadata['schema']>
+				>,
+				'',
+				undefined extends Input['params'] ? true : false
+			>,
+			MergeScopedSchemas<
+				Metadata['schemas'],
+				Ephemeral['schemas'],
+				Volatile['schemas']
+			>
+		>,
+		const Decorator extends Singleton & {
+			derive: Ephemeral['derive'] & Volatile['derive']
+		},
+		const MacroContext extends {} extends Metadata['macroFn']
+			? {}
+			: MacroToContext<
+					Metadata['macroFn'],
+					Input,
+					Definitions['typebox']
+				>,
+		const Handle extends {} extends MacroContext
+			? InlineHandlerNonMacro<NoInfer<Schema>, NoInfer<Decorator>>
+			: InlineHandler<
+					NoInfer<Schema>,
+					NoInfer<Decorator>,
+					// @ts-ignore
+					MacroContext
+				>,
+		UnknownKey extends PropertyKey = Exclude<
+			keyof Input,
+			HookObjectKey | keyof Metadata['macro']
+		>
+	>(
+		path: Path,
+		hook: LocalHook<
+			Input,
+			// @ts-ignore
+			Schema & MacroContext,
+			Decorator,
+			Definitions['error'],
+			keyof Metadata['parser']
+		> &
+			MacroOptionContext<Metadata['macroFn'], Schema, Decorator> &
+			UnknownHookKey<UnknownKey> &
+			// the headers schema's static, as the route computes it (cached)
+			NoInfer<
+				HeadersKeyCheck<
+					Input,
+					UnwrapSchema<Input['headers'], Definitions['typebox']>
+				>
+			>,
+		fn: Handle
+	): AddRoute<
+		BasePath,
+		Scope,
+		Singleton,
+		Definitions,
+		Metadata,
+		Routes,
+		Ephemeral,
+		Volatile,
+		'put',
+		Path,
+		Schema,
+		MacroContext,
+		Handle,
+		Input
+	>
+	put<
+		const Path extends string,
+		const Schema extends IntersectIfObjectSchema<
+			MergeSchema<
+				UnwrapRoute<
+					{},
+					Definitions['typebox'],
+					JoinPath<BasePath, Path>
+				>,
+				MergeSchema<
+					Volatile['schema'],
+					MergeSchema<Ephemeral['schema'], Metadata['schema']>
+				>,
+				'',
+				true
+			>,
+			MergeScopedSchemas<
+				Metadata['schemas'],
+				Ephemeral['schemas'],
+				Volatile['schemas']
+			>
+		>,
+		const Decorator extends Singleton & {
+			derive: Ephemeral['derive'] & Volatile['derive']
+		},
+		const Handle extends InlineHandlerNonMacro<
+			NoInfer<Schema>,
+			NoInfer<Decorator>
+		>
+	>(
+		path: Path,
+		fn: Handle & Metadata['macro']
+	): AddRoute<
+		BasePath,
+		Scope,
+		Singleton,
+		Definitions,
+		Metadata,
+		Routes,
+		Ephemeral,
+		Volatile,
+		'put',
+		Path,
+		Schema,
+		{},
+		Handle
+	>
+	put(path: string, hookOrFn: unknown, fn?: unknown): any {
+		return this.#add('PUT', path, hookOrFn, fn)
+	}
+
+	/**
+	 * ### patch
+	 * Register handler for path with method [PATCH]
+	 *
+	 * ---
+	 * @example
+	 * ```typescript
+	 * import { Elysia, t } from 'elysia'
+	 *
+	 * new Elysia()
+	 *     .patch('/', () => 'hi')
+	 *     .patch('/hook', { query: t.Object({ name: t.String() }) }, () => 'hi')
+	 * ```
+	 */
+	patch<
+		const Path extends string,
+		const Input extends Metadata['macro'] &
+			InputSchema<keyof Definitions['typebox'] & string> &
+			RouteHookCapture,
+		const Schema extends IntersectIfObjectSchema<
+			MergeSchema<
+				UnwrapRoute<
+					Input,
+					Definitions['typebox'],
+					JoinPath<BasePath, Path>
+				>,
+				MergeSchema<
+					Volatile['schema'],
+					MergeSchema<Ephemeral['schema'], Metadata['schema']>
+				>,
+				'',
+				undefined extends Input['params'] ? true : false
+			>,
+			MergeScopedSchemas<
+				Metadata['schemas'],
+				Ephemeral['schemas'],
+				Volatile['schemas']
+			>
+		>,
+		const Decorator extends Singleton & {
+			derive: Ephemeral['derive'] & Volatile['derive']
+		},
+		const MacroContext extends {} extends Metadata['macroFn']
+			? {}
+			: MacroToContext<
+					Metadata['macroFn'],
+					Input,
+					Definitions['typebox']
+				>,
+		const Handle extends {} extends MacroContext
+			? InlineHandlerNonMacro<NoInfer<Schema>, NoInfer<Decorator>>
+			: InlineHandler<
+					NoInfer<Schema>,
+					NoInfer<Decorator>,
+					// @ts-ignore
+					MacroContext
+				>,
+		UnknownKey extends PropertyKey = Exclude<
+			keyof Input,
+			HookObjectKey | keyof Metadata['macro']
+		>
+	>(
+		path: Path,
+		hook: LocalHook<
+			Input,
+			// @ts-ignore
+			Schema & MacroContext,
+			Decorator,
+			Definitions['error'],
+			keyof Metadata['parser']
+		> &
+			MacroOptionContext<Metadata['macroFn'], Schema, Decorator> &
+			UnknownHookKey<UnknownKey> &
+			// the headers schema's static, as the route computes it (cached)
+			NoInfer<
+				HeadersKeyCheck<
+					Input,
+					UnwrapSchema<Input['headers'], Definitions['typebox']>
+				>
+			>,
+		fn: Handle
+	): AddRoute<
+		BasePath,
+		Scope,
+		Singleton,
+		Definitions,
+		Metadata,
+		Routes,
+		Ephemeral,
+		Volatile,
+		'patch',
+		Path,
+		Schema,
+		MacroContext,
+		Handle,
+		Input
+	>
+	patch<
+		const Path extends string,
+		const Schema extends IntersectIfObjectSchema<
+			MergeSchema<
+				UnwrapRoute<
+					{},
+					Definitions['typebox'],
+					JoinPath<BasePath, Path>
+				>,
+				MergeSchema<
+					Volatile['schema'],
+					MergeSchema<Ephemeral['schema'], Metadata['schema']>
+				>,
+				'',
+				true
+			>,
+			MergeScopedSchemas<
+				Metadata['schemas'],
+				Ephemeral['schemas'],
+				Volatile['schemas']
+			>
+		>,
+		const Decorator extends Singleton & {
+			derive: Ephemeral['derive'] & Volatile['derive']
+		},
+		const Handle extends InlineHandlerNonMacro<
+			NoInfer<Schema>,
+			NoInfer<Decorator>
+		>
+	>(
+		path: Path,
+		fn: Handle & Metadata['macro']
+	): AddRoute<
+		BasePath,
+		Scope,
+		Singleton,
+		Definitions,
+		Metadata,
+		Routes,
+		Ephemeral,
+		Volatile,
+		'patch',
+		Path,
+		Schema,
+		{},
+		Handle
+	>
+	patch(path: string, hookOrFn: unknown, fn?: unknown): any {
+		return this.#add('PATCH', path, hookOrFn, fn)
+	}
+
+	/**
+	 * ### delete
+	 * Register handler for path with method [DELETE]
+	 *
+	 * ---
+	 * @example
+	 * ```typescript
+	 * import { Elysia, t } from 'elysia'
+	 *
+	 * new Elysia()
+	 *     .delete('/', () => 'hi')
+	 *     .delete('/hook', { query: t.Object({ name: t.String() }) }, () => 'hi')
+	 * ```
+	 */
+	delete<
+		const Path extends string,
+		const Input extends Metadata['macro'] &
+			InputSchema<keyof Definitions['typebox'] & string> &
+			RouteHookCapture,
+		const Schema extends IntersectIfObjectSchema<
+			MergeSchema<
+				UnwrapRoute<
+					Input,
+					Definitions['typebox'],
+					JoinPath<BasePath, Path>
+				>,
+				MergeSchema<
+					Volatile['schema'],
+					MergeSchema<Ephemeral['schema'], Metadata['schema']>
+				>,
+				'',
+				undefined extends Input['params'] ? true : false
+			>,
+			MergeScopedSchemas<
+				Metadata['schemas'],
+				Ephemeral['schemas'],
+				Volatile['schemas']
+			>
+		>,
+		const Decorator extends Singleton & {
+			derive: Ephemeral['derive'] & Volatile['derive']
+		},
+		const MacroContext extends {} extends Metadata['macroFn']
+			? {}
+			: MacroToContext<
+					Metadata['macroFn'],
+					Input,
+					Definitions['typebox']
+				>,
+		const Handle extends {} extends MacroContext
+			? InlineHandlerNonMacro<NoInfer<Schema>, NoInfer<Decorator>>
+			: InlineHandler<
+					NoInfer<Schema>,
+					NoInfer<Decorator>,
+					// @ts-ignore
+					MacroContext
+				>,
+		UnknownKey extends PropertyKey = Exclude<
+			keyof Input,
+			HookObjectKey | keyof Metadata['macro']
+		>
+	>(
+		path: Path,
+		hook: LocalHook<
+			Input,
+			// @ts-ignore
+			Schema & MacroContext,
+			Decorator,
+			Definitions['error'],
+			keyof Metadata['parser']
+		> &
+			MacroOptionContext<Metadata['macroFn'], Schema, Decorator> &
+			UnknownHookKey<UnknownKey> &
+			// the headers schema's static, as the route computes it (cached)
+			NoInfer<
+				HeadersKeyCheck<
+					Input,
+					UnwrapSchema<Input['headers'], Definitions['typebox']>
+				>
+			>,
+		fn: Handle
+	): AddRoute<
+		BasePath,
+		Scope,
+		Singleton,
+		Definitions,
+		Metadata,
+		Routes,
+		Ephemeral,
+		Volatile,
+		'delete',
+		Path,
+		Schema,
+		MacroContext,
+		Handle,
+		Input
+	>
+	delete<
+		const Path extends string,
+		const Schema extends IntersectIfObjectSchema<
+			MergeSchema<
+				UnwrapRoute<
+					{},
+					Definitions['typebox'],
+					JoinPath<BasePath, Path>
+				>,
+				MergeSchema<
+					Volatile['schema'],
+					MergeSchema<Ephemeral['schema'], Metadata['schema']>
+				>,
+				'',
+				true
+			>,
+			MergeScopedSchemas<
+				Metadata['schemas'],
+				Ephemeral['schemas'],
+				Volatile['schemas']
+			>
+		>,
+		const Decorator extends Singleton & {
+			derive: Ephemeral['derive'] & Volatile['derive']
+		},
+		const Handle extends InlineHandlerNonMacro<
+			NoInfer<Schema>,
+			NoInfer<Decorator>
+		>
+	>(
+		path: Path,
+		fn: Handle & Metadata['macro']
+	): AddRoute<
+		BasePath,
+		Scope,
+		Singleton,
+		Definitions,
+		Metadata,
+		Routes,
+		Ephemeral,
+		Volatile,
+		'delete',
+		Path,
+		Schema,
+		{},
+		Handle
+	>
+	delete(path: string, hookOrFn: unknown, fn?: unknown): any {
+		return this.#add('DELETE', path, hookOrFn, fn)
+	}
+
+	/**
+	 * ### options
+	 * Register handler for path with method [OPTIONS]
+	 *
+	 * ---
+	 * @example
+	 * ```typescript
+	 * import { Elysia, t } from 'elysia'
+	 *
+	 * new Elysia()
+	 *     .options('/', () => 'hi')
+	 *     .options('/hook', { query: t.Object({ name: t.String() }) }, () => 'hi')
+	 * ```
+	 */
+	options<
+		const Path extends string,
+		const Input extends Metadata['macro'] &
+			InputSchema<keyof Definitions['typebox'] & string> &
+			RouteHookCapture,
+		const Schema extends IntersectIfObjectSchema<
+			MergeSchema<
+				UnwrapRoute<
+					Input,
+					Definitions['typebox'],
+					JoinPath<BasePath, Path>
+				>,
+				MergeSchema<
+					Volatile['schema'],
+					MergeSchema<Ephemeral['schema'], Metadata['schema']>
+				>,
+				'',
+				undefined extends Input['params'] ? true : false
+			>,
+			MergeScopedSchemas<
+				Metadata['schemas'],
+				Ephemeral['schemas'],
+				Volatile['schemas']
+			>
+		>,
+		const Decorator extends Singleton & {
+			derive: Ephemeral['derive'] & Volatile['derive']
+		},
+		const MacroContext extends {} extends Metadata['macroFn']
+			? {}
+			: MacroToContext<
+					Metadata['macroFn'],
+					Input,
+					Definitions['typebox']
+				>,
+		const Handle extends {} extends MacroContext
+			? InlineHandlerNonMacro<NoInfer<Schema>, NoInfer<Decorator>>
+			: InlineHandler<
+					NoInfer<Schema>,
+					NoInfer<Decorator>,
+					// @ts-ignore
+					MacroContext
+				>,
+		UnknownKey extends PropertyKey = Exclude<
+			keyof Input,
+			HookObjectKey | keyof Metadata['macro']
+		>
+	>(
+		path: Path,
+		hook: LocalHook<
+			Input,
+			// @ts-ignore
+			Schema & MacroContext,
+			Decorator,
+			Definitions['error'],
+			keyof Metadata['parser']
+		> &
+			MacroOptionContext<Metadata['macroFn'], Schema, Decorator> &
+			UnknownHookKey<UnknownKey> &
+			// the headers schema's static, as the route computes it (cached)
+			NoInfer<
+				HeadersKeyCheck<
+					Input,
+					UnwrapSchema<Input['headers'], Definitions['typebox']>
+				>
+			>,
+		fn: Handle
+	): AddRoute<
+		BasePath,
+		Scope,
+		Singleton,
+		Definitions,
+		Metadata,
+		Routes,
+		Ephemeral,
+		Volatile,
+		'options',
+		Path,
+		Schema,
+		MacroContext,
+		Handle,
+		Input
+	>
+	options<
+		const Path extends string,
+		const Schema extends IntersectIfObjectSchema<
+			MergeSchema<
+				UnwrapRoute<
+					{},
+					Definitions['typebox'],
+					JoinPath<BasePath, Path>
+				>,
+				MergeSchema<
+					Volatile['schema'],
+					MergeSchema<Ephemeral['schema'], Metadata['schema']>
+				>,
+				'',
+				true
+			>,
+			MergeScopedSchemas<
+				Metadata['schemas'],
+				Ephemeral['schemas'],
+				Volatile['schemas']
+			>
+		>,
+		const Decorator extends Singleton & {
+			derive: Ephemeral['derive'] & Volatile['derive']
+		},
+		const Handle extends InlineHandlerNonMacro<
+			NoInfer<Schema>,
+			NoInfer<Decorator>
+		>
+	>(
+		path: Path,
+		fn: Handle & Metadata['macro']
+	): AddRoute<
+		BasePath,
+		Scope,
+		Singleton,
+		Definitions,
+		Metadata,
+		Routes,
+		Ephemeral,
+		Volatile,
+		'options',
+		Path,
+		Schema,
+		{},
+		Handle
+	>
+	options(path: string, hookOrFn: unknown, fn?: unknown): any {
+		return this.#add('OPTIONS', path, hookOrFn, fn)
+	}
+
+	/**
+	 * ### query
+	 * Register handler for path with method [QUERY]
+	 *
+	 * ---
+	 * @example
+	 * ```typescript
+	 * import { Elysia, t } from 'elysia'
+	 *
+	 * new Elysia()
+	 *     .query('/', () => 'hi')
+	 *     .query('/hook', { query: t.Object({ name: t.String() }) }, () => 'hi')
+	 * ```
+	 */
+	query<
+		const Path extends string,
+		const Input extends Metadata['macro'] &
+			InputSchema<keyof Definitions['typebox'] & string> &
+			RouteHookCapture,
+		const Schema extends IntersectIfObjectSchema<
+			MergeSchema<
+				UnwrapRoute<
+					Input,
+					Definitions['typebox'],
+					JoinPath<BasePath, Path>
+				>,
+				MergeSchema<
+					Volatile['schema'],
+					MergeSchema<Ephemeral['schema'], Metadata['schema']>
+				>,
+				'',
+				undefined extends Input['params'] ? true : false
+			>,
+			MergeScopedSchemas<
+				Metadata['schemas'],
+				Ephemeral['schemas'],
+				Volatile['schemas']
+			>
+		>,
+		const Decorator extends Singleton & {
+			derive: Ephemeral['derive'] & Volatile['derive']
+		},
+		const MacroContext extends {} extends Metadata['macroFn']
+			? {}
+			: MacroToContext<
+					Metadata['macroFn'],
+					Input,
+					Definitions['typebox']
+				>,
+		const Handle extends {} extends MacroContext
+			? InlineHandlerNonMacro<NoInfer<Schema>, NoInfer<Decorator>>
+			: InlineHandler<
+					NoInfer<Schema>,
+					NoInfer<Decorator>,
+					// @ts-ignore
+					MacroContext
+				>,
+		UnknownKey extends PropertyKey = Exclude<
+			keyof Input,
+			HookObjectKey | keyof Metadata['macro']
+		>
+	>(
+		path: Path,
+		hook: LocalHook<
+			Input,
+			// @ts-ignore
+			Schema & MacroContext,
+			Decorator,
+			Definitions['error'],
+			keyof Metadata['parser']
+		> &
+			MacroOptionContext<Metadata['macroFn'], Schema, Decorator> &
+			UnknownHookKey<UnknownKey> &
+			// the headers schema's static, as the route computes it (cached)
+			NoInfer<
+				HeadersKeyCheck<
+					Input,
+					UnwrapSchema<Input['headers'], Definitions['typebox']>
+				>
+			>,
+		fn: Handle
+	): AddRoute<
+		BasePath,
+		Scope,
+		Singleton,
+		Definitions,
+		Metadata,
+		Routes,
+		Ephemeral,
+		Volatile,
+		'query',
+		Path,
+		Schema,
+		MacroContext,
+		Handle,
+		Input
+	>
+	query<
+		const Path extends string,
+		const Schema extends IntersectIfObjectSchema<
+			MergeSchema<
+				UnwrapRoute<
+					{},
+					Definitions['typebox'],
+					JoinPath<BasePath, Path>
+				>,
+				MergeSchema<
+					Volatile['schema'],
+					MergeSchema<Ephemeral['schema'], Metadata['schema']>
+				>,
+				'',
+				true
+			>,
+			MergeScopedSchemas<
+				Metadata['schemas'],
+				Ephemeral['schemas'],
+				Volatile['schemas']
+			>
+		>,
+		const Decorator extends Singleton & {
+			derive: Ephemeral['derive'] & Volatile['derive']
+		},
+		const Handle extends InlineHandlerNonMacro<
+			NoInfer<Schema>,
+			NoInfer<Decorator>
+		>
+	>(
+		path: Path,
+		fn: Handle & Metadata['macro']
+	): AddRoute<
+		BasePath,
+		Scope,
+		Singleton,
+		Definitions,
+		Metadata,
+		Routes,
+		Ephemeral,
+		Volatile,
+		'query',
+		Path,
+		Schema,
+		{},
+		Handle
+	>
+	query(path: string, hookOrFn: unknown, fn?: unknown): any {
+		return this.#add('QUERY', path, hookOrFn, fn)
+	}
+
+	/**
+	 * ### head
+	 * Register handler for path with method [HEAD]
+	 *
+	 * ---
+	 * @example
+	 * ```typescript
+	 * import { Elysia, t } from 'elysia'
+	 *
+	 * new Elysia()
+	 *     .head('/', () => 'hi')
+	 *     .head('/hook', { query: t.Object({ name: t.String() }) }, () => 'hi')
+	 * ```
+	 */
+	head<
+		const Path extends string,
+		const Input extends Metadata['macro'] &
+			InputSchema<keyof Definitions['typebox'] & string> &
+			RouteHookCapture,
+		const Schema extends IntersectIfObjectSchema<
+			MergeSchema<
+				UnwrapRoute<
+					Input,
+					Definitions['typebox'],
+					JoinPath<BasePath, Path>
+				>,
+				MergeSchema<
+					Volatile['schema'],
+					MergeSchema<Ephemeral['schema'], Metadata['schema']>
+				>,
+				'',
+				undefined extends Input['params'] ? true : false
+			>,
+			MergeScopedSchemas<
+				Metadata['schemas'],
+				Ephemeral['schemas'],
+				Volatile['schemas']
+			>
+		>,
+		const Decorator extends Singleton & {
+			derive: Ephemeral['derive'] & Volatile['derive']
+		},
+		const MacroContext extends {} extends Metadata['macroFn']
+			? {}
+			: MacroToContext<
+					Metadata['macroFn'],
+					Input,
+					Definitions['typebox']
+				>,
+		const Handle extends {} extends MacroContext
+			? InlineHandlerNonMacro<NoInfer<Schema>, NoInfer<Decorator>>
+			: InlineHandler<
+					NoInfer<Schema>,
+					NoInfer<Decorator>,
+					// @ts-ignore
+					MacroContext
+				>,
+		UnknownKey extends PropertyKey = Exclude<
+			keyof Input,
+			HookObjectKey | keyof Metadata['macro']
+		>
+	>(
+		path: Path,
+		hook: LocalHook<
+			Input,
+			// @ts-ignore
+			Schema & MacroContext,
+			Decorator,
+			Definitions['error'],
+			keyof Metadata['parser']
+		> &
+			MacroOptionContext<Metadata['macroFn'], Schema, Decorator> &
+			UnknownHookKey<UnknownKey> &
+			// the headers schema's static, as the route computes it (cached)
+			NoInfer<
+				HeadersKeyCheck<
+					Input,
+					UnwrapSchema<Input['headers'], Definitions['typebox']>
+				>
+			>,
+		fn: Handle
+	): AddRoute<
+		BasePath,
+		Scope,
+		Singleton,
+		Definitions,
+		Metadata,
+		Routes,
+		Ephemeral,
+		Volatile,
+		'head',
+		Path,
+		Schema,
+		MacroContext,
+		Handle,
+		Input
+	>
+	head<
+		const Path extends string,
+		const Schema extends IntersectIfObjectSchema<
+			MergeSchema<
+				UnwrapRoute<
+					{},
+					Definitions['typebox'],
+					JoinPath<BasePath, Path>
+				>,
+				MergeSchema<
+					Volatile['schema'],
+					MergeSchema<Ephemeral['schema'], Metadata['schema']>
+				>,
+				'',
+				true
+			>,
+			MergeScopedSchemas<
+				Metadata['schemas'],
+				Ephemeral['schemas'],
+				Volatile['schemas']
+			>
+		>,
+		const Decorator extends Singleton & {
+			derive: Ephemeral['derive'] & Volatile['derive']
+		},
+		const Handle extends InlineHandlerNonMacro<
+			NoInfer<Schema>,
+			NoInfer<Decorator>
+		>
+	>(
+		path: Path,
+		fn: Handle & Metadata['macro']
+	): AddRoute<
+		BasePath,
+		Scope,
+		Singleton,
+		Definitions,
+		Metadata,
+		Routes,
+		Ephemeral,
+		Volatile,
+		'head',
+		Path,
+		Schema,
+		{},
+		Handle
+	>
+	head(path: string, hookOrFn: unknown, fn?: unknown): any {
+		return this.#add('HEAD', path, hookOrFn, fn)
+	}
+
+	/**
+	 * ### route
+	 * Register handler for path with custom method
+	 *
+	 * ---
+	 * @example
+	 * ```typescript
+	 * import { Elysia, t } from 'elysia'
+	 *
+	 * new Elysia()
+	 *     .route('PURGE', '/', 'hi')
+	 * ```
+	 */
+	route<
+		const Method extends HTTPMethod,
+		const Path extends string,
+		const Input extends Metadata['macro'] &
+			InputSchema<keyof Definitions['typebox'] & string> &
+			RouteHookCapture,
+		const Schema extends IntersectIfObjectSchema<
+			MergeSchema<
+				UnwrapRoute<
+					Input,
+					Definitions['typebox'],
+					JoinPath<BasePath, Path>
+				>,
+				MergeSchema<
+					Volatile['schema'],
+					MergeSchema<Ephemeral['schema'], Metadata['schema']>
+				>,
+				'',
+				undefined extends Input['params'] ? true : false
+			>,
+			MergeScopedSchemas<
+				Metadata['schemas'],
+				Ephemeral['schemas'],
+				Volatile['schemas']
+			>
+		>,
+		const Decorator extends Singleton & {
+			derive: Ephemeral['derive'] & Volatile['derive']
+		},
+		const MacroContext extends {} extends Metadata['macroFn']
+			? {}
+			: MacroToContext<
+					Metadata['macroFn'],
+					Input,
+					Definitions['typebox']
+				>,
+		const Handle extends {} extends MacroContext
+			? InlineHandlerNonMacro<NoInfer<Schema>, NoInfer<Decorator>>
+			: InlineHandler<
+					NoInfer<Schema>,
+					NoInfer<Decorator>,
+					// @ts-ignore
+					MacroContext
+				>,
+		UnknownKey extends PropertyKey = Exclude<
+			keyof Input,
+			HookObjectKey | keyof Metadata['macro']
+		>
+	>(
+		method: Method,
+		path: Path,
+		hook: LocalHook<
+			Input,
+			// @ts-ignore
+			Schema & MacroContext,
+			Decorator,
+			Definitions['error'],
+			keyof Metadata['parser']
+		> &
+			MacroOptionContext<Metadata['macroFn'], Schema, Decorator> &
+			UnknownHookKey<UnknownKey> &
+			// the headers schema's static, as the route computes it (cached)
+			NoInfer<
+				HeadersKeyCheck<
+					Input,
+					UnwrapSchema<Input['headers'], Definitions['typebox']>
+				>
+			>,
+		fn: Handle
+	): AddRoute<
+		BasePath,
+		Scope,
+		Singleton,
+		Definitions,
+		Metadata,
+		Routes,
+		Ephemeral,
+		Volatile,
+		// the router uppercases the method: `.route('GET')` is `.get()`
+		Lowercase<Method>,
+		Path,
+		Schema,
+		MacroContext,
+		Handle,
+		Input
+	>
+	route<
+		const Method extends HTTPMethod,
+		const Path extends string,
+		const Schema extends IntersectIfObjectSchema<
+			MergeSchema<
+				UnwrapRoute<
+					{},
+					Definitions['typebox'],
+					JoinPath<BasePath, Path>
+				>,
+				MergeSchema<
+					Volatile['schema'],
+					MergeSchema<Ephemeral['schema'], Metadata['schema']>
+				>,
+				'',
+				true
+			>,
+			MergeScopedSchemas<
+				Metadata['schemas'],
+				Ephemeral['schemas'],
+				Volatile['schemas']
+			>
+		>,
+		const Decorator extends Singleton & {
+			derive: Ephemeral['derive'] & Volatile['derive']
+		},
+		const Handle extends InlineHandlerNonMacro<
+			NoInfer<Schema>,
+			NoInfer<Decorator>
+		>
+	>(
+		method: Method,
+		path: Path,
+		fn: Handle & Metadata['macro']
+	): AddRoute<
+		BasePath,
+		Scope,
+		Singleton,
+		Definitions,
+		Metadata,
+		Routes,
+		Ephemeral,
+		Volatile,
+		// the router uppercases the method: `.route('GET')` is `.get()`
+		Lowercase<Method>,
+		Path,
+		Schema,
+		{},
+		Handle
+	>
+	route(
+		method: HTTPMethod,
+		path: string,
+		hookOrFn: unknown,
+		fn?: unknown
+	): any {
+		return this.#add(
+			isStr(method) ? method.toUpperCase() : method,
+			path,
+			hookOrFn,
+			fn
+		)
+	}
+
+	all<
+		const Path extends string,
+		const Input extends Metadata['macro'] &
+			InputSchema<keyof Definitions['typebox'] & string>,
+		const Schema extends IntersectIfObjectSchema<
+			MergeSchema<
+				UnwrapRoute<
+					Input,
+					Definitions['typebox'],
+					JoinPath<BasePath, Path>
+				>,
+				MergeSchema<
+					Volatile['schema'],
+					MergeSchema<Ephemeral['schema'], Metadata['schema']>
+				>,
+				'',
+				undefined extends Input['params'] ? true : false
+			>,
+			MergeScopedSchemas<
+				Metadata['schemas'],
+				Ephemeral['schemas'],
+				Volatile['schemas']
+			>
+		>,
+		const Decorator extends Singleton & {
+			derive: Ephemeral['derive'] & Volatile['derive']
+		},
+		const MacroContext extends {} extends Metadata['macroFn']
+			? {}
+			: MacroToContext<
+					Metadata['macroFn'],
+					Input,
+					Definitions['typebox']
+				>,
+		const Handle extends {} extends MacroContext
+			? InlineHandlerNonMacro<NoInfer<Schema>, NoInfer<Decorator>>
+			: InlineHandler<
+					NoInfer<Schema>,
+					NoInfer<Decorator>,
+					// @ts-ignore
+					MacroContext
+				>,
+		UnknownKey extends PropertyKey = Exclude<
+			keyof Input,
+			HookObjectKey | keyof Metadata['macro']
+		>
+	>(
+		path: Path,
+		hook: LocalHook<
+			Input,
+			// @ts-ignore
+			Schema & MacroContext,
+			Decorator,
+			Definitions['error'],
+			keyof Metadata['parser']
+		> &
+			MacroOptionContext<Metadata['macroFn'], Schema, Decorator> &
+			UnknownHookKey<UnknownKey> &
+			// the headers schema's static, as the route computes it (cached)
+			NoInfer<
+				HeadersKeyCheck<
+					Input,
+					UnwrapSchema<Input['headers'], Definitions['typebox']>
+				>
+			>,
+		fn: Handle
+	): this
+	all<
+		const Path extends string,
+		const Schema extends IntersectIfObjectSchema<
+			MergeSchema<
+				UnwrapRoute<
+					{},
+					Definitions['typebox'],
+					JoinPath<BasePath, Path>
+				>,
+				MergeSchema<
+					Volatile['schema'],
+					MergeSchema<Ephemeral['schema'], Metadata['schema']>
+				>,
+				'',
+				true
+			>,
+			MergeScopedSchemas<
+				Metadata['schemas'],
+				Ephemeral['schemas'],
+				Volatile['schemas']
+			>
+		>,
+		const Decorator extends Singleton & {
+			derive: Ephemeral['derive'] & Volatile['derive']
+		},
+		const Handle extends InlineHandlerNonMacro<
+			NoInfer<Schema>,
+			NoInfer<Decorator>
+		>
+	>(path: Path, fn: Handle & Metadata['macro']): this
+	all(path: string, hookOrFn: unknown, fn?: unknown): this {
+		return this.#add('*', path, hookOrFn, fn)
+	}
+
+	/**
+	 * ### ws
+	 * Register a WebSocket route as `(path, options)`, `(path, handler)`, or `(path, options, handler)`.
+	 * Requires `.use(websocket())` from `elysia/websocket`.
+	 */
+	ws<
+		const Path extends string,
+		const Input extends Metadata['macro'] &
+			InputSchema<keyof Definitions['typebox'] & string>,
+		const Schema extends IntersectIfObjectSchema<
+			MergeSchema<
+				UnwrapRoute<
+					Input,
+					Definitions['typebox'],
+					JoinPath<BasePath, Path>
+				>,
+				MergeSchema<
+					Volatile['schema'],
+					MergeSchema<Ephemeral['schema'], Metadata['schema']>
+				>,
+				'',
+				undefined extends Input['params'] ? true : false
+			>,
+			MergeScopedSchemas<
+				Metadata['schemas'],
+				Ephemeral['schemas'],
+				Volatile['schemas']
+			>
+		>,
+		const MacroContext extends {} extends Metadata['macroFn']
+			? {}
+			: MacroToContext<
+					Metadata['macroFn'],
+					Input,
+					Definitions['typebox']
+				>,
+		const Handler extends WSMessageHandler<
+			Schema & MacroContext,
+			Singleton & {
+				derive: Ephemeral['derive'] &
+					Volatile['derive'] &
+					// @ts-ignore
+					MacroContext['derive']
+			}
+		>
+	>(
+		path: Path,
+		handler: Handler
+	): AddWSRoute<
+		BasePath,
+		Scope,
+		Singleton,
+		Definitions,
+		Metadata,
+		Routes,
+		Ephemeral,
+		Volatile,
+		Path,
+		Schema,
+		MacroContext,
+		WSHandlerResponse<Handler>
+	>
+	ws<
+		const Path extends string,
+		const Input extends Metadata['macro'] &
+			InputSchema<keyof Definitions['typebox'] & string> &
+			WSHookCapture,
+		const Schema extends IntersectIfObjectSchema<
+			MergeSchema<
+				UnwrapRoute<
+					Input,
+					Definitions['typebox'],
+					JoinPath<BasePath, Path>
+				>,
+				MergeSchema<
+					Volatile['schema'],
+					MergeSchema<Ephemeral['schema'], Metadata['schema']>
+				>,
+				'',
+				undefined extends Input['params'] ? true : false
+			>,
+			MergeScopedSchemas<
+				Metadata['schemas'],
+				Ephemeral['schemas'],
+				Volatile['schemas']
+			>
+		>,
+		const MacroContext extends {} extends Metadata['macroFn']
+			? {}
+			: MacroToContext<Metadata['macroFn'], Input, Definitions['typebox']>
+	>(
+		path: Path,
+		options: WSLocalHook<
+			Input,
+			Schema & MacroContext,
+			Singleton & {
+				derive: Ephemeral['derive'] &
+					Volatile['derive'] &
+					// @ts-ignore
+					MacroContext['derive']
+			}
+		> &
+			MacroOptionContext<
+				Metadata['macroFn'],
+				Schema,
+				GuardHookSingleton<
+					Singleton,
+					Ephemeral,
+					Volatile,
+					{ derive: {} }
+				>
+			>
+	): AddWSRoute<
+		BasePath,
+		Scope,
+		Singleton,
+		Definitions,
+		Metadata,
+		Routes,
+		Ephemeral,
+		Volatile,
+		Path,
+		Schema,
+		MacroContext,
+		void,
+		Input['error'],
+		Input['beforeHandle']
+	>
+	ws<
+		const Path extends string,
+		const Input extends Metadata['macro'] &
+			InputSchema<keyof Definitions['typebox'] & string> &
+			WSHookCapture,
+		const Schema extends IntersectIfObjectSchema<
+			MergeSchema<
+				UnwrapRoute<
+					Input,
+					Definitions['typebox'],
+					JoinPath<BasePath, Path>
+				>,
+				MergeSchema<
+					Volatile['schema'],
+					MergeSchema<Ephemeral['schema'], Metadata['schema']>
+				>,
+				'',
+				// route declares no params → path-derived, ambient may win
+				undefined extends Input['params'] ? true : false
+			>,
+			MergeScopedSchemas<
+				Metadata['schemas'],
+				Ephemeral['schemas'],
+				Volatile['schemas']
+			>
+		>,
+		const MacroContext extends {} extends Metadata['macroFn']
+			? {}
+			: MacroToContext<
+					Metadata['macroFn'],
+					Input,
+					Definitions['typebox']
+				>,
+		const Handler extends WSMessageHandler<
+			Schema & MacroContext,
+			Singleton & {
+				derive: Ephemeral['derive'] &
+					Volatile['derive'] &
+					// @ts-ignore
+					MacroContext['derive']
+			}
+		>
+	>(
+		path: Path,
+		options: WSLocalHook<
+			Input,
+			Schema & MacroContext,
+			Singleton & {
+				derive: Ephemeral['derive'] &
+					Volatile['derive'] &
+					// @ts-ignore
+					MacroContext['derive']
+			}
+		> &
+			MacroOptionContext<
+				Metadata['macroFn'],
+				Schema,
+				GuardHookSingleton<
+					Singleton,
+					Ephemeral,
+					Volatile,
+					{ derive: {} }
+				>
+			>,
+		handler: Handler
+	): AddWSRoute<
+		BasePath,
+		Scope,
+		Singleton,
+		Definitions,
+		Metadata,
+		Routes,
+		Ephemeral,
+		Volatile,
+		Path,
+		Schema,
+		MacroContext,
+		WSHandlerResponse<Handler>,
+		Input['error'],
+		Input['beforeHandle']
+	>
+	ws(path: string, optionsOrHandler: unknown, handler?: unknown): any {
+		let opts: any = optionsOrHandler
+		if (handler !== undefined) {
+			// 3-arg form: (path, options, handler)
+			opts = assign(nullObject(), optionsOrHandler)
+			if (opts.message != null && opts.message !== handler)
+				fail(".ws(): cannot specify 'message' twice")
+
+			opts.message = handler
+		} else if (isFn(optionsOrHandler))
+			// 2-arg form: (path, handler)
+			opts = assign(nullObject(), { message: optionsOrHandler })
+
+		this.#add('WS', path, opts, undefined, true)
+		this['~hasWS'] = true
+
+		return this
+	}
+
+	mount(handle: (request: Request) => MaybePromise<Response>): this
+	mount(
+		path: string,
+		handle: (request: Request) => MaybePromise<Response>
+	): this
+
+	mount(
+		path: string | ((request: Request) => MaybePromise<Response>),
+		handler?: (request: Request) => MaybePromise<Response>
+	) {
+		if (isFn(path)) {
+			handler = path
+			path = ''
+		}
+
+		if (!isFn(handler)) throw new Error('Invalid handler')
+
+		const options = { parse: 'none', detail: { hide: true } } as any
+
+		if (path === '' || path === '/')
+			return this.all('/*', options, mountHandler(handler, 2))
+
+		const endsStar = path.endsWith('*') ? 1 : 0
+		const suffix = path.endsWith('/') ? '*' : '/*'
+
+		return this.all(path, options, mountHandler(handler, endsStar)).all(
+			path + suffix,
+			options,
+			mountHandler(handler, suffix.length + endsStar)
+		)
+	}
+
+	#initMap() {
+		// monomorphic access is faster, so we ensure the shape of the map is consistent
+		this['~map'] ??= {
+			GET: undefined as any,
+			POST: undefined as any,
+			PUT: undefined as any,
+			DELETE: undefined as any,
+			PATCH: undefined as any,
+			// Cache check, not uncommon
+			HEAD: undefined as any,
+			// CORS preflight, usual
+			OPTIONS: undefined as any
+		}
+	}
+
+	/**
+	 * Force all route handlers to compile immediately (sets `precompile: true`
+	 * on the config and triggers a fresh build of the fetch handler).
+	 */
+	compile() {
+		this['~config'] ??= nullObject()
+		this['~config']!.precompile = true
+		this.#invalidateRouter()
+
+		void this.fetch
+		this['~ext']?.reload?.()
+
+		return this
+	}
+
+	/** @internal Run a route build under the cookie config of route `index` */
+	['~withRouteCookie']<Args extends unknown[], Result>(
+		index: number,
+		build: (...args: Args) => Result,
+		...args: Args
+	): Result {
+		const routeCookieConfig = routeCookieConfigs.get(this)?.[index]
+		if (!routeCookieConfig) return build(...args)
+
+		const config = this['~config']
+		const generation = this['~generation']
+		const generationConfig = generation?.['~config']
+		const effectiveConfig = {
+			...config,
+			cookie: mergeCookieConfig(config?.cookie, routeCookieConfig)
+		} as ElysiaConfig<BasePath, Scope>
+
+		this['~config'] = effectiveConfig
+		if (generation) (generation as any)['~config'] = effectiveConfig
+
+		try {
+			return build(...args)
+		} finally {
+			this['~config'] = config
+			if (generation) (generation as any)['~config'] = generationConfig
+		}
+	}
+
+	#compileAt(
+		index: number,
+		row: InternalRoute,
+		table: RouteTable | undefined,
+		installStatic?: boolean
+	): CompiledHandler {
+		const exactDuplicate = !!(
+			(table?.flags[index] ?? 0) & ROUTE_EXACT_DUPLICATE
+		)
+
+		let handler: CompiledHandler
+		try {
+			handler = this['~withRouteCookie'](
+				index,
+				compileHandler,
+				row,
+				this,
+				exactDuplicate && hasProgram(this)
+			)
+		} catch (error) {
+			// lazy: nothing but `onError` sees what this throws
+			if (installStatic && hasProgram(this))
+				reportAotFailure(row[0], row[1], error)
+
+			fail(
+				`Failed to compile route ${row[0]} ${row[1]}: ${(error as Error)?.message ?? error}`,
+				error
+			)
+		}
+
+		this.compiled![index] = handler
+
+		if (
+			installStatic &&
+			!exactDuplicate &&
+			row[1].indexOf(':') === -1 &&
+			row[1].indexOf('*') === -1
+		) {
+			this.#initMap()
+			;(this['~map']![row[0]] ??= nullObject() as any)[row[1]] = handler
+		}
+
+		let releasedNow = false
+		if (
+			table &&
+			!exactDuplicate &&
+			this.jitColdRemaining !== undefined &&
+			table.flags[index] & ROUTE_JIT_COLD
+		) {
+			table.flags[index] &= ~ROUTE_JIT_COLD
+			if (--this.jitColdRemaining <= 0) {
+				this.#releaseJit()
+				releasedNow = true
+			}
+		}
+
+		if (installStatic && !releasedNow && this.jitRoute)
+			this.jitRoute[index] = undefined
+
+		return handler
+	}
+
+	/** @internal */
+	handler(
+		index: number,
+		immediate?: boolean,
+		route?: InternalRoute,
+		table?: RouteTable
+	): CompiledHandler {
+		if (this.compiled?.[index]) return this.compiled[index]
+
+		const indexedTable =
+			table ?? (this.#routerBuilt ? this['~routeTable'] : undefined)
+		const routes = indexedTable ? undefined : this['~routes']
+		this.compiled ??= new Array(indexedTable?.length ?? routes!.length)
+
+		if (immediate ?? this['~config']?.precompile)
+			return this.#compileAt(
+				index,
+				route ??
+					(indexedTable
+						? routeRow(indexedTable, index)
+						: routes![index]),
+				indexedTable
+			)
+
+		const jitRoute = route ?? routes?.[index]
+
+		if (indexedTable) this.jitTable = indexedTable
+		if (jitRoute) (this.jitRoute ??= [])[index] = jitRoute
+
+		return (context) => this['~dispatch'](index, context)
+	}
+
+	#releaseJit() {
+		// build-time memos keyed by route functions the table still pins
+		releaseAnalysisCaches()
+		releaseProgram(this)
+		clearFlattenChainMemo(this)
+		this.jitColdRemaining = this.jitRoute = this.jitTable = undefined
+	}
+
+	'~dispatch'(index: number, context: any) {
+		if (this.compiled![index]) return this.compiled![index](context)
+
+		const table = this.jitTable ?? this['~routeTable']
+		const row = this.jitRoute?.[index] ?? routeRow(table!, index)
+
+		let handler: CompiledHandler
+		try {
+			handler = this.#compileAt(index, row, table, true)
+		} catch (routeError) {
+			const finalize = this['~finalizeError']
+			if (finalize)
+				return finalize(
+					context as Context,
+					routeError as Error,
+					undefined,
+					true
+				)
+
+			throw routeError
+		}
+
+		return handler(context)
+	}
+
+	#routerBuilt = false
+	#buildRouter(seal = false) {
+		if (this.#routerBuilt) {
+			if (seal && this['~generation'] === undefined)
+				this.#publishGeneration()
+
+			return
+		}
+
+		const compilerSession = beginCompilerSession(this)
+
+		const prev = routerStateFields.map((k) => (this as any)[k])
+		for (const k of routerStateFields) (this as any)[k] = undefined
+		this.compiled = prev[2]?.slice()
+		let buildSucceeded = false
+
+		try {
+			this.#buildRouterUnsafe()
+
+			for (const i of [0, 1] as const) {
+				const k = routerStateFields[i]
+				const p = prev[i]
+				const n = (this as any)[k]
+				if (p && n && n !== p) {
+					assign(p, n)
+					;(this as any)[k] = p
+				}
+			}
+
+			if (seal) this.#publishGeneration()
+			this.#routerBuilt = true
+
+			buildSucceeded = true
+		} catch (error) {
+			for (let i = 0; i < routerStateFields.length; i++)
+				(this as any)[routerStateFields[i]] = prev[i]
+
+			throw error
+		} finally {
+			endCompilerSession(this, compilerSession, !buildSucceeded)
+		}
+	}
+
+	#publishGeneration() {
+		const table = this['~routeTable']
+		this['~generation'] = {
+			routeTable: table!,
+			'~config': this['~config'],
+			'~ext': this['~ext'],
+			'~hookChain': this['~hookChain'],
+			'~scopeChildren': this['~scopeChildren'],
+			'~applyMacro': (this['~ext']?.macro
+				? this['~applyMacro'].bind(this)
+				: undefined) as AnyElysia['~applyMacro'],
+			'~programId': this,
+			'~wsConfig': this['~wsConfig']
+		}
+
+		if (isProduction() && !isAotBuildEnv()) {
+			if (this['~config']?.precompile) this.#releaseJit()
+			else {
+				const { flags, handler, length: routeCount } = table!
+				const compiled = this.compiled
+				let cold = 0
+
+				for (let i = 0; i < routeCount; i++) {
+					const f = (flags[i] &= ~ROUTE_JIT_COLD)
+					// Bun serves an HTML bundle natively, it never reaches `~dispatch`
+					if (
+						f & (ROUTE_WS | ROUTE_EXACT_DUPLICATE) ||
+						compiled?.[i] !== undefined ||
+						isHTMLBundle(handler[i])
+					)
+						continue
+
+					flags[i] = f | ROUTE_JIT_COLD
+					cold++
+				}
+
+				if (cold === 0) this.#releaseJit()
+				else this.jitColdRemaining = cold
+			}
+
+			// the resolved hooks stay: a cold route or `.routes` expanding a
+			// macro again would get another hook than its compiled siblings
+			clearFlattenChainMemo(this)
+		}
+
+		// readers rematerialize the rows from the route table; a macro or
+		// scope-child app's table holds resolved hooks, not the declared ones
+		if (
+			!this['~ext']?.macro &&
+			!this['~scopeChildren'] &&
+			!isAotBuildEnv()
+		) {
+			this.declaredRoutes = undefined
+
+			if (table && !this['~scopeChild']) {
+				const { owner, inheritedChain, appHook, macroScope, length } =
+					table
+
+				macroScope?.clear()
+
+				for (let i = 0; i < length; i++) {
+					const o = owner[i]
+					if (o !== (this as unknown as AnyElysia))
+						owner[i] =
+							!o['~scopeChild'] &&
+							!inheritedChain[i] &&
+							!appHook[i]
+								? (this as unknown as AnyElysia)
+								: o['~scopeChild']
+									? foreignScopeOwner
+									: foreignOwner
+				}
+			}
+		}
+
+		const ext = this['~ext']
+		if (ext) {
+			extCallbackIndexes.delete(ext.hoc!)
+			extCallbackIndexes.delete(ext.setup!)
+			extCallbackIndexes.delete(ext.cleanup!)
+
+			// What decorators and the store hold is shared, not a derive's to
+			// dispose: mark the final tables, whatever was put in them since
+			if (ext.decorator) markSingletons(ext.decorator, 4, true)
+			if (ext.store) markSingletons(ext.store, 4, true)
+		}
+
+		chainKeys.delete(this)
+		keyCounters.delete(this)
+		requestOrigins.delete(this)
+	}
+
+	#buildRouterUnsafe() {
+		const cfg = this['~config']
+		const precompile = cfg?.precompile
+
+		this['~resolvedCapability']('trace')
+		const wsCap = this['~resolvedCapability']('ws')
+
+		let wsConfig: WSOptions | undefined
+
+		this.#initMap()
+		const methods = this['~map']!
+		const table = (this['~routeTable'] = buildRouteTable(this['~routes']))
+		const {
+			method,
+			path,
+			flags,
+			length,
+			localHook,
+			appHook,
+			inheritedChain,
+			owner,
+			macroScope,
+			handler,
+			hasHooks
+		} = table
+
+		const checkAll = !!(
+			this['~ext']?.macro ||
+			this['~scopeChildren'] ||
+			this['~hookChain']?.refs
+		)
+
+		if (checkAll || hasHooks)
+			for (let i = 0; i < length; i++) {
+				if (!checkAll) {
+					const candidate = ((macroScope?.get(i) as AnyElysia) ??
+						(owner[i] as AnyElysia) ??
+						this) as AnyElysia
+					const localRoot = (candidate ===
+					(this as unknown as AnyElysia)
+						? this
+						: localMacroRoot(
+								candidate,
+								this as unknown as AnyElysia
+							)) as unknown as { '~ext'?: { macro?: unknown } }
+
+					if (
+						!localRoot['~ext']?.macro &&
+						!hookHasString(
+							localHook[i] as Record<string, unknown>
+						) &&
+						!(appHook[i] as ChainNode | undefined)?.refs &&
+						!(inheritedChain[i] as ChainNode | undefined)?.refs
+					)
+						continue
+				}
+
+				hookHasString(
+					composeRouteHook(
+						owner[i],
+						localHook[i] as any,
+						appHook[i] as any,
+						inheritedChain[i] as any,
+						this as any,
+						macroScope?.get(i)
+					) as Record<string, unknown> | undefined,
+					(ref, slot) => {
+						const models = this['~ext']?.models
+						if (!models || !(ref in models))
+							fail(
+								`Unknown model reference "${ref}" for ${slot} on route ${method[i]} ${path[i]}.`
+							)
+					}
+				)
+			}
+
+		let hasTypeBoxSchema = false
+		if (length && (hasHooks || this['~hookChain'])) {
+			const models = this['~ext']?.models as
+				| Record<string, unknown>
+				| undefined
+			// re-read: a function macro run by the model-ref scan may push hooks
+			const rootChain = this['~hookChain']
+			let resolve: ReturnType<typeof chainResolver> | undefined
+			let seen: Set<ChainNode> | undefined
+			const hasTB = (node: ChainNode | undefined) =>
+				!!node &&
+				chainHasTypeBox(
+					node,
+					models,
+					(seen ??= new Set<ChainNode>()),
+					(resolve ??= chainResolver(this as unknown as AnyElysia))
+				)
+
+			for (let i = 0; i < length; i++)
+				if (
+					hookHasTypeBox(
+						localHook[i] as Record<string, unknown>,
+						models
+					) ||
+					hasTB(appHook[i]) ||
+					hasTB(inheritedChain[i]) ||
+					// The root chain applies only to routes owned by another instance.
+					(owner[i] !== (this as unknown as AnyElysia) &&
+						hasTB(rootChain))
+				) {
+					hasTypeBoxSchema = true
+					break
+				}
+		}
+
+		let markDuplicates = false
+		let eager = false
+
+		if (length) {
+			// keyed as the AOT build keys each manifest (`manifestKey`)
+			claimProgram(this, undefined, cfg?.name || '')
+
+			markDuplicates =
+				hasProgram(this) ||
+				(precompile !== true && isProduction() && !isAotBuildEnv())
+
+			if (hasTypeBoxSchema)
+				try {
+					warmTypebox()
+				} catch {
+					if (!isBridgeLive() && !hasProgram(this))
+						eager = markDuplicates = true
+				}
+		}
+
+		const isLoose = cfg?.strictPath !== true
+		const collectExplicit = isLoose && table.hasLoose
+
+		let explicitPaths: Map<string, Map<string, number>> | undefined
+		if (length > 1 && (markDuplicates || collectExplicit)) {
+			const seen = new Map<string, Map<string, number>>()
+			if (collectExplicit) explicitPaths = seen
+
+			for (let i = 0; i < length; i++) {
+				const m = method[i]
+				const p = path[i]
+
+				let paths = seen.get(m)
+				if (!paths) seen.set(m, (paths = new Map()))
+
+				if (markDuplicates && !(flags[i] & ROUTE_WS)) {
+					const displaced = paths.get(p)
+					if (displaced !== undefined && displaced >= 0)
+						flags[displaced] |= ROUTE_EXACT_DUPLICATE
+
+					paths.set(p, i)
+				} else paths.set(p, -1)
+
+				if (collectExplicit && flags[i] & ROUTE_ENCODE) {
+					const encoded = encodeURI(p)
+					if (encoded !== p && !paths.has(encoded))
+						paths.set(encoded, -1)
+				}
+			}
+		}
+
+		const getRouter = () =>
+			(this['~router'] ??= new Memoirist({ loosePath: isLoose }))
+
+		for (let i = 0; i < length; i++) {
+			const routeMethod = method[i]
+			const routePath = path[i]
+			const routeFlags = flags[i]
+			const isDynamic = !!(routeFlags & ROUTE_DYNAMIC)
+			const needsEncode = !!(routeFlags & ROUTE_ENCODE)
+
+			let entry: CompiledHandler | number
+			let registerLoose: boolean
+
+			if (routeFlags & ROUTE_WS) {
+				const [wsHandler, options] = this['~withRouteCookie'](i, () =>
+					wsCap!.provider.buildWSRoute(routeRow(table, i), this)
+				)
+				entry = wsHandler as unknown as CompiledHandler
+				wsConfig ??= wsCap!.options
+
+				if (options && isNotEmpty(options)) {
+					wsConfig ??= nullObject() as WSOptions
+					wsCap!.provider.accumulateOptions(
+						wsConfig,
+						options as WSOptions
+					)
+				}
+
+				if (isDynamic) this['~hasDynamicWS'] = true
+				registerLoose = !isDynamic && isLoose
+			} else {
+				// `~dispatch` compiles lazy route on first hit so
+				// displaced duplicate is never hit
+				const lazy =
+					(eager
+						? !!(routeFlags & ROUTE_EXACT_DUPLICATE)
+						: !precompile) && !this.compiled?.[i]
+				if (lazy) {
+					this.compiled ??= new Array(length)
+					this.jitTable = table
+				}
+
+				if (isDynamic && isHTMLBundle(handler[i])) continue
+
+				registerLoose = isLoose && !!(routeFlags & ROUTE_LOOSE)
+				entry = lazy
+					? isDynamic
+						? i
+						: ~i
+					: this.handler(i, true, undefined, table)
+			}
+
+			if (!isDynamic && !needsEncode && !registerLoose) {
+				;(methods[routeMethod] ??= nullObject() as any)[routePath] =
+					entry
+				continue
+			}
+
+			const paths = expandPaths(
+				routePath,
+				needsEncode,
+				registerLoose,
+				registerLoose ? explicitPaths?.get(routeMethod) : undefined
+			)
+
+			if (isDynamic) {
+				const router = getRouter()
+				for (const p of paths) router.add(routeMethod, p, entry)
+			} else {
+				const map = (methods[routeMethod] ??= nullObject() as any)
+				for (const p of paths) map[p] = entry
+			}
+		}
+
+		this['~wsConfig'] = wsConfig
+	}
+
+	private fetchFn?: (request: Request) => MaybePromise<Response>
+	get fetch(): (request: Request) => MaybePromise<Response> {
+		// a rejected async plugin may have been the auth gate: fail closed
+		// like listen(), before the cache a later handle() may have filled
+		if (this._error !== undefined && !this.ready) {
+			const { error } = this._error
+
+			return () => internalServerErrorResponse(error)
+		}
+
+		if (this.fetchFn) return this.fetchFn
+
+		if (this.ready)
+			return (request: Request, ...rest: any[]) => {
+				const run = () =>
+					(this.fetch as ReturnType<typeof applyHoc>)(
+						request,
+						...rest
+					)
+
+				return this.ready ? this.modules.then(run, run) : run()
+			}
+
+		return this.#buildFetch()
+	}
+
+	#buildFetch() {
+		this.#buildRouter(!this.#pending)
+
+		if (this.ready) return applyHoc(this, createFetchHandler(this))
+
+		return (this.fetchFn ??= applyHoc(this, createFetchHandler(this)))
+	}
+
+	private _handle?: (
+		url: string | Request,
+		options?: RequestInit
+	) => Promise<Response>
+
+	get handle(): (
+		url: string | Request,
+		options?: RequestInit
+	) => Promise<Response> {
+		return (this._handle ??= async (
+			requestOrUrl: Request | string,
+			options?: RequestInit
+		) =>
+			(this.fetchFn ?? this.#buildFetch())(
+				typeof requestOrUrl === 'string'
+					? new Request(
+							requestOrUrl.charCodeAt(0) === 47
+								? `http://e.ly${requestOrUrl}`
+								: requestOrUrl,
+							options
+						)
+					: (requestOrUrl as Request)
+			))
+	}
+
+	listen(
+		options: string | number | Partial<Serve>,
+		callback?: ListenCallback
+	) {
+		const listen = (
+			this['~config']?.adapter ?? (isBun ? BunAdapter : undefined)
+		)?.listen
+
+		if (!listen)
+			fail(
+				'listen() requires an adapter on this runtime, see https://elysiajs.com/integrations/node'
+			)
+
+		if (!isAotBuildEnv()) listen(this, options, callback)
+
+		return this
+	}
+
+	/**
+	 * Add a higher order function over Elysia.fetch
+	 *
+	 * @example
+	 * ```ts
+	 * const ctx = new AsyncLocalStorage<{ counter: number }>()
+	 *
+	 * new Elysia()
+	 *	.wrap(
+	 *		(fetch) => (request, ...rest) =>
+	 *			ctx.run({ counter: 0 }, () => fetch(request, ...rest))
+	 *	)
+	 *	.get('/', () => ctx.getStore())
+	 * ```
+	 *
+	 * @param context called with the context created when a request arrives,
+	 * once it is constructed and before any hook runs; a throw is logged
+	 */
+	wrap<
+		T extends (...params: any) => MaybePromise<Response> = (
+			request: Request,
+			...rest: any[]
+		) => MaybePromise<Response>
+	>(callback: WrapFn<T>, context?: (context: Context) => unknown): this {
+		this.#assertMutable('wrap')
+		if (!isProduction() && this.fetchFn && !this.#pending)
+			console.warn(
+				'[Elysia] .wrap() was called after the fetch handler was built'
+			)
+
+		const ext = this.#ext
+		;(ext.hoc ??= []).push(callback)
+		;(ext.hocOrigin ??= []).push(
+			context
+				? { origin: this.hash, wrap: callback, context }
+				: (this.hash ?? {})
+		)
+
+		return this
+	}
+
+	/**
+	 * ### onStop | Life cycle event
+	 * Called after server stop serving request
+	 *
+	 * ---
+	 * @example
+	 * ```typescript
+	 * new Elysia()
+	 *     .onStop((app) => {
+	 *         closeDatabase()
+	 *     })
+	 * ```
+	 */
+	onStop(handler: MaybeArray<GracefulHandler<this>>): this {
+		if (
+			this['~ext']?.cleanupEpoch?.(
+				handler as GracefulHandler<any> | GracefulHandler<any>[]
+			)
+		)
+			return this
+
+		this.#assertMutable('onStop')
+		;(this.#ext.cleanup ??= []).push(...list(handler))
+
+		return this
+	}
+
+	/**
+	 * Stop the underlying server (if any), then run every `onStop` handler
+	 *
+	 * Awaiting `stop()` from inside an `onStart`, `onStop` or WebSocket lifecycle
+	 * callback is only supported while that callback is still synchronous
+	 *
+	 * A route handler or a WebSocket `message` must not await it: the stop
+	 * waits for them to finish. Use `void app.stop()` there
+	 *
+	 * @param closeActiveConnections Pass `true` to terminate active
+	 *   transports. Omit (or pass `false`) to drain safely.
+	 */
+	stop(closeActiveConnections?: boolean) {
+		const stop = this['~ext']?.stop
+		if (stop) return stop(closeActiveConnections)
+
+		const server = this.server
+		if (!server) return
+
+		let result: unknown
+		const errors: unknown[] = []
+		try {
+			result = (server as any).stop?.(closeActiveConnections)
+		} catch (error) {
+			errors.push(error)
+		} finally {
+			this.server = undefined
+		}
+
+		const handlers = this['~ext']?.cleanup
+		if (!errors.length && !handlers?.length)
+			return isThenable(result) ? (result as Promise<void>) : undefined
+
+		return (async () => {
+			try {
+				await result
+			} catch (error) {
+				errors.push(error)
+			}
+
+			if (handlers)
+				for (const h of handlers)
+					try {
+						await h(this)
+					} catch (error) {
+						errors.push(error)
+					}
+
+			throwLifecycleErrors(errors)
+		})()
+	}
+}

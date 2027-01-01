@@ -1,9 +1,16 @@
-/* eslint-disable @typescript-eslint/no-unused-vars */
-/* eslint-disable no-constant-condition */
-import { checksum } from './utils'
-import { isBun, isCloudflareWorker } from './universal/utils'
+import { fnv1a, evictOldestHalf, freeze, isFn } from './utils'
+import { routeEvents } from './constants'
+import { getCompilerSession } from './compile/aot'
+import { scanTokens, type ScanToken } from './compile/lexer'
+import {
+	declaredInference,
+	defaultInference,
+	inferenceKeys
+} from './declared-inference'
 
-import type { Handler, HookContainer, LifeCycleStore } from './types'
+import type { Handler, AppHook } from './types'
+
+export { declaredInference }
 
 export namespace Sucrose {
 	export interface Inference {
@@ -12,752 +19,555 @@ export namespace Sucrose {
 		body: boolean
 		cookie: boolean
 		set: boolean
-		server: boolean
 		route: boolean
-		url: boolean
-		path: boolean
+		afterResponse?: boolean
+		/** may read `path`, or hold the whole context */
+		url?: boolean
+		request?: boolean
 	}
 
-	export interface LifeCycle extends Partial<LifeCycleStore> {
-		handler?: Handler
-	}
-
-	export interface Settings {
-		/**
-		 * If no sucrose usage is found in time
-		 * it's likely that server is either idle or
-		 * no new compilation is happening
-		 * clear the cache to free up memory
-		 *
-		 * @default 4 * 60 * 1000 + 55 * 1000 (4 minutes 55 seconds)
-		 */
-		gcTime?: number | null
-	}
+	export type LifeCycle = Partial<AppHook>
 }
 
-/**
- * Separate stringified function body and parameter
- *
- * @example
- * ```typescript
- * separateFunction('async ({ hello }) => { return hello }') // => ['({ hello })', '{ return hello }']
- * ```
- */
-export const separateFunction = (
-	code: string
-): [string, string, { isArrowReturn: boolean }] => {
-	// Remove async keyword without removing space (both minify and non-minify)
-	if (code.startsWith('async')) code = code.slice(5)
-	code = code.trimStart()
+const allAccessed = freeze(defaultInference(true))
 
-	let index = -1
+const isAllAccessed = (i: Sucrose.Inference) => inferenceKeys.every((k) => i[k])
 
-	// JSC: Starts with '(', is an arrow function
-	if (code.charCodeAt(0) === 40) {
-		index = code.indexOf('=>', code.indexOf(')'))
+const DEFAULT_CACHE_LIMIT = 1024
 
-		if (index !== -1) {
-			let bracketEndIndex = index
-			// Walk back to find bracket end
-			while (bracketEndIndex > 0)
-				if (code.charCodeAt(--bracketEndIndex) === 41) break
+type SourceCache = Map<
+	number,
+	{ content: string; inference: Sucrose.Inference }
+>
 
-			let body = code.slice(index + 2)
-			if (body.charCodeAt(0) === 32) body = body.trimStart()
+const globalSourceCache: SourceCache = new Map()
 
-			return [
-				code.slice(1, bracketEndIndex),
-				body,
-				{
-					isArrowReturn: body.charCodeAt(0) !== 123
-				}
-			]
-		}
-	}
+let functionCaches = new WeakMap<Function, Sucrose.Inference>()
+let socketCaches = new WeakMap<Function, Sucrose.Inference>()
 
-	// V8: bracket is removed for 1 parameter arrow function
-	if (/^(\w+)=>/g.test(code)) {
-		index = code.indexOf('=>')
-
-		if (index !== -1) {
-			let body = code.slice(index + 2)
-			if (body.charCodeAt(0) === 32) body = body.trimStart()
-
-			return [
-				code.slice(0, index),
-				body,
-				{
-					isArrowReturn: body.charCodeAt(0) !== 123
-				}
-			]
-		}
-	}
-
-	// Using function keyword
-	if (code.startsWith('function')) {
-		index = code.indexOf('(')
-		const end = code.indexOf(')')
-
-		return [
-			code.slice(index + 1, end),
-			code.slice(end + 2),
-			{
-				isArrowReturn: false
-			}
-		]
-	}
-
-	// Probably Declare as method
-	const start = code.indexOf('(')
-
-	if (start !== -1) {
-		const sep = code.indexOf('\n', 2)
-		const parameter = code.slice(0, sep)
-		const end = parameter.lastIndexOf(')') + 1
-
-		const body = code.slice(sep + 1)
-
-		return [
-			parameter.slice(start, end),
-			'{' + body,
-			{
-				isArrowReturn: false
-			}
-		]
-	}
-
-	// Unknown case
-	const x = code.split('\n', 2)
-
-	return [x[0], x[1], { isArrowReturn: false }]
+export function clearSucroseCache() {
+	globalSourceCache.clear()
+	getCompilerSession()?.sucroseCache.clear()
+	functionCaches = new WeakMap()
+	socketCaches = new WeakMap()
 }
 
-/**
- * Get range between bracket pair
- *
- * @example
- * ```typescript
- * bracketPairRange('hello: { world: { a } }, elysia') // [6, 20]
- * ```
- */
-export const bracketPairRange = (parameter: string): [number, number] => {
-	const start = parameter.indexOf('{')
-	if (start === -1) return [-1, 0]
-
-	let end = start + 1
-	let deep = 1
-
-	for (; end < parameter.length; end++) {
-		const char = parameter.charCodeAt(end)
-
-		// Open bracket
-		if (char === 123) deep++
-		// Close bracket
-		else if (char === 125) deep--
-
-		if (deep === 0) break
+export const mergeInference = (
+	a: Sucrose.Inference,
+	b: Sucrose.Inference
+): Sucrose.Inference => {
+	const out: any = {}
+	for (let i = 0; i < inferenceKeys.length; i++) {
+		const k = inferenceKeys[i]
+		if (i < 6 || a[k] || b[k]) out[k] = !!(a[k] || b[k])
 	}
-
-	if (deep !== 0) return [0, parameter.length]
-
-	return [start, end + 1]
+	return out
 }
 
-/**
- * Similar to `bracketPairRange` but in reverse order
- * Get range between bracket pair from end to beginning
- *
- * @example
- * ```typescript
- * bracketPairRange('hello: { world: { a } }, elysia') // [6, 20]
- * ```
- */
-export const bracketPairRangeReverse = (
-	parameter: string
-): [number, number] => {
-	const end = parameter.lastIndexOf('}')
-	if (end === -1) return [-1, 0]
+const emptyInference = freeze(defaultInference())
 
-	let start = end - 1
-	let deep = 1
+// every line terminator automatic semicolon insertion ends a statement on
+const lineBreak = /[\n\r\u2028\u2029]/
 
-	for (; start >= 0; start--) {
-		const char = parameter.charCodeAt(start)
+const directChannels = new Set<string>([
+	...inferenceKeys.slice(0, 6),
+	'request'
+])
 
-		// Open bracket
-		if (char === 125) deep++
-		// Close bracket
-		else if (char === 123) deep--
+const channel = (value: string): keyof Sucrose.Inference | undefined =>
+	value === 'defer'
+		? 'afterResponse'
+		: value === 'path' || value === 'qi' || value === '...'
+			? 'url'
+			: directChannels.has(value)
+				? (value as keyof Sucrose.Inference)
+				: undefined
 
-		if (deep === 0) break
-	}
+function bracketKey<K extends string>(
+	tokens: ScanToken[],
+	index: number,
+	channelOf: (value: string, call?: boolean) => K | undefined,
+	call?: () => boolean
+): false | K {
+	const property = tokens[index + 1]
 
-	if (deep !== 0) return [-1, 0]
-
-	return [start, end + 1]
-}
-
-export const removeColonAlias = (parameter: string) => {
-	while (true) {
-		const start = parameter.indexOf(':')
-		if (start === -1) break
-
-		let end = parameter.indexOf(',', start)
-		if (end === -1) end = parameter.indexOf('}', start) - 1
-		if (end === -2) end = parameter.length
-
-		parameter = parameter.slice(0, start) + parameter.slice(end)
-	}
-
-	return parameter
-}
-
-/**
- * Retrieve only root parameters of a function
- *
- * @example
- * ```typescript
- * retrieveRootParameters('({ hello: { world: { a } }, elysia })') // => {
- *   parameters: ['hello', 'elysia'],
- *   hasParenthesis: true
- * }
- * ```
- */
-export const retrieveRootparameters = (parameter: string) => {
-	let hasParenthesis = false
-
-	// Remove () from parameter
-	if (parameter.charCodeAt(0) === 40) parameter = parameter.slice(1, -1)
-
-	// Remove {} from parameter
-	if (parameter.charCodeAt(0) === 123) {
-		hasParenthesis = true
-		parameter = parameter.slice(1, -1)
-	}
-
-	parameter = parameter.replace(/( |\t|\n)/g, '').trim()
-	let parameters = <string[]>[]
-
-	// Object destructuring
-	while (true) {
-		// eslint-disable-next-line prefer-const
-		let [start, end] = bracketPairRange(parameter)
-		if (start === -1) break
-
-		// Remove colon from object structuring cast
-		parameters.push(parameter.slice(0, start - 1))
-		if (parameter.charCodeAt(end) === 44) end++
-		parameter = parameter.slice(end)
-	}
-
-	parameter = removeColonAlias(parameter)
-	if (parameter) parameters = parameters.concat(parameter.split(','))
-
-	const parameterMap: Record<string, true> = Object.create(null)
-	for (const p of parameters) {
-		if (p.indexOf(',') === -1) {
-			parameterMap[p] = true
-			continue
-		}
-
-		for (const q of p.split(',')) parameterMap[q.trim()] = true
-	}
-
-	return {
-		hasParenthesis,
-		parameters: parameterMap
-	}
-}
-
-/**
- * Find inference from parameter
- *
- * @param parameter stringified parameter
- */
-export const findParameterReference = (
-	parameter: string,
-	inference: Sucrose.Inference
-) => {
-	const { parameters, hasParenthesis } = retrieveRootparameters(parameter)
-
-	// Check if root is an object destructuring
-	if (parameters.query) inference.query = true
-	if (parameters.headers) inference.headers = true
-	if (parameters.body) inference.body = true
-	if (parameters.cookie) inference.cookie = true
-	if (parameters.set) inference.set = true
-	if (parameters.server) inference.server = true
-	if (parameters.route) inference.route = true
-	if (parameters.url) inference.url = true
-	if (parameters.path) inference.path = true
-
-	if (hasParenthesis) return `{ ${Object.keys(parameters).join(', ')} }`
-
-	return Object.keys(parameters).join(', ')
-}
-
-const findEndIndex = (
-	type: string,
-	content: string,
-	index?: number | undefined
-) => {
-	const regex = new RegExp(
-		`${type.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}[\\n\\t,; ]`
-	)
-
-	if (index !== undefined) regex.lastIndex = index
-
-	const match = regex.exec(content)
-
-	return match ? match.index : -1
-}
-
-const findEndQueryBracketIndex = (
-	type: string,
-	content: string,
-	index?: number | undefined
-) => {
-	const bracketEndIndex = content.indexOf(type + ']', index)
-	const singleQuoteIndex = content.indexOf(type + "'", index)
-	const doubleQuoteIndex = content.indexOf(type + '"', index)
-
-	// Pick the smallest index that is not -1 or 0
 	return (
-		[bracketEndIndex, singleQuoteIndex, doubleQuoteIndex]
-			.filter((i) => i > 0)
-			.sort((a, b) => a - b)[0] || -1
+		(property?.k === 's' &&
+			!property.value.includes('\\') &&
+			tokens[index + 2]?.value === ']' &&
+			channelOf(property.value.slice(1), call?.())) ||
+		false
 	)
 }
 
-/**
- * Find alias of variable from function body
- *
- * @example
- * ```typescript
- * findAlias('body', '{ const a = body, b = body }') // => ['a', 'b']
- * ```
- */
-export const findAlias = (type: string, body: string, depth = 0) => {
-	if (depth > 5) return []
-
-	const aliases: string[] = []
-
-	let content = body
-
-	while (true) {
-		let index = findEndIndex(' = ' + type, content)
-		// V8 engine minified the code
-		if (index === -1) index = findEndIndex('=' + type, content)
-
-		if (index === -1) {
-			/**
-			 * Check if pattern is at the end of the string
-			 *
-			 * @example
-			 * ```typescript
-			 * 'const a = body' // true
-			 * ```
-			 **/
-			let lastIndex = content.indexOf(' = ' + type)
-			if (lastIndex === -1) lastIndex = content.indexOf('=' + type)
-
-			if (lastIndex + 3 + type.length !== content.length) break
-
-			index = lastIndex
-		}
-
-		const part = content.slice(0, index)
-
-		// V8 engine minified the code
-		const lastPart = part.lastIndexOf(' ')
-		/**
-		 * aliased variable last character
-		 *
-		 * @example
-		 * ```typescript
-		 * const { hello } = body // } is the last character
-		 * ```
-		 **/
-		let variable = part.slice(lastPart !== -1 ? lastPart + 1 : -1)
-
-		// Variable is using object destructuring, find the bracket pair
-		if (variable === '}') {
-			const [start, end] = bracketPairRangeReverse(part)
-
-			aliases.push(removeColonAlias(content.slice(start, end)))
-
-			content = content.slice(index + 3 + type.length)
-
-			continue
-		}
-
-		// Remove comma
-		while (variable.charCodeAt(0) === 44) variable = variable.slice(1)
-		while (variable.charCodeAt(0) === 9) variable = variable.slice(1)
-
-		if (!variable.includes('(')) aliases.push(variable)
-
-		content = content.slice(index + 3 + type.length)
+function findCloseParen(toks: ScanToken[], open: number) {
+	for (let i = open + 1, d = 1; i < toks.length; i++) {
+		const { k, value } = toks[i]
+		if (k === 's') continue
+		if (value === '(') d++
+		else if (value === ')' && --d === 0) return i
 	}
-
-	for (const alias of aliases) {
-		if (alias.charCodeAt(0) === 123) continue
-
-		const deepAlias = findAlias(alias, body)
-		if (deepAlias.length > 0) aliases.push(...deepAlias)
-	}
-
-	return aliases
+	return -1
 }
 
-// ? This is normalized to dot notation in Bun
-// const accessor = <T extends string, P extends string>(parent: T, prop: P) =>
-// 	[
-// 		parent + '.' + prop,
-// 		parent + '["' + prop + '"]',
-// 		parent + "['" + prop + "']"
-// 	] as const
+// the context's own methods: none reads the context via `this`
+const contextMethods = new Set(['status', 'problem', 'redirect'])
 
-export const extractMainParameter = (parameter: string) => {
-	if (!parameter) return
-
-	if (parameter.charCodeAt(0) !== 123) return parameter
-
-	parameter = parameter.slice(2, -2)
-
-	const hasComma = parameter.includes(',')
-	if (!hasComma) {
-		const index = parameter.indexOf('...')
-		// This happens when spread operator is used as the only parameter
-		if (index !== -1) return parameter.slice(parameter.indexOf('...') + 3)
-
-		return
-	}
-
-	const spreadIndex = parameter.indexOf('...')
-	if (spreadIndex === -1) return
-
-	// Spread parameter is always the last parameter, no need for further checking
-	return parameter.slice(spreadIndex + 3).trimEnd()
-}
+// off a WebSocket route these names are the app's own decorators
+const socketMethods = new Set([
+	...contextMethods,
+	'send',
+	'publish',
+	'subscribe',
+	'unsubscribe',
+	'close'
+])
 
 /**
- * Analyze if context is mentioned in body
+ * @internal Which `channelOf`-mapped members of a function's first parameter
+ * the function may read, or `null` when any member may be read. A `call`
+ * member the mapper leaves out is a method that may read the context via `this`
  */
-export const inferBodyReference = (
-	code: string,
-	aliases: string[],
-	inference: Sucrose.Inference
-) => {
-	const access = (type: string, alias: string) =>
-		new RegExp(
-			`${alias}\\.(${type})|${alias}\\["${type}"\\]|${alias}\\['${type}'\\]`
-		).test(code)
+export function inferParameterReads<K extends string>(
+	source: string,
+	channelOf: (value: string, call?: boolean) => K | undefined,
+	// bail on any alias made by `=`: the scan does not follow it through a
+	// member store or an assignment inside an expression
+	strict = false,
+	isSocket = false
+): Set<K> | null {
+	if (
+		!source ||
+		source.includes('[native code]') ||
+		source.trimStart().startsWith('class')
+	)
+		return null
 
-	for (const alias of aliases) {
-		if (!alias) continue
+	const thisFreeMembers = isSocket ? socketMethods : contextMethods
 
-		// Scan object destructured property
-		if (alias.charCodeAt(0) === 123) {
-			const parameters = retrieveRootparameters(alias).parameters
-
-			if (parameters.query) inference.query = true
-			if (parameters.headers) inference.headers = true
-			if (parameters.body) inference.body = true
-			if (parameters.cookie) inference.cookie = true
-			if (parameters.set) inference.set = true
-			if (parameters.server) inference.server = true
-			if (parameters.url) inference.url = true
-			if (parameters.route) inference.route = true
-			if (parameters.path) inference.path = true
-
-			continue
-		}
-
-		if (
-			!inference.query &&
-			(access('query', alias) ||
-				code.includes('return ' + alias) ||
-				code.includes('return ' + alias + '.query'))
-		)
-			inference.query = true
-
-		if (!inference.headers && access('headers', alias))
-			inference.headers = true
-
-		if (!inference.body && access('body', alias)) inference.body = true
-
-		if (!inference.cookie && access('cookie', alias))
-			inference.cookie = true
-
-		if (!inference.set && access('set', alias)) inference.set = true
-		if (!inference.server && access('server', alias))
-			inference.server = true
-
-		if (!inference.route && access('route', alias)) inference.route = true
-		if (!inference.url && access('url', alias)) inference.url = true
-		if (!inference.path && access('path', alias)) inference.path = true
-
-		if (
-			inference.query &&
-			inference.headers &&
-			inference.body &&
-			inference.cookie &&
-			inference.set &&
-			inference.server &&
-			inference.route &&
-			inference.url &&
-			inference.path
-		)
-			break
-	}
-
-	return aliases
-}
-
-export const removeDefaultParameter = (parameter: string) => {
-	while (true) {
-		const index = parameter.indexOf('=')
-		if (index === -1) break
-
-		const commaIndex = parameter.indexOf(',', index)
-		const bracketIndex = parameter.indexOf('}', index)
-
-		const end =
-			[commaIndex, bracketIndex]
-				.filter((i) => i > 0)
-				.sort((a, b) => a - b)[0] || -1
-
-		if (end === -1) {
-			parameter = parameter.slice(0, index)
-
-			break
-		}
-
-		parameter = parameter.slice(0, index) + parameter.slice(end)
-	}
-
-	return parameter
-		.split(',')
-		.map((i) => i.trim())
-		.join(', ')
-}
-
-export const isContextPassToFunction = (
-	context: string,
-	body: string,
-	inference: Sucrose.Inference
-) => {
-	// ! Function is passed to another function, assume as all is accessed
+	let tokens: ScanToken[] | undefined
 	try {
-		const captureFunction = new RegExp(
-			`\\w\\((?:.*?)?${context}(?:.*?)?\\)`,
-			'gs'
-		)
-		const exactParameter = new RegExp(`${context}(,|\\))`, 'gs')
+		tokens = scanTokens(source)
+	} catch {
+		return null
+	}
 
-		const length = body.length
-		let fn
+	if (!tokens?.length) return null
 
-		fn = captureFunction.exec(body) + ''
-		while (
-			captureFunction.lastIndex !== 0 &&
-			captureFunction.lastIndex < length + (fn ? fn.length : 0)
-		) {
-			if (fn && exactParameter.test(fn)) {
-				inference.query = true
-				inference.headers = true
-				inference.body = true
-				inference.cookie = true
-				inference.set = true
-				inference.server = true
-				inference.url = true
-				inference.route = true
-				inference.path = true
+	const toks = tokens
+	// a string keeps its quote, so `"]"` never reads as the delimiter `]`
+	for (const token of toks)
+		if (token.k === 's') token.value = `"${token.value}`
 
-				return true
+	const tv = (i: number) => toks[i]?.value
+	const isOpen = (v: string) => v === '(' || v === '[' || v === '{'
+	const isClose = (v: string) => v === ')' || v === ']' || v === '}'
+	const isDot = (v: string | undefined) => v === '.' || v === '?.'
+	const isDecl = (v: string | undefined) =>
+		v === 'const' || v === 'let' || v === 'var'
+
+	const keys = new Set<K>()
+	const isCall = (at: number, grouped: boolean): boolean =>
+		tv(at) === '(' ||
+		(tv(at) === '?.' && tv(at + 1) === '(') ||
+		/^[^\s}`]*\s*`/.test(
+			source
+				.slice(toks[at - 1].at + 1, toks[at]?.at)
+				.replace(/\\u\{\w*\}|\/\*[\s\S]*?\*\/|\/\/.*/g, '')
+		) ||
+		// `f(c.m``)`: the tag comes before the `)` it is grouped by
+		(grouped && tv(at) === ')' && isCall(at + 1, true))
+
+	// a quoted key, or a number, which the scan drops: `{ 0: a }` is `{ : a }`
+	const isOpaqueKey = (at: number) =>
+		tv(at) === ':' && toks[at - 1]?.k !== 'i' && tv(at - 1) !== ']'
+
+	const start = tv(0) === 'async' && tv(1) !== '=>' ? 1 : 0
+	let parameterStart = -1
+	let parameterEnd = -1
+	let bodyStart = -1
+
+	if (toks[start]?.k === 'i' && tv(start + 1) === '=>') {
+		parameterStart = start
+		parameterEnd = start + 1
+		bodyStart = start + 2
+	} else {
+		// a computed method name `[f(a)](c)` holds a `(` before the parameters
+		for (let i = start, brackets = 0; i < toks.length; i++) {
+			const value = toks[i].value
+			if (value === '[') brackets++
+			else if (value === ']') brackets--
+			else if (value === '(' && brackets === 0) {
+				const close = findCloseParen(toks, i)
+				if (close !== -1) {
+					parameterStart = i + 1
+					parameterEnd = close
+					bodyStart = close + (tv(close + 1) === '=>' ? 2 : 1)
+				}
+				break
 			}
-
-			fn = captureFunction.exec(body) + ''
 		}
+	}
 
-		/*
-		Since JavaScript engine already format the code (removing whitespace, newline, etc.),
-		we can safely assume that the next character is either a closing bracket or a comma
-		if the function is passed to another function
-		*/
-		const nextChar = body.charCodeAt(captureFunction.lastIndex)
+	if (parameterStart < 0 || parameterEnd < parameterStart || bodyStart < 0)
+		return null
 
-		if (nextChar === 41 || nextChar === 44) {
-			inference.query = true
-			inference.headers = true
-			inference.body = true
-			inference.cookie = true
-			inference.set = true
-			inference.server = true
-			inference.url = true
-			inference.route = true
-			inference.path = true
+	const scanPatternToken = (
+		i: number,
+		onKey: (key: false | K) => void
+	): string | undefined => {
+		const token = toks[i]
+		const prev = tv(i - 1)
+		if (token.value === '[' && (prev === '{' || prev === ','))
+			onKey(bracketKey(toks, i, channelOf))
+		else if (token.value === '...' && toks[i + 1]?.k === 'i') {
+			const rest = channelOf('...')
+			if (rest) onKey(rest)
+			return toks[i + 1].value
+		} else if (isOpaqueKey(i)) onKey(false)
+		else if (token.k === 'i' && prev !== ':') {
+			const key = channelOf(token.value)
+			if (key) onKey(key)
+		}
+	}
 
-			return true
+	const aliases = new Set<string>()
+	const first = toks[parameterStart]
+	if (parameterStart === parameterEnd) {
+		// A zero-parameter handler cannot name the context except through
+		// `arguments`, which is handled conservatively in the body scan
+	} else if (first?.k === 'i') aliases.add(first.value)
+	else if (first?.value === '{') {
+		let depth = 0
+		let opaque = false
+		for (let i = parameterStart; i < parameterEnd; i++) {
+			const token = toks[i]
+			if (token.value === '{') depth++
+			else if (token.value === '}') depth--
+			// later parameters (message body, close code) never carry the context
+			else if (token.value === ',' && depth === 0) break
+			else if (depth === 1) {
+				// `ws` is the WS context's self-reference: `({ ws })` binds
+				// the whole context, so channels read through it must count
+				if (
+					token.k === 'i' &&
+					token.value === 'ws' &&
+					(tv(i - 1) === '{' || tv(i - 1) === ',')
+				) {
+					const renamed =
+						tv(i + 1) === ':' && toks[i + 2]?.k === 'i'
+							? toks[i + 2].value
+							: token.value
+					aliases.add(renamed)
+					continue
+				}
+
+				const rest = scanPatternToken(i, (key) => {
+					if (key === false) opaque = true
+					else keys.add(key)
+				})
+				if (rest) aliases.add(rest)
+				if (opaque) return null
+			}
+		}
+	} else return null
+
+	// later default reaches the first through its binding
+	let nesting = 0
+	let later = false
+	for (let i = parameterStart; i < parameterEnd; i++) {
+		const { k, value } = toks[i]
+
+		if (isOpen(value)) nesting++
+		else if (isClose(value)) nesting--
+		else if (value === ',' && nesting === 0) later = true
+		else if (
+			k === 'i' &&
+			(value === 'arguments' ||
+				value === 'eval' ||
+				(later && aliases.has(value)))
+		)
+			return null
+	}
+
+	// whether the name at `at` is declared by the statement it is in: `const a = c, b = a` declares
+	// `b` too. Only a declarator slot counts; a bracket, `;`, `in` or a line break that could end
+	// the statement stops the walk
+	const declared = (at: number) => {
+		const slot = tv(at - 1)
+		if (slot !== ',' && !isDecl(slot)) return false
+
+		for (let j = at - 1, depth = 0; j >= bodyStart; j--) {
+			const { value } = toks[j]
+			if (
+				!depth &&
+				(value === ';' ||
+					value === 'in' ||
+					(value !== ',' &&
+						lineBreak.test(
+							source.slice(toks[j].at, toks[j + 1].at)
+						)))
+			)
+				return false
+
+			if (isClose(value)) depth++
+			else if (isOpen(value)) {
+				if (!depth--) return false
+			} else if (!depth && isDecl(value)) return !isDot(tv(j - 1))
 		}
 
 		return false
-	} catch (error) {
-		console.log(
-			'[Sucrose] warning: unexpected isContextPassToFunction error, you may continue development as usual but please report the following to maintainers:'
-		)
-		console.log('--- body ---')
-		console.log(body)
-		console.log('--- context ---')
-		console.log(context)
-
-		return true
 	}
-}
 
-let pendingGC: Timer | undefined
-let caches = <Record<number, Sucrose.Inference>>{}
+	type Pattern = [
+		channels: Set<false | K>,
+		rest: string | undefined,
+		start: number
+	]
 
-export const clearSucroseCache = (delay: Sucrose.Settings['gcTime']) => {
-	// Can't setTimeout outside fetch in Cloudflare Worker
-	if (delay === null || isCloudflareWorker()) return
-	if (delay === undefined) delay = 4 * 60 * 1000 + 55 * 1000
+	const patterns: Pattern[] = []
+	let closedPattern: Pattern | undefined
 
-	if (pendingGC) clearTimeout(pendingGC)
+	// a closure above `const x = ctx` may read `x`, and the scan is past it
+	const firstUse = new Map<string, number>()
 
-	pendingGC = setTimeout(() => {
-		caches = {}
+	for (let i = bodyStart; i < toks.length; i++) {
+		const token = toks[i]
+		if (token.k === 'i' && !isDot(tv(i - 1)) && !firstUse.has(token.value))
+			firstUse.set(token.value, i)
 
-		pendingGC = undefined
-		if (isBun) Bun.gc(false)
-	}, delay)
-
-	pendingGC.unref?.()
-}
-
-export const mergeInference = (a: Sucrose.Inference, b: Sucrose.Inference) => {
-	return {
-		body: a.body || b.body,
-		cookie: a.cookie || b.cookie,
-		headers: a.headers || b.headers,
-		query: a.query || b.query,
-		set: a.set || b.set,
-		server: a.server || b.server,
-		url: a.url || b.url,
-		route: a.route || b.route,
-		path: a.path || b.path
-	}
-}
-
-export const sucrose = (
-	lifeCycle: Sucrose.LifeCycle,
-	inference: Sucrose.Inference = {
-		query: false,
-		headers: false,
-		body: false,
-		cookie: false,
-		set: false,
-		server: false,
-		url: false,
-		route: false,
-		path: false
-	},
-	settings: Sucrose.Settings = {}
-): Sucrose.Inference => {
-	const events = <(Handler | HookContainer)[]>[]
-
-	if (lifeCycle.request?.length) events.push(...lifeCycle.request)
-	if (lifeCycle.beforeHandle?.length) events.push(...lifeCycle.beforeHandle)
-	if (lifeCycle.parse?.length) events.push(...lifeCycle.parse)
-	if (lifeCycle.error?.length) events.push(...lifeCycle.error)
-	if (lifeCycle.transform?.length) events.push(...lifeCycle.transform)
-	if (lifeCycle.afterHandle?.length) events.push(...lifeCycle.afterHandle)
-	if (lifeCycle.mapResponse?.length) events.push(...lifeCycle.mapResponse)
-	if (lifeCycle.afterResponse?.length) events.push(...lifeCycle.afterResponse)
-
-	if (lifeCycle.handler && typeof lifeCycle.handler === 'function')
-		events.push(lifeCycle.handler as Handler)
-
-	for (let i = 0; i < events.length; i++) {
-		const e = events[i]
-		if (!e) continue
-
-		const event = typeof e === 'object' ? e.fn : e
-
-		// parse can be either a function or string
-		if (typeof event !== 'function') continue
-
-		const content = event.toString()
-		const key = checksum(content)
-		const cachedInference = caches[key]
-		if (cachedInference) {
-			inference = mergeInference(inference, cachedInference)
+		if (token.value === '{') {
+			patterns.push([new Set(), undefined, i])
+			closedPattern = undefined
 			continue
 		}
 
-		// If no sucrose usage is found in 4:55 minutes
-		// it's likely that server is either idle or
-		// no new compilation is happening
-		// Clear the cache to free up memory
-		clearSucroseCache(settings.gcTime)
-
-		const fnInference: Sucrose.Inference = {
-			query: false,
-			headers: false,
-			body: false,
-			cookie: false,
-			set: false,
-			server: false,
-			url: false,
-			route: false,
-			path: false
+		if (token.value === '}') {
+			closedPattern = patterns.pop()
+			continue
 		}
 
-		const [parameter, body] = separateFunction(content)
-
-		const rootParameters = findParameterReference(parameter, fnInference)
-		const mainParameter = extractMainParameter(rootParameters)
-
-		if (mainParameter) {
-			const aliases = findAlias(mainParameter, body.slice(1, -1))
-			aliases.splice(0, -1, mainParameter)
-
-			let code = body
-
-			if (
-				code.charCodeAt(0) === 123 &&
-				code.charCodeAt(body.length - 1) === 125
-			)
-				code = code.slice(1, -1).trim()
-
-			if (!isContextPassToFunction(mainParameter, code, fnInference))
-				inferBodyReference(code, aliases, fnInference)
-
-			if (
-				!fnInference.query &&
-				code.includes('return ' + mainParameter + '.query')
-			)
-				fnInference.query = true
+		if (patterns.length) {
+			const current = patterns[patterns.length - 1]
+			const rest = scanPatternToken(i, (key) => current[0].add(key))
+			if (rest) current[1] = rest
 		}
 
-		if (!caches[key]) caches[key] = fnInference
+		if (token.value === '=') {
+			const right = toks[i + 1]
+			let member = i + 2
+			const optional = tv(member) === '?.'
+			if (optional) member++
+			if (
+				right?.k === 'i' &&
+				aliases.has(right.value) &&
+				tv(member) !== '.' &&
+				tv(member) !== '[' &&
+				// without a semicolon, the next statement may start right here
+				(toks[member]?.k !== 'i' || !optional)
+			) {
+				const left = toks[i - 1]
+				if (left?.k === 'i') {
+					// only a new local holds the context: a member or an outer variable lets it escape
+					if (
+						strict ||
+						isDot(tv(i - 2)) ||
+						!declared(i - 1) ||
+						firstUse.get(left.value)! < i - 1
+					)
+						return null
 
-		inference = mergeInference(inference, fnInference)
+					aliases.add(left.value)
+				} else if (left?.value === '}' && closedPattern) {
+					for (const key of closedPattern[0]) {
+						if (key === false) return null
+						keys.add(key)
+					}
 
-		if (
-			inference.query &&
-			inference.headers &&
-			inference.body &&
-			inference.cookie &&
-			inference.set &&
-			inference.server &&
-			inference.url &&
-			inference.route &&
-			inference.path
-		)
-			break
+					if (closedPattern[1]) {
+						// `({ ...kept } = ctx)` keeps the rest of the context in an outer variable
+						if (
+							!declared(closedPattern[2]) ||
+							firstUse.get(closedPattern[1])! < closedPattern[2]
+						)
+							return null
+						aliases.add(closedPattern[1])
+					}
+				}
+			}
+
+			continue
+		}
+
+		if (token.k !== 'i') continue
+		// `x.ctx` names a property, not the binding
+		if (isDot(tv(i - 1))) continue
+		if (token.value === 'arguments' || token.value === 'eval') return null
+		if (!aliases.has(token.value)) continue
+
+		// template boundaries emit no token: in `tag`${c}`.x` the `.x` is
+		// on the tag's result, and `c` escapes into `tag`
+		if (i + 1 < toks.length)
+			for (let j = token.at + 1; j < toks[i + 1].at; j++)
+				if (source.charCodeAt(j) === 96) return null
+
+		let next = i + 1
+		if (tv(next) === '?.') next++
+		if (tv(next) === '.') next++
+
+		if (toks[next]?.k === 'i' && next > i + 1) {
+			const member = toks[next].value
+			const call = isCall(next + 1, tv(i - 1) === '(')
+			const key = channelOf(member, call)
+
+			if (key) keys.add(key)
+			else if (call && !thisFreeMembers.has(member)) return null
+			continue
+		}
+
+		if (tv(next) === '[') {
+			const key = bracketKey(toks, next, channelOf, () =>
+				isCall(next + 3, tv(i - 1) === '(')
+			)
+			if (!key) return null
+
+			keys.add(key)
+			continue
+		}
+
+		if (tv(i - 1) === '=' && (toks[i - 2]?.k === 'i' || tv(i - 2) === '}'))
+			continue
+
+		return null
 	}
 
-	return inference
+	return keys
+}
+
+// parsing a body or a signed cookie can refuse the request, which a callback
+// that runs after the response must not cause
+const deferredChannels = inferenceKeys.filter(
+	(key) => key !== 'body' && key !== 'cookie'
+)
+
+const arrowFunction = /^(async\s*)?(\([^()]*\)|[\w$]+)\s*=>/
+
+function withDeferred(
+	source: string,
+	channels: Set<keyof Sucrose.Inference> | null
+) {
+	if (!channels?.has('afterResponse')) return channels
+
+	const tokens = scanTokens(source)!
+	let bound = false
+	for (let i = 0; i < tokens.length; i++) {
+		if (tokens[i].value !== 'defer') continue
+
+		const before = tokens[i - 1]?.value
+		const after = tokens[i + 1]?.value
+
+		if (
+			!bound &&
+			(before === '{' || before === ',') &&
+			(after === '}' || after === ',')
+		) {
+			bound = true
+			continue
+		}
+
+		let callback = ''
+		if (tokens[i].k === 'i' && after === '(') {
+			const end = findCloseParen(tokens, i + 1)
+			callback = source.slice(tokens[i + 2]?.at, tokens[end]?.at).trim()
+		}
+
+		const reads =
+			arrowFunction.test(callback) &&
+			inferParameterReads(callback, channel)
+
+		for (const read of reads || deferredChannels) channels.add(read)
+	}
+
+	return channels
+}
+
+// scanned after the handler, in order. `parse` also holds content-type names
+const lifeCycleEvents = ['request', ...routeEvents] as const
+
+export function sucrose(
+	handler: Handler | undefined,
+	lifeCycle: Sucrose.LifeCycle | undefined,
+	isSocket = false
+): Sucrose.Inference {
+	let inference: Sucrose.Inference | undefined
+	let merged = false
+
+	const session = getCompilerSession()
+	const sourceCache = session?.external
+		? (session.sucroseCache as SourceCache)
+		: globalSourceCache
+	const caches = isSocket ? socketCaches : functionCaches
+
+	const visit = (event: Handler | undefined): boolean => {
+		if (!event) return false
+
+		let inferred = caches.get(event as Function)
+		if (!inferred) {
+			const declared = declaredInference(event)
+			if (declared) inferred = declared
+			else if (isFn(event) && Object.hasOwn(event, 'toString'))
+				// An own `toString` is a forged source
+				inferred = allAccessed
+			else {
+				const content = event.toString()
+				const key = fnv1a(content) ^ +isSocket
+				const cached = sourceCache.get(key)
+
+				if (cached && cached.content === content)
+					inferred = cached.inference
+				else {
+					const channels = withDeferred(
+						content,
+						inferParameterReads(content, channel, false, isSocket)
+					)
+					if (channels) {
+						const fresh = defaultInference()
+						for (const c of channels) fresh[c] = true
+						inferred = freeze(fresh)
+					} else inferred = allAccessed
+
+					if (sourceCache.size >= DEFAULT_CACHE_LIMIT)
+						evictOldestHalf(sourceCache)
+
+					sourceCache.set(key, { content, inference: inferred })
+				}
+			}
+
+			if (isFn(event)) caches.set(event, inferred)
+		}
+
+		if (inference) {
+			inference = mergeInference(inference, inferred)
+			merged = true
+		} else inference = inferred
+
+		return isAllAccessed(inference)
+	}
+
+	if (!(isFn(handler) && visit(handler)) && lifeCycle)
+		outer: for (const name of lifeCycleEvents) {
+			const array = lifeCycle[name] as Handler[] | undefined
+			if (array)
+				for (let i = 0; i < array.length; i++)
+					if (
+						(name !== 'parse' || isFn(array[i])) &&
+						visit(array[i])
+					)
+						break outer
+		}
+
+	if (!inference) return emptyInference
+
+	// Only a merge creates a new object
+	return merged ? freeze(inference) : inference
 }

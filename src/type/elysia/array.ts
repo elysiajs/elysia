@@ -1,0 +1,1 @@
+export { ArrayType } from './primitives'

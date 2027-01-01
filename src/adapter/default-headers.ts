@@ -1,0 +1,1 @@
+export { defaultHeaders } from '../constants'

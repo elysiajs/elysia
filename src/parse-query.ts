@@ -1,4 +1,14 @@
-import decode from 'fast-decode-uri-component'
+import decodeComponent from 'deuri'
+import { EmptyObject, create, isArray } from './utils'
+import { isBun } from './constants'
+
+const emptyProto = EmptyObject.prototype
+
+function appendMulti(result: Record<string, any>, k: string, v: string) {
+	const prev = result[k]
+	if (isArray(prev)) prev.push(v)
+	else result[k] = [prev, v]
+}
 
 // bit flags
 const KEY_HAS_PLUS = 1
@@ -6,67 +16,56 @@ const KEY_NEEDS_DECODE = 2
 const VALUE_HAS_PLUS = 4
 const VALUE_NEEDS_DECODE = 8
 
-// Join a value of an array key with the ones already read
-// A lone value is kept as a string for the schema to coerce
-export function appendQueryArray(
-	current: string | unknown[] | undefined,
-	value: string,
-	isObject?: unknown
-) {
-	let values: unknown[]
+const isBracket = (s: string) =>
+	s.charCodeAt(0) === 91 && s.charCodeAt(s.length - 1) === 93
 
-	if (
-		value.charCodeAt(0) === 91 &&
-		value.charCodeAt(value.length - 1) === 93
-	) {
-		if (isObject)
-			try {
-				values = JSON.parse(value)
-			} catch {
-				// malformed value is kept as is for validation to reject
-				values = [value]
-			}
-		else values = value.slice(1, -1).split(',')
-
-		if (current === undefined) return values
-	} else {
-		if (current === undefined) return value
-
-		// has , (as used in nuqs), a JSON item has its own commas
-		values = isObject ? [value] : value.split(',')
+function tryJson(s: string, fallback: unknown) {
+	try {
+		return JSON.parse(s)
+	} catch {
+		return fallback
 	}
-
-	const joined = Array.isArray(current)
-		? current
-		: isObject
-			? [current]
-			: current.split(',')
-
-	for (let i = 0; i < values.length; i++) joined.push(values[i])
-
-	return joined
 }
 
-// Parse query without array
-export function parseQueryFromURL(
+function splitRawParts(raw: string, flags: number) {
+	const parts = raw.split(',')
+	if (flags & VALUE_NEEDS_DECODE)
+		for (let i = 0; i < parts.length; i++)
+			parts[i] = decodeComponent(parts[i])
+
+	return parts
+}
+
+function scanQuery(
 	input: string,
-	startIndex: number = 0,
+	startIndex: number,
+	multi: boolean,
 	array?: { [key: string]: 1 },
 	object?: { [key: string]: 1 }
-): Record<string, string> {
-	const result = Object.create(null)
+) {
+	const result = isBun ? create(emptyProto) : new EmptyObject()
 
 	let flags = 0
 
 	const inputLength = input.length
-	let startingIndex = startIndex - 1
+	let startingIndex = startIndex
 	let equalityIndex = startingIndex
 
-	for (let i = 0; i < inputLength; i++)
+	for (let i = startIndex + 1; i < inputLength; i++)
 		switch (input.charCodeAt(i)) {
 			// '&'
 			case 38:
-				processKeyValuePair(input, i)
+				processKeyValuePair(
+					input,
+					i,
+					result,
+					startingIndex,
+					equalityIndex,
+					flags,
+					multi,
+					array,
+					object
+				)
 
 				// Reset state variables
 				startingIndex = i
@@ -78,8 +77,6 @@ export function parseQueryFromURL(
 			// '='
 			case 61:
 				if (equalityIndex <= startingIndex) equalityIndex = i
-				// If '=' character occurs again, we should decode the input
-				else flags |= VALUE_NEEDS_DECODE
 
 				break
 
@@ -99,169 +96,86 @@ export function parseQueryFromURL(
 		}
 
 	// Process the last pair if needed
-	if (startingIndex < inputLength) processKeyValuePair(input, inputLength)
+	if (startingIndex < inputLength)
+		processKeyValuePair(
+			input,
+			inputLength,
+			result,
+			startingIndex,
+			equalityIndex,
+			flags,
+			multi,
+			array,
+			object
+		)
 
 	return result
-
-	function processKeyValuePair(input: string, endIndex: number) {
-		const hasBothKeyValuePair = equalityIndex > startingIndex
-		const effectiveEqualityIndex = hasBothKeyValuePair
-			? equalityIndex
-			: endIndex
-
-		const keySlice = input.slice(startingIndex + 1, effectiveEqualityIndex)
-
-		// Skip processing if key is empty
-		if (!hasBothKeyValuePair && keySlice.length === 0) return
-
-		let finalKey = keySlice
-		if (flags & KEY_HAS_PLUS) finalKey = finalKey.replace(/\+/g, ' ')
-		if (flags & KEY_NEEDS_DECODE) finalKey = decode(finalKey) || finalKey
-
-		let finalValue = ''
-		if (hasBothKeyValuePair) {
-			let valueSlice = input.slice(equalityIndex + 1, endIndex)
-			if (flags & VALUE_HAS_PLUS)
-				valueSlice = valueSlice.replace(/\+/g, ' ')
-			if (flags & VALUE_NEEDS_DECODE)
-				valueSlice = decode(valueSlice) || valueSlice
-			finalValue = valueSlice
-		}
-
-		const currentValue = result[finalKey]
-
-		if (array && array?.[finalKey])
-			result[finalKey] = appendQueryArray(
-				currentValue,
-				finalValue,
-				object?.[finalKey]
-			)
-		else result[finalKey] = finalValue
-	}
 }
 
-/**
- * @callback parse
- * @param {string} input
- */
-export function parseQueryStandardSchema(
+// Parse query without array. The loop is for a query with nothing to decode,
+// inlined because Bun's AOT compiler pays for every call
+export function parseQueryFromURL(
 	input: string,
-	startIndex: number = 0
-) {
-	const result = Object.create(null) as Record<string, string | string[]>
+	startIndex = input.indexOf('?'),
+	array?: { [key: string]: 1 },
+	object?: { [key: string]: 1 },
+	// a repeated key becomes an array, instead of keeping the last value
+	multi = false
+): Record<string, string> {
+	if (startIndex === -1) return isBun ? create(emptyProto) : new EmptyObject()
 
-	let flags = 0
+	if (array || object)
+		return scanQuery(input, startIndex, multi, array, object)
 
-	const inputLength = input.length
-	let startingIndex = startIndex - 1
-	let equalityIndex = startingIndex
+	const result = (
+		isBun ? create(emptyProto) : new EmptyObject()
+	) as Record<string, string>
 
-	for (let i = 0; i < inputLength; i++)
-		switch (input.charCodeAt(i)) {
-			// '&'
-			case 38:
-				processKeyValuePair(input, i)
+	const end = input.length
+	let start = startIndex + 1
+	let equal = -1
 
-				// Reset state variables
-				startingIndex = i
-				equalityIndex = i
-				flags = 0
+	for (let i = start; i < end; i++) {
+		const code = input.charCodeAt(i)
 
-				break
+		// '&'
+		if (code === 38) {
+			if (equal !== -1) {
+				const k = input.slice(start, equal)
+				const v = input.slice(equal + 1, i)
+				if (multi && result[k] !== undefined) appendMulti(result, k, v)
+				else result[k] = v
+			} else if (i > start) {
+				const k = input.slice(start, i)
+				if (multi && result[k] !== undefined)
+					appendMulti(result, k, '')
+				else result[k] = ''
+			}
 
-			// '='
-			case 61:
-				if (equalityIndex <= startingIndex) equalityIndex = i
-				// If '=' character occurs again, we should decode the input
-				else flags |= VALUE_NEEDS_DECODE
-
-				break
-
-			// '+'
-			case 43:
-				if (equalityIndex > startingIndex) flags |= VALUE_HAS_PLUS
-				else flags |= KEY_HAS_PLUS
-
-				break
-
-			// '%'
-			case 37:
-				if (equalityIndex > startingIndex) flags |= VALUE_NEEDS_DECODE
-				else flags |= KEY_NEEDS_DECODE
-
-				break
+			start = i + 1
+			equal = -1
 		}
+		// '='
+		else if (code === 61) {
+			if (equal === -1) equal = i
+		}
+		// '%', '+'
+		else if (code === 37 || code === 43)
+			return scanQuery(input, startIndex, multi)
+	}
 
-	// Process the last pair if needed
-	if (startingIndex < inputLength) processKeyValuePair(input, inputLength)
+	if (equal !== -1) {
+		const k = input.slice(start, equal)
+		const v = input.slice(equal + 1)
+		if (multi && result[k] !== undefined) appendMulti(result, k, v)
+		else result[k] = v
+	} else if (end > start) {
+		const k = input.slice(start)
+		if (multi && result[k] !== undefined) appendMulti(result, k, '')
+		else result[k] = ''
+	}
 
 	return result
-
-	function processKeyValuePair(input: string, endIndex: number) {
-		const hasBothKeyValuePair = equalityIndex > startingIndex
-		const effectiveEqualityIndex = hasBothKeyValuePair
-			? equalityIndex
-			: endIndex
-
-		const keySlice = input.slice(startingIndex + 1, effectiveEqualityIndex)
-
-		// Skip processing if key is empty
-		if (!hasBothKeyValuePair && keySlice.length === 0) return
-
-		let finalKey = keySlice
-		if (flags & KEY_HAS_PLUS) finalKey = finalKey.replace(/\+/g, ' ')
-		if (flags & KEY_NEEDS_DECODE) finalKey = decode(finalKey) || finalKey
-
-		let finalValue = ''
-		if (hasBothKeyValuePair) {
-			let valueSlice = input.slice(equalityIndex + 1, endIndex)
-			if (flags & VALUE_HAS_PLUS)
-				valueSlice = valueSlice.replace(/\+/g, ' ')
-			if (flags & VALUE_NEEDS_DECODE)
-				valueSlice = decode(valueSlice) || valueSlice
-			finalValue = valueSlice
-		}
-
-		const currentValue = result[finalKey]
-
-		if (
-			finalValue.charCodeAt(0) === 91 &&
-			finalValue.charCodeAt(finalValue.length - 1) === 93
-		) {
-			try {
-				// @ts-ignore
-				finalValue = JSON.parse(finalValue)
-			} catch {
-				// If JSON parsing fails, treat it as a regular string
-			}
-
-			if (currentValue === undefined) result[finalKey] = finalValue
-			else if (Array.isArray(currentValue)) currentValue.push(finalValue)
-			else result[finalKey] = [currentValue, finalValue]
-		} else if (
-			finalValue.charCodeAt(0) === 123 &&
-			finalValue.charCodeAt(finalValue.length - 1) === 125
-		) {
-			try {
-				// @ts-ignore
-				finalValue = JSON.parse(finalValue)
-			} catch {
-				// If JSON parsing fails, treat it as a regular string
-			}
-
-			if (currentValue === undefined) result[finalKey] = finalValue
-			else if (Array.isArray(currentValue)) currentValue.push(finalValue)
-			else result[finalKey] = [currentValue, finalValue]
-		} else {
-			if (finalValue.includes(','))
-				// @ts-ignore
-				finalValue = finalValue.split(',')
-
-			if (currentValue === undefined) result[finalKey] = finalValue
-			else if (Array.isArray(currentValue)) currentValue.push(finalValue)
-			else result[finalKey] = [currentValue, finalValue]
-		}
-	}
 }
 
 /**
@@ -269,83 +183,81 @@ export function parseQueryStandardSchema(
  * @param {string} input
  */
 export function parseQuery(input: string) {
-	const result = Object.create(null) as Record<string, string | string[]>
+	return scanQuery(input, -1, true) as Record<string, string | string[]>
+}
 
-	let flags = 0
+// Module scope: nested in the parser, it closed over the loop state and cost a
+// scope + closure allocation per parse
+function processKeyValuePair(
+	input: string,
+	endIndex: number,
+	result: Record<string, any>,
+	startingIndex: number,
+	equalityIndex: number,
+	flags: number,
+	multi: boolean,
+	array?: { [key: string]: 1 },
+	object?: { [key: string]: 1 }
+) {
+	const hasBothKeyValuePair = equalityIndex > startingIndex
+	const effectiveEqualityIndex = hasBothKeyValuePair
+		? equalityIndex
+		: endIndex
 
-	const inputLength = input.length
-	let startingIndex = -1
-	let equalityIndex = -1
+	// Skip processing if key is empty
+	if (!hasBothKeyValuePair && effectiveEqualityIndex === startingIndex + 1)
+		return
 
-	for (let i = 0; i < inputLength; i++)
-		switch (input.charCodeAt(i)) {
-			// '&'
-			case 38:
-				processKeyValuePair(input, i)
+	let finalKey = input.slice(startingIndex + 1, effectiveEqualityIndex)
+	if (flags & KEY_HAS_PLUS) finalKey = finalKey.replace(/\+/g, ' ')
+	if (flags & KEY_NEEDS_DECODE) finalKey = decodeComponent(finalKey)
 
-				// Reset state variables
-				startingIndex = i
-				equalityIndex = i
-				flags = 0
+	let rawValue = ''
+	let finalValue = ''
+	if (hasBothKeyValuePair) {
+		rawValue = input.slice(equalityIndex + 1, endIndex)
+		if (flags & VALUE_HAS_PLUS) rawValue = rawValue.replace(/\+/g, ' ')
+		finalValue =
+			flags & VALUE_NEEDS_DECODE ? decodeComponent(rawValue) : rawValue
+	}
 
-				break
+	if (array?.[finalKey]) {
+		const currentValue = result[finalKey]
+		const isObject = object?.[finalKey]
+		const rawBracket = isBracket(rawValue)
+		let items: any
 
-			// '='
-			case 61:
-				if (equalityIndex <= startingIndex) equalityIndex = i
-				// If '=' character occurs again, we should decode the input
-				else flags |= VALUE_NEEDS_DECODE
+		if (
+			rawBracket ||
+			(finalValue !== rawValue && isBracket(finalValue))
+		) {
+			// 'ids=[]' is an explicit empty array, not ['']
+			items = isObject ? tryJson(finalValue, null) : null
+			if (items === null)
+				items = rawBracket
+					? rawValue.length === 2
+						? []
+						: splitRawParts(rawValue.slice(1, -1), flags)
+					: finalValue.length === 2
+						? []
+						: finalValue.slice(1, -1).split(',')
+		} else if (isObject && finalValue.charCodeAt(0) === 123)
+			items = tryJson(finalValue, finalValue)
+		else if (!isObject && rawValue.indexOf(',') !== -1)
+			items = splitRawParts(rawValue, flags)
+		else items = finalValue
 
-				break
-
-			// '+'
-			case 43:
-				if (equalityIndex > startingIndex) flags |= VALUE_HAS_PLUS
-				else flags |= KEY_HAS_PLUS
-
-				break
-
-			// '%'
-			case 37:
-				if (equalityIndex > startingIndex) flags |= VALUE_NEEDS_DECODE
-				else flags |= KEY_NEEDS_DECODE
-
-				break
-		}
-
-	// Process the last pair if needed
-	if (startingIndex < inputLength) processKeyValuePair(input, inputLength)
-
-	return result
-
-	function processKeyValuePair(input: string, endIndex: number) {
-		const hasBothKeyValuePair = equalityIndex > startingIndex
-		const effectiveEqualityIndex = hasBothKeyValuePair
-			? equalityIndex
-			: endIndex
-
-		const keySlice = input.slice(startingIndex + 1, effectiveEqualityIndex)
-
-		// Skip processing if key is empty
-		if (!hasBothKeyValuePair && keySlice.length === 0) return
-
-		let finalKey = keySlice
-		if (flags & KEY_HAS_PLUS) finalKey = finalKey.replace(/\+/g, ' ')
-		if (flags & KEY_NEEDS_DECODE) finalKey = decode(finalKey) || finalKey
-
-		let finalValue = ''
-		if (hasBothKeyValuePair) {
-			let valueSlice = input.slice(equalityIndex + 1, endIndex)
-			if (flags & VALUE_HAS_PLUS)
-				valueSlice = valueSlice.replace(/\+/g, ' ')
-			if (flags & VALUE_NEEDS_DECODE)
-				valueSlice = decode(valueSlice) || valueSlice
-			finalValue = valueSlice
-		}
-
+		if (currentValue === undefined)
+			result[finalKey] = isArray(items) ? items : [items]
+		else if (isArray(items))
+			for (let i = 0; i < items.length; i++) currentValue.push(items[i])
+		else currentValue.push(items)
+	} else if (object?.[finalKey] && finalValue.charCodeAt(0) === 123)
+		result[finalKey] = tryJson(finalValue, finalValue)
+	else if (multi) {
 		const currentValue = result[finalKey]
 		if (currentValue === undefined) result[finalKey] = finalValue
-		else if (Array.isArray(currentValue)) currentValue.push(finalValue)
+		else if (isArray(currentValue)) currentValue.push(finalValue)
 		else result[finalKey] = [currentValue, finalValue]
-	}
+	} else result[finalKey] = finalValue
 }
