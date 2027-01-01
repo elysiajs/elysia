@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'bun:test'
 import { Elysia, t } from '../../src'
+import { trace } from '../../src/plugin/trace'
 import {
 	factoryCache,
 	FACTORY_CACHE_LIMIT
@@ -42,30 +43,51 @@ describe('JIT route factory cache', () => {
 		expect((await b.handle(post('/b/z', { a: 'x' }))).status).toBe(422)
 	})
 
-	// emitted source embeds dynamic paths and trace names, so distinct
+	// a plugin's global hook that reads `route` puts it in every route: a path
+	// embedded in the source would compile and keep a copy per route
+	it('shares a factory between routes that read their own path', async () => {
+		factoryCache.clear()
+		const app = new Elysia()
+			.derive(({ route }) => ({ pattern: route }))
+			.get('/a/:id', ({ pattern }) => pattern)
+			.get('/b/:id', ({ pattern }) => pattern)
+
+		for (const name of ['a', 'b'])
+			expect(
+				await (
+					await app.handle(new Request(`http://localhost/${name}/1`))
+				).text()
+			).toBe(`/${name}/:id`)
+
+		expect(factoryCache.size).toBe(1)
+	})
+
+	// emitted source embeds the handler names trace reports, so distinct
 	// sources grow without bound across app churn
 	it('stays bounded at the cap', async () => {
 		factoryCache.clear()
 
 		for (let i = 0; i <= FACTORY_CACHE_LIMIT; i++) {
-			const app = new Elysia().get(
-				`/r${i}/:id`,
-				({ route, params }) => route + params.id
-			)
+			const name = `handler${i}`
+			const handler = { [name]: () => name }[name]!
+			const app = new Elysia()
+				.use(trace())
+				.trace(({ onHandle }) => onHandle(() => {}))
+				.get('/', handler)
 
 			expect(
 				await (
-					await app.handle(new Request(`http://localhost/r${i}/x`))
+					await app.handle(new Request('http://localhost/'))
 				).text()
-			).toBe(`/r${i}/:idx`)
+			).toBe(name)
 			expect(factoryCache.size).toBeLessThanOrEqual(FACTORY_CACHE_LIMIT)
 		}
 
 		const sources = [...factoryCache.values()].map(String)
 		expect(sources.length).toBe((FACTORY_CACHE_LIMIT >> 1) + 1)
-		expect(sources.some((s) => s.includes('"/r0/:id"'))).toBe(false)
+		expect(sources.some((s) => s.includes('"handler0"'))).toBe(false)
 		expect(
-			sources.some((s) => s.includes(`"/r${FACTORY_CACHE_LIMIT}/:id"`))
+			sources.some((s) => s.includes(`"handler${FACTORY_CACHE_LIMIT}"`))
 		).toBe(true)
 	})
 

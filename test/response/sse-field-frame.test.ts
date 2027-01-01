@@ -30,6 +30,22 @@ describe('SSE field framing', () => {
 		expect(sse({ id: 1, data: true }).toSSE()).toBe('id: 1\ndata: true\n\n')
 	})
 
+	// EventSource never dispatches an event without a data line, so
+	// `addEventListener('done')` would not fire
+	it('gives an event without data an empty data line', () => {
+		expect(sse({ event: 'done' }).toSSE()).toBe('event: done\ndata: \n\n')
+		expect(sse({ id: 1, event: 'done' }).toSSE()).toBe(
+			'id: 1\nevent: done\ndata: \n\n'
+		)
+	})
+
+	// these only set Last-Event-ID / the reconnect delay: a data line would
+	// dispatch a `message` nobody sent
+	it('does not add data to an id or retry without an event', () => {
+		expect(sse({ id: 1 }).toSSE()).toBe('id: 1\n\n')
+		expect(sse({ retry: 1000 }).toSSE()).toBe('retry: 1000\n\n')
+	})
+
 	it('streams number data from a generator', async () => {
 		const app = new Elysia().get('/', function* () {
 			yield sse({ data: 1 })

@@ -1,7 +1,12 @@
-import { Elysia, inAotBuild, Manifest, t } from '../src'
+import { Elysia, inAotBuild, Manifest, t, HTTPError } from '../src'
 
-const q = new Elysia()
-	.decorate("a", "A")
+class NoBook extends HTTPError.id('NO_BOOK', 404) {
+	detail = `Book id ${this.id} doesn't exist`
+
+	constructor(public id: string) {
+		super()
+	}
+}
 
 const app = new Elysia()
 	.guard({
@@ -21,6 +26,6 @@ const app = new Elysia()
 			)
 		},
 		({ cookie: { a } }) => (a.value = 'yes')
-)
+	)
 	.get('/b', ({ status }) => status(401))
 	.listen(3000)

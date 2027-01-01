@@ -47,6 +47,7 @@ import {
  */
 export interface HandlerParamContext {
 	root: AnyElysia
+	path: string
 	parse: Record<string, unknown>
 	res: { map: unknown; compact?: unknown }
 	hook: Record<string, unknown>
@@ -119,6 +120,7 @@ export const fre: Resolver = (c) => finalizeRouteErrorOf(c.hook as any)
 // the status an error sets before its hooks run
 export const aes: Resolver = () => applyErrorStatus
 export const rt: Resolver = (c) => c.root
+export const ro: Resolver = (c) => c.path
 // route hook
 export const ho: Resolver = (c) => c.hook
 export const tf: Resolver = (c) => c.hook.transform

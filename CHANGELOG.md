@@ -304,6 +304,7 @@ Bug fix:
 - a returned stream or generator is now stopped when the request aborts before it is sent: its own `cancel` / `finally` runs, and the request's `derive` values are disposed instead of waiting forever
 - `derive` values were disposed, and `defer()` / `afterResponse` ran, before a returned `ReadableStream` was read, truncating it to an empty body; they now wait for the stream (a `bytes()` stream keeps its exact-stream contract and is not waited on)
 - `sse({ data })` dropped a number or boolean `data` (`data: 0` sent an empty event)
+- `sse({ event })` without `data` never fired in the browser, `EventSource` drops an event that has no data; it is now sent with an empty `data`
 - a generator yielding `null` / `undefined` left the response hanging forever
 - a raw `set.headers['set-cookie']` string was overwritten when the cookie jar was also written
 - on Node (undici), `set.status` `204` / `205` / `304` with a returned body answered `500`; the body is now dropped as Bun does

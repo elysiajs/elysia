@@ -421,7 +421,7 @@ describe('sse() chunks are cleaned without losing their framing', () => {
 					sse({ event: 'e', ...secret })
 				)
 			)
-		).toBe('event: e\n\n')
+		).toBe('event: e\ndata: \n\n')
 
 		expect(
 			await body(
@@ -430,7 +430,7 @@ describe('sse() chunks are cleaned without losing their framing', () => {
 					sse({ event: 'e', ...secret })
 				)
 			)
-		).toBe('event: e\n\n')
+		).toBe('event: e\ndata: \n\n')
 
 		expect(await body(stream(schema, sse('text')))).toBe('data: {}\n\n')
 	})

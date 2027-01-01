@@ -78,6 +78,7 @@ export function replayHandler(
 		: undefined
 	const params = resolveHandlerParams(aliases, {
 		root,
+		path,
 		parse: adapter.parse as any,
 		res: adapter.response as any,
 		hook: (hook ?? nullObject()) as any,

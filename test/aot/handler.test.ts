@@ -9,6 +9,7 @@ import {
 import { compileToSource } from '../../src/plugin/aot/source'
 import {
 	compileFromFrozenHandler,
+	evalRegistration,
 	materialise,
 	materialiseHandlers,
 	registerManifest
@@ -84,6 +85,54 @@ describe('AOT handler freeze', () => {
 		const jit = await jitApp.handle('/x', json({ n: 5 }))
 		expect(jit.status).toBe(200)
 		await expect(jit.json()).resolves.toEqual({ ok: true, n: 5 })
+	})
+
+	// the build emits one factory for all three, so a route handed another's
+	// pattern would pass that route's guard on `route`
+	it('hands each replayed route its own pattern', async () => {
+		const build = () =>
+			new Elysia()
+				.derive('global', ({ route }) => ({ pattern: route }))
+				.get('/a/:id', ({ pattern }) => pattern)
+				.get('/b/:id', ({ pattern }) => pattern)
+				.use(
+					new Elysia({ prefix: '/items' }).get(
+						'/',
+						({ pattern }: any) => pattern
+					)
+				)
+
+		const source = await compileToSource(build() as any)
+		expect((source.match(/const _h\d+ =/g) ?? []).length).toBe(1)
+
+		const registration = evalRegistration(source)
+		let factoryCalls = 0
+		for (const [path, record] of Object.entries(
+			registration.handlers!.GET!
+		))
+			registration.handlers!.GET![path] = {
+				...record,
+				f: (...a: unknown[]) => {
+					factoryCalls++
+					return record.f!(...a)
+				}
+			}
+
+		Compiled.clear()
+		Compiled.register(registration)
+		delete process.env.ELYSIA_AOT_BUILD
+		const frozen = build()
+		frozen.compile()
+		expect(factoryCalls).toBe(3)
+
+		for (const [path, pattern] of [
+			['/a/1', '/a/:id'],
+			['/b/1', '/b/:id'],
+			['/items', '/items/']
+		] as const) {
+			const response = await frozen.handle(path)
+			await expect(response.text()).resolves.toBe(pattern)
+		}
 	})
 
 	// a build without function source would infer that every route reads the url

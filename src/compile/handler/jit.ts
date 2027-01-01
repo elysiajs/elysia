@@ -900,10 +900,8 @@ export function compileHandlerJit(
 	let inlineUnsafe = false
 
 	// a static route too: `/a` also answers `/a/`, so `path` isn't the route
-	if (hasTrace || inference.route) {
-		code += `c.route=${JSON.stringify(path)}\n`
-		inlineUnsafe = true
-	}
+	// linked: a literal would give every route its own `factoryCache` entry
+	if (hasTrace || inference.route) code += `c.route=${link(path, 'ro')}\n`
 
 	const head = code
 	code = ''
@@ -1102,6 +1100,7 @@ export function compileHandlerJit(
 
 	if (hasSet) link(responseMap, 'rm')
 	else link(responseCompact, 'rc')
+
 	const map = hasSet ? 'rm' : 'rc'
 	if (portableCompact) link(responseMap, 'rm')
 
@@ -1111,11 +1110,9 @@ export function compileHandlerJit(
 			: `${map}(${value},${hasSet ? 'c.set,' : ''}c.request,true)`
 
 	if (isStaticResponse) link(cloneResponse, 'cr')
-
 	if (hasStaticAfterResponse) link(hook!.afterResponse!, 'ar')
 
 	const tracePostDrain = tc ? tc.postDrain() : ''
-
 	const traceNeedsSchedule = !!tc?.needsSchedule
 
 	if (hasDeriveDispose) link(drainDisposables, 'dds')
@@ -1183,7 +1180,7 @@ export function compileHandlerJit(
 			: schedule
 		: ''
 
-	const freThenSchedule = (arg: string) => {
+	function freThenSchedule(arg: string) {
 		const call = `fre(rt,c,${arg})`
 		return catchSchedule
 			? `if(c._arf)return ${call}\n` +

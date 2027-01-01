@@ -797,10 +797,8 @@ export function internalServerErrorBody(error: any) {
 	if (!isProduction()) {
 		if (error?.message != null) body.detail = error.message
 		if (error?.name) body.name = error.name
-		// Development is the default when NODE_ENV is unset, so a served
-		// cause is public: an HTTP client's Error carries the upstream
-		// response, request config and Authorization header. Serve only what
-		// names it; `Error.isError` covers an Error from another realm
+
+		// `Error.isError` covers an Error from another realm
 		const cause = error?.cause
 		const ct = typeof cause
 		if (cause instanceof Error || Error.isError?.(cause))

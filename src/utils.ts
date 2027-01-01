@@ -1085,6 +1085,8 @@ function toSSE(this: SSEPayload) {
 		s += `data: ${JSON.stringify(this.data)}\n`
 	// number / boolean / bigint: `data: 0` is a valid event, not an empty one
 	else if (this.data !== undefined) s += sseData(String(this.data))
+	// EventSource drops an event without data
+	else if (this.event) s += 'data: \n'
 
 	if (s) s += '\n'
 	return s
