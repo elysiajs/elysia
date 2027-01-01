@@ -245,10 +245,15 @@ export const createAotPluginHooks = (
 
 			if (isEntry(cleanId)) {
 				entryMatched = true
-				out =
-					(moduleCondition === 'cjs'
-						? `require('elysia/compiled')\n`
-						: `import 'elysia/compiled'\n`) + out
+				const manifest =
+					moduleCondition === 'cjs'
+						? `require('elysia/compiled');`
+						: `import 'elysia/compiled'`
+				// The hashbang must start at byte zero, before the manifest.
+				const hashbang = /^\uFEFF?(#!.*)/.exec(out)
+				out = hashbang
+					? `${hashbang[1]}\n${manifest}${out.slice(hashbang[0].length)}`
+					: `${manifest}\n${out}`
 			}
 
 			return out === code ? undefined : out
