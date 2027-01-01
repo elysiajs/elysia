@@ -667,7 +667,7 @@ function parse(
 
 	if (!hasType) {
 		const child = report?.resolveChild('default')
-		const guard = bodyVali ? 'ct' : 'ct&&hb(c.request)'
+		const guard = 'ct&&hb(c.request)'
 		const mediaGuard =
 			bodyKind === 1
 				? `cj||ce==='${URL_MIME}'||ce==='${FORM_MIME}'`
@@ -690,7 +690,7 @@ function parse(
 		const value = `c.body=cj?${awaitValue('pj(c)', arm)}:${awaitValue('pd(c,ce)', arm)}\n`
 		code += `if(${hasFn ? 'c.body===undefined&&' : ''}${guard}){${child?.begin ?? ''}${value}${child?.end() ?? ''}}\n`
 
-		if (!bodyVali) link(hasRequestBody, 'hb')
+		link(hasRequestBody, 'hb')
 		link(adapter.json, 'pj')
 		link(adapter.default, 'pd')
 	}
