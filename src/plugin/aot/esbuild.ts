@@ -43,24 +43,11 @@ export const aot = (entry: string, options?: ElysiaAotOptions) => ({
 				"[elysia-aot] esbuild conditions includes 'import' for a CommonJS entry; this would load two Elysia module instances. Remove the conflicting condition."
 			)
 
-		const hooks = createAotPluginHooks(entry, options, moduleCondition)
-		let initial = true
+		const hooks = createAotPluginHooks(entryPath, options, moduleCondition)
 
-		build.onStart(async () => {
-			if (initial) {
-				initial = false
-				return
-			}
-
-			await hooks.buildStart()
+		await setupAotOnLoad(build, hooks, (path) => readFile(path, 'utf8'), {
+			resolveDir: dirname(entryPath)
 		})
-
-		await setupAotOnLoad(
-			build,
-			hooks,
-			(path) => readFile(path, 'utf8'),
-			dirname(entryPath)
-		)
 
 		const allowedKinds =
 			moduleCondition === 'cjs'
