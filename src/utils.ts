@@ -928,7 +928,12 @@ export const redirect = (
 ) =>
 	new Response(null, {
 		status,
-		headers: { location: notLatin.test(url) ? encodeURI(url) : url }
+		headers: {
+			// Restore only existing %HH escapes, leaving literal percent signs encoded.
+			location: notLatin.test(url)
+				? encodeURI(url).replace(/%25(?=[\da-f]{2})/gi, '%')
+				: url
+		}
 	})
 
 export type redirect = typeof redirect
