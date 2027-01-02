@@ -106,8 +106,11 @@ export const handleFile = (
 		})
 
 	if (set.headers instanceof Headers) {
-		for (const key of Object.keys(defaultHeader))
-			if (key in set.headers) set.headers.append(key, defaultHeader[key])
+		for (const key of Object.keys(defaultHeader)) {
+			const value = defaultHeader[key]
+			if (value !== undefined && !set.headers.has(key))
+				set.headers.append(key, value)
+		}
 
 		if (immutable) {
 			set.headers.delete('content-length')
@@ -152,13 +155,21 @@ export const responseToSetHeaders = (
 	response: Response,
 	set?: Context['set']
 ) => {
+	const canUseHeaderShorthand =
+		hasHeaderShorthand && typeof response?.headers?.toJSON === 'function'
+
 	if (set?.headers) {
 		if (response) {
-			if (hasHeaderShorthand)
+			if (canUseHeaderShorthand)
 				Object.assign(set.headers, response.headers.toJSON())
 			else
 				for (const [key, value] of response.headers.entries())
-					if (key in set.headers) set.headers[key] = value
+					if (
+						key !== '__proto__' &&
+						key !== 'constructor' &&
+						key !== 'prototype'
+					)
+						set.headers[key] = value
 		}
 
 		if (set.status === 200) set.status = response.status
@@ -176,7 +187,7 @@ export const responseToSetHeaders = (
 			status: set?.status ?? 200
 		}
 
-	if (hasHeaderShorthand) {
+	if (canUseHeaderShorthand) {
 		set = {
 			headers: response.headers.toJSON(),
 			status: set?.status ?? 200
@@ -197,9 +208,15 @@ export const responseToSetHeaders = (
 	for (const [key, value] of response.headers.entries()) {
 		// ? `content-encoding` prevent response streaming
 
-		if (key === 'content-encoding') continue
+		if (
+			key === 'content-encoding' ||
+			key === '__proto__' ||
+			key === 'constructor' ||
+			key === 'prototype'
+		)
+			continue
 
-		if (key in set.headers) set.headers[key] = value
+		set.headers[key] = value
 	}
 
 	return set
